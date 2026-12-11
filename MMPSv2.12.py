@@ -4698,8 +4698,9 @@ class VesselReviewDialog(QDialog):
     response) is computed once per tubeness state and cached, so dragging the
     slider only re-thresholds and is instant.
 
-    result: 'accept' (use this mask), 'accept_all' (use these settings for every
-    remaining image without asking), or 'skip'.
+    result: 'accept' (use this mask) or 'skip'. Every image is reviewed on its
+    own: staining strength and vessel density vary enough between images that a
+    threshold confirmed on one is not evidence about the next.
     """
 
     def __init__(self, parent, cd31, pixel_size_um, img_name,
@@ -4837,7 +4838,9 @@ class VesselReviewDialog(QDialog):
         prow.addWidget(QLabel("Brush:"))
         self.brush_spin = QSpinBox()
         self.brush_spin.setRange(1, 100)
-        self.brush_spin.setValue(30)
+        # Vessels are drawn over at full-frame zoom, where a small brush
+        # means dozens of strokes per image.
+        self.brush_spin.setValue(40)
         self.brush_spin.setSuffix(" px")
         prow.addWidget(self.brush_spin)
         self.only_marked_check = QCheckBox("Keep only marked vessels")
@@ -4911,12 +4914,9 @@ class VesselReviewDialog(QDialog):
         accept_btn = QPushButton("Use this mask")
         accept_btn.setDefault(True)
         accept_btn.clicked.connect(lambda: self._finish('accept'))
-        all_btn = QPushButton("Use for ALL remaining images")
-        all_btn.clicked.connect(lambda: self._finish('accept_all'))
         skip_btn = QPushButton("Skip this image")
         skip_btn.clicked.connect(lambda: self._finish('skip'))
         btns.addWidget(accept_btn)
-        btns.addWidget(all_btn)
         btns.addWidget(skip_btn)
         layout.addLayout(btns)
 
@@ -11436,13 +11436,6 @@ if __name__ == '__main__':
                     target_area_pct = st['target_area_pct']
                     reviewed_mask = st['mask']
                     self.bbb_use_tubeness = use_tube
-                    if st['action'] == 'accept_all':
-                        review_vessels = False
-                        rule = (f"target area {target_area_pct:.1f}%"
-                                if target_area_pct else
-                                f"sensitivity {thr_scale:.2f}x")
-                        self.log(f"BBB: using reviewed settings (tubeness="
-                                 f"{use_tube}, {rule}) for all remaining images")
                 vessel_mask, vmetrics = _segment_vessels(
                     cd31, ps, use_tubeness=use_tube, thr_scale=thr_scale,
                     vessel_mask=reviewed_mask,

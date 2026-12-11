@@ -44,11 +44,11 @@ def main():
         fails.append(f"the draw mode starts on "
                      f"{dlg.draw_combo.currentData()!r}; clicking the image "
                      f"would do nothing until the combo is found")
-    if dlg.brush_spin.value() != 30:
+    if dlg.brush_spin.value() != 40:
         fails.append(f"the brush starts at {dlg.brush_spin.value()} px, "
-                     f"expected 30")
-    if not (dlg.brush_spin.minimum() <= 30 <= dlg.brush_spin.maximum()):
-        fails.append("30 px is outside the brush range, so the default cannot "
+                     f"expected 40")
+    if not (dlg.brush_spin.minimum() <= 40 <= dlg.brush_spin.maximum()):
+        fails.append("40 px is outside the brush range, so the default cannot "
                      "hold")
 
     # --- and a click actually marks, with no further setup -----------------
@@ -58,10 +58,10 @@ def main():
     if after <= before:
         fails.append("painting straight after opening marked nothing")
     else:
-        # a 30 px brush is a disc of radius 30, so it must be much wider than
+        # a 40 px brush is a disc of radius 40, so it must be much wider than
         # the 12 px one it replaced -- otherwise the size did not take effect
         if after < 500:
-            fails.append(f"one stroke marked {after} px; a 30 px brush should "
+            fails.append(f"one stroke marked {after} px; a 40 px brush should "
                          f"cover far more, so the size is not being used")
     if int(dlg.erase_marks.sum()):
         fails.append("painting in 'mark' mode also wrote to the erase layer")
@@ -79,7 +79,7 @@ def main():
     # that at a DIFFERENT spot the include layer is left alone, and separately
     # that an overlapping erase does take the include mark away.
     dlg.draw_combo.setCurrentIndex(max(0, dlg.draw_combo.findData('erase')))
-    dlg.paint_at(10, 130)                      # nowhere near the marked vessel
+    dlg.paint_at(10, 140)                      # nowhere near the marked vessel
     if int(dlg.erase_marks.sum()) == 0:
         fails.append("'Erase' marked nothing")
     if int(dlg.marks.sum()) != held:
@@ -95,7 +95,7 @@ def main():
         for f in fails:
             print("  " + f)
         sys.exit(1)
-    print("OK: vessel review opens on the brush at 30 px, and the other modes "
+    print("OK: vessel review opens on the brush at 40 px, and the other modes "
           "still behave")
 
 
