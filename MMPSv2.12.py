@@ -37,9 +37,25 @@ def _global_exception_hook(exc_type, exc_value, exc_tb):
     import traceback
     traceback.print_exception(exc_type, exc_value, exc_tb)
     try:
-        from PyQt5.QtWidgets import QMessageBox
+        from PyQt5.QtWidgets import QMessageBox, QApplication
         msg = ''.join(traceback.format_exception(exc_type, exc_value, exc_tb))
-        QMessageBox.critical(None, "Unhandled Error", msg[:2000])
+        # Parent it to the window that is actually up. A parentless window on
+        # macOS opens on the DEFAULT space, and the system switches spaces to
+        # show it -- so if MMPS is full-screen, an error anywhere throws the
+        # user out to the desktop, with the dialog left behind on the other
+        # space where it is easy to miss entirely. Parented, it stays put.
+        parent = None
+        try:
+            parent = (QApplication.activeWindow()
+                      or (QApplication.topLevelWidgets() or [None])[0])
+        except Exception:
+            parent = None
+        box = QMessageBox(QMessageBox.Critical, "Unhandled Error",
+                          str(exc_value) or exc_type.__name__, parent=parent)
+        box.setInformativeText("MMPS has kept running. The details below are "
+                               "worth sending on if this keeps happening.")
+        box.setDetailedText(msg[:4000])
+        box.exec_()
     except Exception:
         pass
 
@@ -5133,7 +5149,8 @@ class VesselReviewDialog(QDialog):
                 'action': self.result_action}
 
 
-def _fit_dialog_to_screen(dialog, layout, keep_last=1, max_height_frac=0.85):
+def _fit_dialog_to_screen(dialog, layout, keep_last=1, max_height_frac=0.85,
+                          cap_height=True):
     """Set a tall settings dialog's layout so its buttons stay reachable.
 
     These dialogs grew past the height of a laptop screen -- Mask Generation
@@ -5187,6 +5204,15 @@ def _fit_dialog_to_screen(dialog, layout, keep_last=1, max_height_frac=0.85):
             avail = scr.availableGeometry()
     except Exception:
         avail = None
+    # Capping the height keeps a free-floating window's buttons on screen. On
+    # a widget that lives INSIDE another window it does the opposite: the cap
+    # travels up through the layout and becomes a cap on the window holding
+    # it, which is then forced to shrink to fit. On macOS a window resized
+    # while full-screen leaves full-screen, so opening the panel dropped the
+    # user out to the desktop. Embedded callers pass cap_height=False and rely
+    # on the scroll area above, which is what handles overflow anyway.
+    if not cap_height:
+        return
     hint = dialog.sizeHint()
     if avail is not None and avail.height() > 200:
         max_h = int(avail.height() * max_height_frac)
@@ -5198,7 +5224,7 @@ def _fit_dialog_to_screen(dialog, layout, keep_last=1, max_height_frac=0.85):
 
 class BBBAnalysisPanel(QWidget):
     """Assign channels and run BBB analysis: CD31 vessel segmentation, tracer
-    extravasation/leakage, and per-microglia tracer exposure. The number of
+    extravasation/leakage, and per-cell tracer exposure. The number of
     tracers is user-settable (1..#channels) and each tracer is named by the user
     (the name is used as the column prefix and overlay title). Non-destructive.
 
@@ -5305,9 +5331,23 @@ class BBBAnalysisPanel(QWidget):
         self.cd31_combo = channel_combo(defaults.get('cd31', 0), allow_none=False)
         self.cd31_combo.setFixedWidth(CTRL_W)
         ch_form.addRow("CD31 (vessels):", self.cd31_combo)
+        # Named for the job, not for one stain. Nothing here is specific to
+        # microglia -- the channel only sets the colour the picked cells are
+        # drawn in on the overlays, and keeps itself out of the tracer list --
+        # and anyone working on astrocytes or monocytes reads "IBA1" as a
+        # requirement they cannot meet. The attribute keeps its old name so
+        # saved settings still load.
         self.iba1_combo = channel_combo(defaults.get('iba1', -1), allow_none=True)
         self.iba1_combo.setFixedWidth(CTRL_W)
-        ch_form.addRow("IBA1 (microglia):", self.iba1_combo)
+        self.iba1_combo.setToolTip(
+            "The stain your picked cells are labelled with — IBA1 for "
+            "microglia, GFAP for astrocytes, and so on.\n"
+            "It only sets the colour the cells are drawn in on the overlays, "
+            "and keeps that channel out of the tracer list.\n"
+            "Leave at (none) if that stain is not in these images.")
+        _cell_lbl = QLabel("Cell marker (optional):")
+        _cell_lbl.setToolTip(self.iba1_combo.toolTip())
+        ch_form.addRow(_cell_lbl, self.iba1_combo)
         ch_group.setLayout(ch_form)
         form.addWidget(ch_group)
 
@@ -5391,7 +5431,7 @@ class BBBAnalysisPanel(QWidget):
         self.radius_spin.setFixedWidth(110)
         self.radius_spin.setValue(float(defaults.get('extra_radius_um') or 0.0))
         self.radius_spin.setToolTip(
-            "Tracer exposure is always measured on the microglia mask itself "
+            "Tracer exposure is always measured on the cell mask itself "
             "and on the mask grown 10, 20 and 30 µm.\n"
             "Set a distance here to add ONE more, e.g. 50 µm -> "
             "bbb_<tracer>_exposure_50um. Leave at none to add nothing.")
@@ -5425,7 +5465,7 @@ class BBBAnalysisPanel(QWidget):
         note = QLabel(
             "Runs on every loaded image that has masks. Writes leak overlays to "
             "<b>bbb_overlays/</b> — each raw tracer plane under the segmented "
-            "vessels and microglia — an Otsu-vs-tubeness comparison to "
+            "vessels and the picked cells — an Otsu-vs-tubeness comparison to "
             "<b>bbb_vessel_previews/</b>, and folds per-cell exposure into the "
             "morphology master CSV. <b>bbb_vessel_leakage.csv</b> records, per "
             "image, which files the channels were read from.")
@@ -5489,9 +5529,10 @@ class BBBAnalysisPanel(QWidget):
         btns.addStretch()
         layout.addLayout(btns)
 
-        # A dialog with eight tracer rows showing runs past a laptop screen, so
-        # the Run/Cancel row is held outside the scrolling part.
-        _fit_dialog_to_screen(self, layout)
+        # The Run/Close row is held outside the scrolling part so eight tracer
+        # rows cannot push it off the bottom. No height cap: this panel is put
+        # in a tab, and a cap here caps the main window.
+        _fit_dialog_to_screen(self, layout, cap_height=False)
 
         # Wired last: the probe touches the combos and the tracer rows, so
         # every widget it reaches has to exist before it can run.
@@ -5626,6 +5667,14 @@ class BBBAnalysisDialog(QDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.panel)
         self.setLayout(lay)
+        # The panel no longer caps itself, so as a real window this has to.
+        try:
+            scr = self.screen() if hasattr(self, 'screen') else None
+            avail = (scr or QApplication.primaryScreen()).availableGeometry()
+            if avail.height() > 200:
+                self.setMaximumHeight(int(avail.height() * 0.85))
+        except Exception:
+            pass
 
     def __getattr__(self, name):
         # Forward to the panel, so get_channels() and every control a caller
@@ -11697,7 +11746,7 @@ if __name__ == '__main__':
                      f"review. Run BBB again and choose Yes to pick up from "
                      f"here.")
         self.log(f"BBB analysis complete: {len(vessel_rows)} images"
-                 f"{carried_msg}, {len(cell_rows)} microglia.")
+                 f"{carried_msg}, {len(cell_rows)} cells.")
         self.log(f"  {merged_msg}")
         self.log(f"  Vessel/leakage: bbb_vessel_leakage.csv; overlays: bbb_overlays/")
         self.log(f"  Per-image progress kept in {BBB_PROGRESS_DIR}/ — delete a "
@@ -11705,7 +11754,7 @@ if __name__ == '__main__':
         QMessageBox.information(
             self, "BBB Analysis",
             f"Done: {len(vessel_rows)} images{carried_msg}, "
-            f"{len(cell_rows)} microglia.\n"
+            f"{len(cell_rows)} cells.\n"
             f"{merged_msg}\n"
             f"Leak overlays saved to bbb_overlays/ in:\n{out_dir}")
         if self._bbb_no_vessels:
