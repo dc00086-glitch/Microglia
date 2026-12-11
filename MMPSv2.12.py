@@ -13,8 +13,9 @@ from PyQt5.QtWidgets import (
     QProgressBar, QListWidgetItem, QDialog, QScrollArea, QTableWidget, QTableWidgetItem, QHeaderView,
     QCheckBox, QComboBox
 )
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
-from PyQt5.QtGui import QPixmap, QPainter, QPen, QColor, QImage, QBrush, QKeySequence, QIcon
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QPoint
+from PyQt5.QtGui import (QPixmap, QPainter, QPen, QColor, QImage, QBrush,
+                         QKeySequence, QIcon, QPolygon)
 from PyQt5.QtWidgets import QShortcut
 from PIL import Image
 import tifffile
@@ -24,6 +25,7 @@ from matplotlib.path import Path as mplPath
 import cv2
 import glob
 import json
+import datetime
 import csv
 import math
 import multiprocessing
@@ -276,11 +278,73 @@ def _smooth_mask(mask, max_gap_size=4):
     return smoothed
 
 
-def _smooth_masks(masks, max_gap_size=4):
+def _solidify_mask(mask, radius=2):
+    """Close the ragged edge of a grown mask, then fill what that encloses.
+
+    ``_smooth_mask`` only fills a hole that is FULLY ENCLOSED. That is the
+    right rule for a clean mask and the wrong one for a frayed one: where
+    growth took roughly every other pixel the gaps join up and reach the
+    outside through the frayed edge, so not one of them counts as a hole and
+    the mask stays speckled at any gap size.
+
+    Filling the outer contour does not help either -- the contour TRACES every
+    notch, so filling it reproduces the lace exactly. What closes a channel is
+    a morphological close with a kernel wider than the channel, which is what
+    this does before filling whatever the close turned into a real hole.
+
+    Closing is extensive, so this can only ADD pixels, never remove them: a
+    solidified mask never measures smaller than the same cell unsolidified.
+    Keep the radius small -- it is wider than half the width of a thin process
+    that will start merging neighbouring branches.
+
+    ``radius`` of 0 returns the mask untouched.
+    """
+    if mask is None or radius <= 0 or np.count_nonzero(mask) == 0:
+        return mask
+    # Same bounding-box trick as _smooth_mask: a cell covers a tiny part of the
+    # frame, and these costs scale with the array, not with the mask. Pad by
+    # the kernel so the close sees the true background around the mask.
+    H, W = mask.shape[:2]
+    pad = radius + 2
+    rows = np.any(mask, axis=1)
+    cols = np.any(mask, axis=0)
+    y0 = max(int(np.argmax(rows)) - pad, 0)
+    y1 = min(H - int(np.argmax(rows[::-1])) + pad, H)
+    x0 = max(int(np.argmax(cols)) - pad, 0)
+    x1 = min(W - int(np.argmax(cols[::-1])) + pad, W)
+    sub = np.ascontiguousarray((mask[y0:y1, x0:x1] > 0).astype(np.uint8))
+
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                  (2 * radius + 1, 2 * radius + 1))
+    closed = cv2.morphologyEx(sub, cv2.MORPH_CLOSE, k)
+
+    # Fill everything the close enclosed. No size limit here -- the point is to
+    # end up with the shape the outline describes, and a hole that survived the
+    # close is one the close decided was interior.
+    inverted = (closed == 0).astype(np.uint8)
+    labeled, n = ndimage.label(inverted)
+    if n:
+        border = np.unique(np.concatenate([
+            labeled[0, :], labeled[-1, :], labeled[:, 0], labeled[:, -1]]))
+        interior = (labeled > 0) & ~np.isin(labeled, border)
+        closed[interior] = 1
+
+    out = mask.copy()
+    # Paste back with the mask's own dtype and "on" value, so a mask stored as
+    # 0/255 does not come back 0/1 and silently read as empty everywhere.
+    on = mask[mask > 0].flat[0]
+    out[y0:y1, x0:x1] = np.where(closed > 0, on,
+                                 mask[y0:y1, x0:x1]).astype(mask.dtype)
+    return out
+
+
+def _smooth_masks(masks, max_gap_size=4, solidify_px=0):
     """Apply smoothing to all non-duplicate masks in a list."""
     for m in masks:
         if m.get('mask') is not None and not m.get('duplicate', False):
             m['mask'] = _smooth_mask(m['mask'], max_gap_size)
+            if solidify_px:
+                m['mask'] = _solidify_mask(m['mask'], solidify_px)
 
 
 def _enforce_mask_subset_invariant(masks):
@@ -394,7 +458,7 @@ def _growth_intensity_floor(roi, cy_roi, cx_roi, floor_mode,
 def _priority_region_grow(roi, cy_roi, cx_roi, soma_outline_roi,
                           intensity_floor, intensity_floor_map,
                           territory_roi, my_label, max_radius_px_sq,
-                          largest_target_px):
+                          largest_target_px, bridge_px=0):
     """Brightest-first priority region growing from the soma seed.
 
     Shared core of the single-soma mask growers. Seeds the growth with the soma
@@ -402,6 +466,24 @@ def _priority_region_grow(roi, cy_roi, cx_roi, soma_outline_roi,
     brightest 4-connected neighbour above the intensity floor, within the
     watershed territory and the circular constraint, until the largest target
     area is reached. Returns ``(growth_order, soma_seed_count)``.
+
+    ``bridge_px`` (0 = off) lets the frontier cross a run of up to that many
+    sub-threshold pixels when signal continues on the far side. A process that
+    dips out of the focal plane for a few pixels otherwise stops the growth
+    dead, and everything past the break is lost -- the cell reads as truncated,
+    or as beaded and dystrophic when it is neither. Filling holes in the
+    finished mask cannot fix that: the growth never reached the far side, so
+    there is nothing there to enclose a hole.
+
+    A bridge is only taken when a pixel within reach passes the floor on its
+    own, and the gap pixels are committed only if that far pixel is actually
+    popped, so an abandoned probe leaves no stub behind. The territory and
+    circular limits apply to every pixel of the bridge, so it cannot leak into
+    a neighbouring cell.
+
+    Returns ``(growth_order, soma_seed_count, bridges_taken)``. The last is how
+    many bridges were actually committed, which is the only way to tell "the
+    span is too short for these breaks" apart from "nothing tried to cross".
     """
     import heapq
     h, w = roi.shape
@@ -418,9 +500,54 @@ def _priority_region_grow(roi, cy_roi, cx_roi, soma_outline_roi,
         dx = c - cx_roi
         return (dy * dy + dx * dx) <= max_radius_px_sq
 
+    def _passes(r, c):
+        """In bounds, above the floor, and inside both limits."""
+        if not (0 <= r < h and 0 <= c < w):
+            return False
+        fv = (intensity_floor_map[r, c] if intensity_floor_map is not None
+              else intensity_floor)
+        return roi[r, c] >= fv and _in_territory(r, c) and _in_circle(r, c)
+
     visited = np.zeros((h, w), dtype=bool)
     growth_order = []
     heap = []
+    bridges_taken = 0
+    # (far pixel) -> the sub-threshold pixels crossed to reach it. Held until
+    # the far pixel is popped so a probe that never pays off adds nothing.
+    bridged_gap = {}
+
+    def _probe_gap(r, c, dr, dc):
+        """Look straight past a sub-threshold run for signal that carries on."""
+        span = []
+        for _ in range(bridge_px):
+            r += dr
+            c += dc
+            if not (0 <= r < h and 0 <= c < w):
+                return None
+            if not (_in_territory(r, c) and _in_circle(r, c)):
+                return None
+            span.append((r, c))
+            nr, nc = r + dr, c + dc
+            if _passes(nr, nc):
+                return nr, nc, span
+        return None
+
+    def _push_neighbours(r, c):
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nr, nc = r + dr, c + dc
+            if not (0 <= nr < h and 0 <= nc < w) or visited[nr, nc]:
+                continue
+            if _passes(nr, nc):
+                visited[nr, nc] = True
+                heapq.heappush(heap, (-roi[nr, nc], nr, nc))
+            elif bridge_px > 0:
+                got = _probe_gap(r, c, dr, dc)
+                if got is not None:
+                    fr, fc, span = got
+                    if not visited[fr, fc]:
+                        visited[fr, fc] = True
+                        bridged_gap[(fr, fc)] = span
+                        heapq.heappush(heap, (-roi[fr, fc], fr, fc))
 
     soma_seed_count = 0
     if soma_outline_roi is not None:
@@ -431,38 +558,36 @@ def _priority_region_grow(roi, cy_roi, cx_roi, soma_outline_roi,
                 growth_order.append((sr, sc))
                 soma_seed_count += 1
         for sr, sc in zip(soma_ys, soma_xs):
-            for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-                nr, nc = sr + dr, sc + dc
-                if 0 <= nr < h and 0 <= nc < w and not visited[nr, nc]:
-                    floor_val = intensity_floor_map[nr, nc] if intensity_floor_map is not None else intensity_floor
-                    if roi[nr, nc] >= floor_val and _in_territory(nr, nc) and _in_circle(nr, nc):
-                        visited[nr, nc] = True
-                        heapq.heappush(heap, (-roi[nr, nc], nr, nc))
+            _push_neighbours(sr, sc)
 
     if soma_seed_count == 0:
         visited[cy_roi, cx_roi] = True
         growth_order.append((cy_roi, cx_roi))
         soma_seed_count = 1
-        for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-            nr, nc = cy_roi + dr, cx_roi + dc
-            if 0 <= nr < h and 0 <= nc < w and not visited[nr, nc]:
-                floor_val = intensity_floor_map[nr, nc] if intensity_floor_map is not None else intensity_floor
-                if roi[nr, nc] >= floor_val and _in_territory(nr, nc) and _in_circle(nr, nc):
-                    visited[nr, nc] = True
-                    heapq.heappush(heap, (-roi[nr, nc], nr, nc))
+        _push_neighbours(cy_roi, cx_roi)
 
     while heap and len(growth_order) < largest_target_px:
         neg_intensity, r, c = heapq.heappop(heap)
+        # Commit the gap first, so the mask stays one connected piece at every
+        # prefix length -- the masks are prefixes of this list.
+        span = bridged_gap.pop((r, c), None)
+        if span:
+            bridges_taken += 1
+            for br, bc in span:
+                # Two bridges can cross -- a horizontal probe and a vertical one
+                # share the pixel where their lines meet. Appending it twice
+                # would put a duplicate in growth_order, and since the masks are
+                # PREFIXES of that list, the running count would reach each
+                # target area a pixel early and the mask would come out smaller
+                # than asked for. Already committed means already in the mask,
+                # at an earlier prefix, so connectivity is unaffected.
+                if not visited[br, bc]:
+                    visited[br, bc] = True
+                    growth_order.append((br, bc))
         growth_order.append((r, c))
-        for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-            nr, nc = r + dr, c + dc
-            if 0 <= nr < h and 0 <= nc < w and not visited[nr, nc]:
-                floor_val = intensity_floor_map[nr, nc] if intensity_floor_map is not None else intensity_floor
-                if roi[nr, nc] >= floor_val and _in_territory(nr, nc) and _in_circle(nr, nc):
-                    visited[nr, nc] = True
-                    heapq.heappush(heap, (-roi[nr, nc], nr, nc))
+        _push_neighbours(r, c)
 
-    return growth_order, soma_seed_count
+    return growth_order, soma_seed_count, bridges_taken
 
 
 def _grow_masks_for_soma(args):
@@ -485,6 +610,9 @@ def _grow_masks_for_soma(args):
     floor_mode = args[20] if len(args) > 20 else 'percent'
     # Optional whole-image max so the percent floor matches the preview.
     global_max = args[21] if len(args) > 21 else None
+    # Optional gap-bridging span in pixels (0 = off).
+    bridge_px = int(args[22]) if len(args) > 22 else 0
+    solidify_px = int(args[23]) if len(args) > 23 else 0
 
     y_min, y_max, x_min, x_max = roi_bounds
     roi = roi_data  # already float64
@@ -519,11 +647,14 @@ def _grow_masks_for_soma(args):
             min_intensity_percent, local_intensity_window, global_max=global_max)
 
     # Priority region growing (shared core).
-    growth_order, soma_seed_count = _priority_region_grow(
+    growth_order, soma_seed_count, bridges_taken = _priority_region_grow(
         roi, cy_roi, cx_roi, soma_outline_roi,
         intensity_floor, intensity_floor_map,
         territory_roi_data, my_territory_label,
-        max_radius_px_sq, largest_target_px)
+        max_radius_px_sq, largest_target_px, bridge_px)
+    if bridge_px:
+        print(f"    {soma_id}: {bridges_taken} break(s) crossed "
+              f"(span {bridge_px} px)")
 
     soma_area_px = soma_seed_count
     masks = []
@@ -578,190 +709,12 @@ def _grow_masks_for_soma(args):
                 masks[idx]['duplicate'] = True
 
     if smooth_enabled:
-        _smooth_masks(masks, smooth_gap_size)
+        _smooth_masks(masks, smooth_gap_size, solidify_px)
 
     # Enforce subset invariant: every smaller mask ⊆ every larger mask
     _enforce_mask_subset_invariant(masks)
 
     return masks
-
-
-def _branch_extends_past(touching, proc_labeled, proc_sizes, ring, blob_center,
-                         soma_center, distal_min_len_px, distal_cos):
-    """True if a process leaves the blob on the far side from the soma.
-
-    For each thin-process branch touching the blob, the vector from the blob
-    centre to where it attaches is compared with the direction toward the soma.
-    A branch whose attachment points *away* from the soma (cosine below
-    ``distal_cos``) and is at least ``distal_min_len_px`` long means the process
-    continues past the bulb — so it is not a clean terminal bulb.
-    """
-    cy, cx = blob_center
-    v_s = np.array([soma_center[0] - cy, soma_center[1] - cx], dtype=float)
-    ns = np.linalg.norm(v_s) + 1e-9
-    for t in touching:
-        if proc_sizes[t] < distal_min_len_px:
-            continue
-        ty, tx = np.nonzero((proc_labeled == t) & ring)
-        if ty.size == 0:
-            continue
-        v_t = np.array([ty.mean() - cy, tx.mean() - cx], dtype=float)
-        cos = float(v_t @ v_s / (np.linalg.norm(v_t) * ns + 1e-9))
-        if cos < distal_cos:
-            return True
-    return False
-
-
-def _detect_bulbous_endings(mask, pixel_size, min_bulb_diameter_um=1.4,
-                            soma_mask=None, soma_area_um2=None, soma_margin=1.3,
-                            open_radius_px=None, soma_dilation_px=3,
-                            min_tip_dist_factor=1.5, min_conn_len_px=10,
-                            max_connections=1, distal_min_len_px=4,
-                            distal_cos=-0.2):
-    """Detect bulbous terminal swellings (ATP-sensor end-bulbs) on microglia.
-
-    A bulb is a rounded terminal lobe: a blob connected to the rest of the cell
-    by exactly one thin process. The skeleton branches *inside* these lobes, so
-    endpoint-based detection fails; instead we isolate blobs morphologically.
-
-    Steps:
-      1. Morphological opening with a disk removes the thin processes, leaving the
-         soma/body and the rounded lobes as components. The disk radius adapts to
-         the cell: when ``open_radius_px`` is None it is sized just above this
-         cell's own process half-width (so thick-branched cells get a larger disk
-         and thin-branched cells a smaller one); pass a number to force a radius.
-      2. Drop the component containing the soma/body.
-      3. Keep blobs whose diameter (2 x max distance-transform radius) is at least
-         ``min_bulb_diameter_um`` and that lie at least ``min_tip_dist_factor``
-         soma-radii from the soma centre.
-      4. Terminal test: count the thin-process skeleton branches (length
-         >= ``min_conn_len_px``) that touch the blob; keep it only if that count
-         is <= ``max_connections`` (1). A junction has two or more, so it is
-         rejected. The opening itself enforces the thin-neck requirement (a thick
-         stub straight off the body stays attached and is excluded with it).
-
-    Returns a dict with ``num_bulbous_endings``, ``mean_bulb_diameter_um`` and
-    ``beading_index`` (bulbs per process tip), plus ``bulb_coords`` — (row, col)
-    of each bulb centre for an optional overlay.
-    """
-    from skimage.morphology import skeletonize, opening, disk
-
-    result = {
-        'num_bulbous_endings': 0,
-        'mean_bulb_diameter_um': 0.0,
-        'beading_index': 0.0,
-        'bulb_coords': [],
-    }
-
-    binary = (mask > 0)
-    if not np.any(binary):
-        return result
-
-    radius = ndimage.distance_transform_edt(binary)
-    skeleton = skeletonize(binary)
-    struct = np.ones((3, 3), dtype=int)
-
-    # Locate the soma (centre + radius) for the body exclusion and distance gate.
-    use_real_soma = (soma_mask is not None
-                     and np.shape(soma_mask) == binary.shape
-                     and np.any(soma_mask))
-    if use_real_soma:
-        soma_bin = (np.asarray(soma_mask) > 0)
-        srows, scols = np.nonzero(soma_bin)
-        soma_center = (float(srows.mean()), float(scols.mean()))
-        soma_radius_px = np.sqrt(srows.size / np.pi)
-        soma_region = soma_bin
-        if soma_dilation_px and soma_dilation_px > 0:
-            soma_region = ndimage.binary_dilation(soma_region,
-                                                  iterations=int(soma_dilation_px))
-    else:
-        soma_center = np.unravel_index(int(np.argmax(radius)), radius.shape)
-        if soma_area_um2 and soma_area_um2 > 0:
-            soma_radius_px = np.sqrt(soma_area_um2 / np.pi) / pixel_size
-        else:
-            soma_radius_px = float(radius[soma_center])
-        rr, cc = np.indices(binary.shape)
-        soma_region = (np.hypot(rr - soma_center[0],
-                                cc - soma_center[1]) <= soma_radius_px * soma_margin)
-
-    # Size the opening disk. If not forced, set it just above this cell's own
-    # process half-width (25th percentile of thickness along the non-soma
-    # skeleton), capped below the bulb size floor so qualifying lobes survive.
-    if open_radius_px is None:
-        proc_dt = radius[skeleton & ~soma_region]
-        thin_half = float(np.percentile(proc_dt, 25)) if proc_dt.size else 2.0
-        ceiling = max(3, int((min_bulb_diameter_um / pixel_size) / 2.0) - 1)
-        open_radius_px = int(min(max(round(thin_half + 2), 3), ceiling))
-
-    # Isolate rounded blobs (soma/body + lobes) by removing thin processes.
-    opened = opening(binary, disk(int(open_radius_px)))
-    labeled, n_labels = ndimage.label(opened, structure=struct)
-    if n_labels == 0:
-        return result
-
-    # The soma/body is the component at the soma centre (or the one most
-    # overlapping the soma region).
-    sc = (int(round(soma_center[0])), int(round(soma_center[1])))
-    soma_label = labeled[sc] if (0 <= sc[0] < labeled.shape[0]
-                                 and 0 <= sc[1] < labeled.shape[1]) else 0
-    if soma_label == 0:
-        overlap = labeled[soma_region]
-        overlap = overlap[overlap > 0]
-        if overlap.size:
-            soma_label = int(np.bincount(overlap).argmax())
-
-    # Thin-process skeleton (blobs removed) — used to count real connections.
-    proc_skel = skeleton & ~opened
-    proc_labeled, _ = ndimage.label(proc_skel, structure=struct)
-    proc_sizes = np.bincount(proc_labeled.ravel())
-
-    min_bulb_radius_px = (min_bulb_diameter_um / pixel_size) / 2.0
-    min_tip_dist_px = min_tip_dist_factor * soma_radius_px
-
-    coords = []
-    diameters = []
-    for lab in range(1, n_labels + 1):
-        if lab == soma_label:
-            continue
-        comp = (labeled == lab)
-        blob_radius = float(radius[comp].max())
-        if blob_radius < min_bulb_radius_px:
-            continue
-        ys, xs = np.nonzero(comp)
-        cy, cx = ys.mean(), xs.mean()
-        if np.hypot(cy - soma_center[0], cx - soma_center[1]) < min_tip_dist_px:
-            continue
-        # Count substantial thin-process branches touching the blob.
-        ring = ndimage.binary_dilation(comp, iterations=2)
-        touching = set(np.unique(proc_labeled[ring & proc_skel])) - {0}
-        n_conn = sum(1 for t in touching if proc_sizes[t] >= min_conn_len_px)
-        if n_conn > max_connections:
-            continue  # junction, not a terminal bulb
-        # A bulb is terminal: the connecting process must not continue PAST it.
-        # Reject if any process leaves the blob on the far side from the soma.
-        if _branch_extends_past(touching, proc_labeled, proc_sizes, ring,
-                                (cy, cx), soma_center, distal_min_len_px, distal_cos):
-            continue
-        peak = np.unravel_index(int(np.argmax(np.where(comp, radius, 0))),
-                                radius.shape)
-        coords.append((int(peak[0]), int(peak[1])))
-        diameters.append(2.0 * blob_radius * pixel_size)
-
-    if not coords:
-        return result
-
-    # Beading index: bulbs per process tip (degree-1 skeleton endpoints, non-soma).
-    skel_nosoma = skeleton & ~soma_region
-    su = skel_nosoma.astype(np.uint8)
-    nbr = ndimage.convolve(su, np.ones((3, 3), dtype=np.uint8),
-                           mode='constant', cval=0) - su
-    n_tips = int(np.count_nonzero(skel_nosoma & (nbr == 1)))
-
-    result['num_bulbous_endings'] = len(coords)
-    result['mean_bulb_diameter_um'] = round(float(np.mean(diameters)), 4)
-    result['beading_index'] = round(len(coords) / n_tips, 4) if n_tips else 0.0
-    result['bulb_coords'] = coords
-    return result
 
 
 # ============================================================================
@@ -928,6 +881,49 @@ def _vessel_binary(cd31, pixel_size_um, use_tubeness=False,
     return vessels, thr
 
 
+def _skeleton_length_um(skel, pixel_size_um):
+    """Skeleton length, with a diagonal step counted as sqrt(2) pixels.
+
+    Counting skeleton PIXELS treats a diagonal run as no longer than an
+    orthogonal one, so a vessel at 45 degrees measures 1/sqrt(2) = 0.71 of its
+    true length. Vessels run at every angle, so that is a systematic
+    underestimate of length density -- and it is worst at the angles a dense
+    bed has plenty of, not at some rare edge case.
+
+    Counts each adjacency once, from one side only, which is why the slices do
+    not overlap.
+    """
+    s = np.asarray(skel) > 0
+    if not np.any(s):
+        return 0.0
+    n_orth = (int(np.count_nonzero(s[:, :-1] & s[:, 1:]))
+              + int(np.count_nonzero(s[:-1, :] & s[1:, :])))
+    n_diag = (int(np.count_nonzero(s[:-1, :-1] & s[1:, 1:]))
+              + int(np.count_nonzero(s[:-1, 1:] & s[1:, :-1])))
+    return (n_orth + n_diag * float(np.sqrt(2.0))) * float(pixel_size_um)
+
+
+def _count_branch_points(skel):
+    """Number of skeleton junctions, each counted ONCE.
+
+    A junction is normally several adjacent skeleton pixels that all have three
+    or more neighbours, so counting pixels reports a single Y as two or three
+    branch points. Taking connected clusters of junction pixels makes one
+    junction count as one.
+    """
+    s = np.asarray(skel) > 0
+    if not np.any(s):
+        return 0
+    u = s.astype(np.uint8)
+    nbr = ndimage.convolve(u, np.ones((3, 3), np.uint8),
+                           mode='constant', cval=0) - u
+    junction = s & (nbr >= 3)
+    if not np.any(junction):
+        return 0
+    _, n = ndimage.label(junction, structure=np.ones((3, 3), dtype=int))
+    return int(n)
+
+
 def _segment_vessels(cd31, pixel_size_um, min_object_um2=5.0, close_radius_px=2,
                      use_tubeness=False, sigmas=_VESSEL_TUBENESS_SIGMAS,
                      thr_scale=1.0, vessel_mask=None, target_area_frac=None):
@@ -940,9 +936,12 @@ def _segment_vessels(cd31, pixel_size_um, min_object_um2=5.0, close_radius_px=2,
     ``use_tubeness`` to enhance tube-like CD31 (Sato) before thresholding.
     """
     img = np.asarray(cd31, dtype=np.float64)
+    # With no vessel found, area, length and branch density are genuinely zero
+    # -- but there is no diameter to report, and a 0.0 there would read as
+    # "vessels of zero width" rather than "no vessel was found".
     empty = (np.zeros(img.shape, dtype=bool), {
         'vessel_area_fraction': 0.0, 'vessel_length_density_um_per_um2': 0.0,
-        'vessel_branchpoint_density_per_mm2': 0.0, 'vessel_mean_diameter_um': 0.0,
+        'vessel_branchpoint_density_per_mm2': 0.0, 'vessel_mean_diameter_um': '',
         'vessel_threshold': 0.0})
     if vessel_mask is not None:
         # Caller supplied a reviewed/edited mask — measure that instead.
@@ -958,18 +957,23 @@ def _segment_vessels(cd31, pixel_size_um, min_object_um2=5.0, close_radius_px=2,
     from skimage.morphology import skeletonize
     area_um2 = vessels.size * (pixel_size_um ** 2)
     skel = skeletonize(vessels)
-    skel_len_um = int(skel.sum()) * pixel_size_um
+    skel_len_um = _skeleton_length_um(skel, pixel_size_um)
     dt = ndimage.distance_transform_edt(vessels)
-    mean_diam_um = float(2 * dt[skel].mean() * pixel_size_um) if skel.any() else 0.0
-    su = skel.astype(np.uint8)
-    nbr = ndimage.convolve(su, np.ones((3, 3), np.uint8),
-                           mode='constant', cval=0) - su
-    n_branch = int(np.count_nonzero(skel & (nbr >= 3)))
+    # 2 x the distance transform along the centreline. NOTE this runs about
+    # half a pixel high on a straight tube: the transform measures to the
+    # nearest background pixel CENTRE, which sits half a pixel outside the
+    # wall. Left as-is rather than silently recalibrated, because it is the
+    # conventional definition and changing it would move every number already
+    # measured -- but at 0.316 um/px it is roughly +0.16 um on every vessel.
+    mean_diam_um = (float(2 * dt[skel].mean() * pixel_size_um)
+                    if skel.any() else None)
+    n_branch = _count_branch_points(skel)
     metrics = {
         'vessel_area_fraction': round(float(vessels.mean()), 4),
         'vessel_length_density_um_per_um2': round(skel_len_um / area_um2, 6),
         'vessel_branchpoint_density_per_mm2': round(n_branch / (area_um2 / 1e6), 2),
-        'vessel_mean_diameter_um': round(mean_diam_um, 3),
+        'vessel_mean_diameter_um': (round(mean_diam_um, 3)
+                                    if mean_diam_um is not None else ''),
         'vessel_threshold': round(thr, 2),
     }
     return vessels, metrics
@@ -995,24 +999,41 @@ def _quantify_leakage(vessel_mask, tracer, pixel_size_um,
     vessel_mask = vessel_mask > 0
     intra = t[vessel_mask]
     extra = t[~vessel_mask]
-    intra_mean = float(intra.mean()) if intra.size else 0.0
-    extra_mean = float(extra.mean()) if extra.size else 0.0
+    # NOTHING here is defined when segmentation found no vessel: there is no
+    # lumen to average, no barrier to be intact, and "outside the vessels" is
+    # the whole frame. Reporting 0.0 for the leakage index in that case reads
+    # as a perfectly intact barrier, which is the opposite of "this could not
+    # be measured". Blank means blank.
+    has_vessel = bool(intra.size)
+    intra_mean = float(intra.mean()) if has_vessel else None
+    extra_mean = float(extra.mean()) if extra.size else None
     # Extravascular signal footprint: parenchymal pixels brighter than the
-    # in-vessel median (i.e. tracer that has clearly left the lumen).
-    leak_thr = float(np.median(intra)) if intra.size else 0.0
-    extra_frac = float((extra > leak_thr).mean()) if extra.size else 0.0
+    # in-vessel median (i.e. tracer that has clearly left the lumen). Needs a
+    # lumen to set that median, so it goes with the rest.
+    if has_vessel and extra.size:
+        extra_frac = float((extra > float(np.median(intra))).mean())
+    else:
+        extra_frac = None
     m = {
-        'intravascular_mean': round(intra_mean, 3),
-        'extravascular_mean': round(extra_mean, 3),
-        'leakage_index': round(extra_mean / intra_mean, 4) if intra_mean > 0 else 0.0,
-        'extravascular_area_fraction': round(extra_frac, 4),
+        'intravascular_mean': round(intra_mean, 3) if has_vessel else '',
+        'extravascular_mean': (round(extra_mean, 3)
+                               if extra_mean is not None else ''),
+        'leakage_index': (round(extra_mean / intra_mean, 4)
+                          if (has_vessel and intra_mean > 0
+                              and extra_mean is not None) else ''),
+        'extravascular_area_fraction': (round(extra_frac, 4)
+                                        if extra_frac is not None else ''),
     }
     dist_um = ndimage.distance_transform_edt(~vessel_mask) * pixel_size_um
     for i in range(len(ring_edges_um) - 1):
         lo, hi = ring_edges_um[i], ring_edges_um[i + 1]
-        ring = (dist_um > lo) & (dist_um <= hi)
+        ring = (dist_um > lo) & (dist_um <= hi) if has_vessel else None
+        # A ring that does not exist -- no vessel, or the frame is not wide
+        # enough to hold it -- has no mean. 0.0 would read as "no tracer that
+        # far out", which is a measurement, not a gap.
         m['perivasc_%g_%gum_mean' % (lo, hi)] = (
-            round(float(t[ring].mean()), 3) if np.any(ring) else 0.0)
+            round(float(t[ring].mean()), 3)
+            if (ring is not None and np.any(ring)) else '')
     return m
 
 
@@ -1022,9 +1043,67 @@ def _quantify_leakage(vessel_mask, tracer, pixel_size_um,
 _JUXTAVASCULAR_MAX_UM = 10.0
 
 
+#: Distances out from the microglia footprint at which tracer exposure is
+#: measured, every run. 0 is the mask itself; the rest say how far into the
+#: surrounding tissue to look, because a cell is bathed in the tracer standing
+#: around it and a thin process covers almost no parenchyma on its own. A run
+#: may add ONE more radius chosen in the BBB dialog.
+_EXPOSURE_RADII_UM = (0.0, 10.0, 20.0, 30.0)
+
+
+def _exposure_radius_tag(radius_um):
+    """Column suffix for one exposure radius: 0 -> 'microglia', 10 -> '10um'.
+
+    A fractional radius becomes e.g. '12p5um' rather than '12.5um' -- a dot in
+    a header is legal CSV but R's read.csv rewrites it, so the column you ask
+    for is not the column you get.
+    """
+    r = float(radius_um)
+    if r <= 0:
+        return 'microglia'
+    if abs(r - round(r)) < 1e-9:
+        return '%dum' % int(round(r))
+    return ('%.1fum' % r).replace('.', 'p')
+
+
+def _exposure_regions(mask, pixel_size_um, radii_um):
+    """{radius: boolean region} for ``mask`` grown outward by each radius.
+
+    ONE distance transform, thresholded at every radius, on a crop sized for
+    the largest one -- not a dilation per radius, and not over the whole frame.
+    BBB runs this once per cell per image, so both matter. Growth is clipped at
+    the image edge, which is correct: there is no data past the border.
+    """
+    m = np.asarray(mask) > 0
+    radii = [float(r) for r in radii_um]
+    if not np.any(m):
+        return {r: m for r in radii}
+    ps = max(float(pixel_size_um), 1e-9)
+    r_px_max = int(round(max(radii) / ps)) if radii else 0
+    out = {}
+    if r_px_max <= 0:
+        return {r: m for r in radii}
+    h, w = m.shape
+    ys, xs = np.nonzero(m)
+    y0 = max(int(ys.min()) - r_px_max - 1, 0)
+    y1 = min(int(ys.max()) + r_px_max + 2, h)
+    x0 = max(int(xs.min()) - r_px_max - 1, 0)
+    x1 = min(int(xs.max()) + r_px_max + 2, w)
+    d = ndimage.distance_transform_edt(~m[y0:y1, x0:x1])
+    for r in radii:
+        if r <= 0:
+            out[r] = m
+            continue
+        grown = np.zeros_like(m)
+        grown[y0:y1, x0:x1] = d <= (r / ps)
+        out[r] = grown
+    return out
+
+
 def _microglia_leakage_exposure(cell_mask, vessel_mask, tracers, pixel_size_um,
-                                dist_um=None, soma_mask=None, cd31=None,
-                                juxta_max_um=_JUXTAVASCULAR_MAX_UM):
+                                dist_um=None, soma_mask=None,
+                                juxta_max_um=_JUXTAVASCULAR_MAX_UM,
+                                halo_radii_um=_EXPOSURE_RADII_UM):
     """Per-microglia leakage exposure to join onto the morphology row.
 
     ``tracers`` is a dict name -> channel array. Returns distance to the nearest
@@ -1032,16 +1111,34 @@ def _microglia_leakage_exposure(cell_mask, vessel_mask, tracers, pixel_size_um,
     cell (the tracer the cell is actually bathed in). ``dist_um`` (a precomputed
     distance-to-vessel map) can be passed to avoid recomputing it per cell.
 
-    ``dist_to_vessel_um`` is measured from the SOMA (``soma_mask`` — the soma
-    outline or a disk at the soma centroid) when provided, NOT the whole arbor,
-    so a single long process touching a vessel doesn't make the cell body read
-    as perivascular. Falls back to the cell footprint if no soma region is given.
+    Every column is prefixed ``bbb_``. The full set, and nothing else:
 
-    Blood-vessel metrics for the cell (analogous to tracer exposure):
-      ``vessel_contact_fraction`` — fraction of the footprint overlapping the
-                                    segmented vessel mask (microglia–vessel contact).
-      ``cd31_exposure_mean``      — mean CD31 (vessel-marker) intensity within
-                                    the footprint, when the ``cd31`` channel is given.
+      ``bbb_dist_to_vessel_um``        soma to nearest vessel
+      ``bbb_juxtavascular``            1 when that distance is within
+                                       ``juxta_max_um``
+      ``bbb_vessel_contact_fraction``  footprint overlapping vessel
+      ``bbb_vessel_contact_area_um2``  the same contact as an absolute area
+      ``bbb_<tracer>_exposure_microglia``  tracer over the footprint
+      ``bbb_<tracer>_exposure_10um``       over the footprint grown 10 um
+      ``bbb_<tracer>_exposure_20um``       ...20 um
+      ``bbb_<tracer>_exposure_30um``       ...30 um
+      ``bbb_<tracer>_exposure_<N>um``      only when the dialog names one more
+      ``bbb_<tracer>_vessel_mean``     tracer INSIDE the vessels within the
+                                       widest of those neighbourhoods -- the
+                                       local blood level, which is the
+                                       denominator a per-cell leak ratio needs
+
+    Every exposure region has the segmented vessel mask removed, so tracer
+    still in the lumen is never counted as tracer the cell is bathed in. An
+    exposure value is blank, never zero, when its region has no extravascular
+    pixel left; ``bbb_<tracer>_vessel_mean`` is blank when no vessel reaches
+    the cell at all.
+
+    ``bbb_dist_to_vessel_um`` is measured from the SOMA (``soma_mask`` -- the
+    soma outline or a disk at the soma centroid) when provided, NOT the whole
+    arbor, so a single long process touching a vessel doesn't make the cell body
+    read as perivascular. Falls back to the cell footprint if no soma region is
+    given.
     """
     m = {}
     vessel_mask = vessel_mask > 0
@@ -1058,31 +1155,65 @@ def _microglia_leakage_exposure(cell_mask, vessel_mask, tracers, pixel_size_um,
             dist_region = sm
     if dist_region is None:
         dist_region = cm
-    d_soma = float(dist_um[dist_region].min())
-    m['dist_to_vessel_um'] = round(d_soma, 3)
-    # Juxtavascular: soma apposed to a vessel wall (standard field convention).
-    # Uses the same soma-based distance, so a lone process touching a vessel
-    # does not make the cell count as juxtavascular.
-    m['juxtavascular'] = 1 if d_soma <= juxta_max_um else 0
-    m['juxtavascular_threshold_um'] = juxta_max_um
-    outside = cm & ~vessel_mask
-    reg = outside if np.any(outside) else cm
-    for name, ch in tracers.items():
-        m['%s_exposure_mean' % name] = round(
-            float(np.asarray(ch, dtype=np.float64)[reg].mean()), 3)
-    # Blood-vessel metrics for this cell.
+    # With NO vessel anywhere in the field, none of the vessel-relative
+    # measures exist. They used to come out as a distance to the frame corner
+    # (the distance transform of an all-background image), a juxtavascular 0
+    # and a contact of 0.0 -- four plausible numbers saying "this cell is not
+    # near a vessel" when the truth is "there was no vessel to be near". Those
+    # rows then pooled with real ones and pulled every mean toward no-contact.
+    any_vessel = bool(vessel_mask.any())
     n_cell = int(cm.sum())
-    overlap = cm & vessel_mask
-    m['vessel_contact_fraction'] = (
-        round(float(overlap.sum()) / n_cell, 4) if n_cell else 0.0)
-    # Contact extent along the vessel wall, in µm² — area of the cell that
-    # actually sits on vessel. Complements the fraction (which is normalised by
-    # cell size, so a big ramified cell and a small round one aren't comparable).
-    m['vessel_contact_area_um2'] = round(
-        float(overlap.sum()) * (pixel_size_um ** 2), 3)
-    if cd31 is not None:
-        m['cd31_exposure_mean'] = round(
-            float(np.asarray(cd31, dtype=np.float64)[cm].mean()), 3)
+    if not any_vessel:
+        m['bbb_dist_to_vessel_um'] = ''
+        m['bbb_juxtavascular'] = ''
+        m['bbb_vessel_contact_fraction'] = ''
+        m['bbb_vessel_contact_area_um2'] = ''
+    else:
+        d_soma = float(dist_um[dist_region].min())
+        m['bbb_dist_to_vessel_um'] = round(d_soma, 3)
+        # Juxtavascular: soma apposed to a vessel wall (standard field
+        # convention). Uses the same soma-based distance, so a lone process
+        # touching a vessel does not make the cell count as juxtavascular.
+        m['bbb_juxtavascular'] = 1 if d_soma <= juxta_max_um else 0
+        # Blood-vessel contact for this cell.
+        overlap = cm & vessel_mask
+        m['bbb_vessel_contact_fraction'] = (
+            round(float(overlap.sum()) / n_cell, 4) if n_cell else 0.0)
+        # Contact extent along the vessel wall, in µm² — area of the cell that
+        # actually sits on vessel. Complements the fraction (which is normalised
+        # by cell size, so a big ramified cell and a small round one are not
+        # comparable).
+        m['bbb_vessel_contact_area_um2'] = round(
+            float(overlap.sum()) * (pixel_size_um ** 2), 3)
+    # Exposure regions: the footprint, and the footprint grown out to each
+    # radius. Vessels come out of every one of them -- tracer still in the
+    # lumen is blood, not leak, and must never count towards what the cell is
+    # exposed to. A region left with no extravascular pixel has no exposure
+    # value at all, and is blank rather than a number: undefined is neither
+    # zero nor the blood value.
+    radii = [float(r) for r in (halo_radii_um or (0.0,))]
+    grown = _exposure_regions(cm, pixel_size_um, radii)
+    sampled = []                       # (column tag, region, has any pixel)
+    for r in radii:
+        reg = grown[r] & ~vessel_mask
+        sampled.append((_exposure_radius_tag(r), reg, bool(reg.any())))
+    # The blood level near THIS cell: vessel pixels inside its widest
+    # neighbourhood. It is the denominator a per-cell leak ratio needs, and
+    # unlike the image-wide intravascular mean it tracks the vessel the cell is
+    # actually next to. Blank when no vessel reaches that far.
+    widest = grown[max(radii)] if radii else cm
+    near_vessel = widest & vessel_mask
+    has_vessel = bool(near_vessel.any())
+    # Every column is prefixed "bbb_" so it is obvious which analysis put it in
+    # the morphology sheet, and the per-image leakage sheet builds its own
+    # columns from the same tracer names.
+    for name, ch in tracers.items():
+        arr = np.asarray(ch, dtype=np.float64)
+        for tag, reg, ok in sampled:
+            m['bbb_%s_exposure_%s' % (name, tag)] = (
+                round(float(arr[reg].mean()), 3) if ok else '')
+        m['bbb_%s_vessel_mean' % name] = (
+            round(float(arr[near_vessel].mean()), 3) if has_vessel else '')
     return m
 
 
@@ -1110,6 +1241,168 @@ def _soma_footprint_mask(shape, centroid, pixel_size_um,
     return m.astype(np.uint8)
 
 
+# ----------------------------------------------------------------------
+# Raw individual-channel folder
+#
+# WHY THIS EXISTS: once channels are merged into an RGB composite, a tracer
+# that images white is high in R, G AND B -- so it is arithmetically identical
+# to a red tracer in the red plane, and no later processing can pull them
+# apart. Reading the individual channel files instead keeps every tracer in its
+# own plane, so "white" never gets counted as "red". Fiji's Split Channels and
+# most exporters write those files as C1-<image>.tif or <image>_C1.tif.
+# ----------------------------------------------------------------------
+
+# <image>_C2 / <image>_ch02 / <image>-channel2  (channel token at the END)
+_BBB_CH_SUFFIX_RE = re.compile(
+    r'^(?P<base>.+?)[ _.\-]*(?:c|ch|channel)[ _\-]?(?P<num>\d{1,2})$', re.IGNORECASE)
+# C2-<image> / ch02_<image>  (channel token at the START, Fiji's own default)
+_BBB_CH_PREFIX_RE = re.compile(
+    r'^(?:c|ch|channel)[ _\-]?(?P<num>\d{1,2})[ _\-]+(?P<base>.+)$', re.IGNORECASE)
+
+
+def _bbb_split_channel_token(stem):
+    """Split a per-channel filename stem into (base, channel number).
+
+    Returns (None, None) when the stem carries no channel token — which is how
+    a whole multi-channel stack sitting in the same folder is recognised.
+    """
+    for rx in (_BBB_CH_PREFIX_RE, _BBB_CH_SUFFIX_RE):
+        m = rx.match(str(stem))
+        if m:
+            base = m.group('base').strip(' _-.')
+            if base:
+                return base, int(m.group('num'))
+    return None, None
+
+
+def _bbb_norm_key(s):
+    """Comparison key for image names: case and punctuation are ignored, so
+    'YR_13-1 Slice 1' and 'yr_13-1_slice_1' are the same image."""
+    return re.sub(r'[^0-9a-z]+', '', str(s).lower())
+
+
+def _index_raw_channel_folder(folder):
+    """Map every TIFF in ``folder`` to the image it belongs to.
+
+    Returns {normalised base: {'channels': {n: path}, 'whole': path}}. A file
+    with a channel token lands in 'channels' keyed by its 1-based channel
+    number; a file without one lands in 'whole' as that image's multi-channel
+    stack. Non-recursive, and never touches the images loaded in MMPS.
+    """
+    index = {}
+    if not folder or not os.path.isdir(folder):
+        return index
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return index
+    for fn in names:
+        if not fn.lower().endswith(('.tif', '.tiff')):
+            continue
+        stem = os.path.splitext(fn)[0]
+        path = os.path.join(folder, fn)
+        base, num = _bbb_split_channel_token(stem)
+        key = _bbb_norm_key(base if base is not None else stem)
+        if not key:
+            continue
+        entry = index.setdefault(key, {'channels': {}, 'whole': None})
+        if base is None:
+            if entry['whole'] is None:
+                entry['whole'] = path
+        else:
+            entry['channels'].setdefault(num, path)
+    return index
+
+
+def _lookup_raw_entry(index, image_name):
+    """Find ``image_name``'s entry in a raw-folder index, or None."""
+    key = _bbb_norm_key(os.path.splitext(os.path.basename(str(image_name)))[0])
+    if not key:
+        return None
+    if key in index:
+        return index[key]
+    # The image loaded in MMPS is often an export of the raw file under a
+    # longer or shorter name ('..._composite', '..._RGB'), so allow one name to
+    # be a prefix of the other. An AMBIGUOUS match is treated as no match --
+    # measuring the wrong image's tracers is worse than measuring none.
+    def _extends(short, long_):
+        """True if ``long_`` is ``short`` plus a suffix that starts a new
+        token. The digit test is the whole point: without it 'Slice_1' matches
+        'Slice_10', which is a different image of the same size, so neither the
+        name nor the shape guard catches it."""
+        return (len(long_) > len(short) and long_.startswith(short)
+                and not long_[len(short)].isdigit())
+
+    hits = [v for k, v in index.items()
+            if k and (_extends(k, key) or _extends(key, k))]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _flatten_single_channel(arr):
+    """Reduce one channel FILE to a single (H, W) plane.
+
+    A split channel is sometimes saved with its LUT applied (an RGB file that
+    is really one channel) or as a Z-stack; both collapse to one plane by
+    taking the maximum, matching how MMPS reads stacks elsewhere.
+    """
+    a = np.squeeze(np.asarray(arr))
+    while a.ndim > 2:
+        # A trailing axis of 3 or 4 is colour only when it is also the SMALLEST
+        # axis; otherwise it is image width and the leading axis is the stack.
+        if a.shape[-1] <= 4 and a.shape[-1] == min(a.shape):
+            # Four planes means RGBA, and alpha is opacity, not signal -- it is
+            # usually a constant 255, which a max() would return for every
+            # pixel, turning the channel into a flat ceiling.
+            if a.shape[-1] == 4:
+                a = a[..., :3]
+            a = a.max(axis=-1)
+        else:
+            a = a.max(axis=0)
+    return a
+
+
+def _load_raw_channel_stack(index, image_name):
+    """Return ((H, W, C) array, description) for ``image_name``'s raw channels,
+    or (None, reason). Channel order follows the file numbers, so C1 is
+    Channel 1 in the dialog."""
+    entry = _lookup_raw_entry(index, image_name)
+    if entry is None:
+        return None, "no matching file in the raw folder"
+    chans = entry.get('channels') or {}
+    if chans:
+        nums = sorted(chans)
+        planes = [_flatten_single_channel(load_tiff_image(chans[n])) for n in nums]
+        shapes = {p.shape for p in planes}
+        if len(shapes) != 1:
+            return None, ("channel files differ in size (%s)"
+                          % ", ".join("%dx%d" % s for s in sorted(shapes)))
+        # Place each plane at ITS OWN channel number, not at its position in
+        # the sorted list. With C3 missing, stacking C1,C2,C4 in order put C4
+        # where the dialog calls Channel 3 -- the wrong fluorophore measured
+        # under the right name, with the dialog still promising "Channel 1 =
+        # C1". A gap is an empty plane instead, which is visible at a glance.
+        by_num = dict(zip(nums, planes))
+        missing = [n for n in range(1, max(nums) + 1) if n not in by_num]
+        blank = np.zeros_like(planes[0])
+        stack = np.stack([by_num.get(n, blank) for n in range(1, max(nums) + 1)],
+                         axis=-1)
+        desc = "%d channel files, C%s" % (len(nums),
+                                          "+C".join(str(n) for n in nums))
+        if missing:
+            desc += (" — C%s missing, left empty so Channel N stays C N"
+                     % "+C".join(str(n) for n in missing))
+        return stack, desc
+    whole = entry.get('whole')
+    if whole:
+        arr = np.asarray(load_tiff_image(whole))
+        if arr.ndim == 2:
+            arr = arr[:, :, None]
+        if arr.ndim != 3:
+            return None, "not readable as multi-channel"
+        return arr, ("%d-channel file %s" % (arr.shape[2], os.path.basename(whole)))
+    return None, "no matching file in the raw folder"
+
+
 def _load_bbb_image(path):
     """Load a multi-channel image as (H, W, C) for BBB analysis. Delegates to the
     shared channel-preserving loader and guarantees a trailing channel axis."""
@@ -1119,15 +1412,40 @@ def _load_bbb_image(path):
     return arr
 
 
+def _channel_rgb01(colour, fallback=(0.0, 0.85, 1.0)):
+    """A channel's display colour as matplotlib 0-1 RGB.
+
+    The BBB figures outline vessels and microglia in the SAME colour those
+    channels are displayed in, so the outline in the figure and the signal in
+    the image are obviously the same thing. Falls back when no channel is
+    assigned (the microglia channel is optional).
+    """
+    if not colour:
+        return fallback
+    try:
+        r, g, b = (float(c) for c in tuple(colour)[:3])
+    except (TypeError, ValueError):
+        return fallback
+    if max(r, g, b) > 1.0:
+        r, g, b = r / 255.0, g / 255.0, b / 255.0
+    return (min(max(r, 0.0), 1.0), min(max(g, 0.0), 1.0), min(max(b, 0.0), 1.0))
+
+
 def _save_bbb_overlay(path, vessel_mask, tracers, cell_masks=None,
-                      vmax_map=None):
+                      vmax_map=None, source_label=None,
+                      vessel_colour=None, cell_colour=None):
     """Save, per tracer, a readable leak map.
 
-    Each panel shows one tracer's intensity as a heatmap WITH a colorbar (so the
-    amount of signal is readable, not just false color), the vessel lumen drawn
-    as a translucent cyan fill + outline (everything inside is intravascular),
-    and microglia as lime outlines. The takeaway: bright heatmap signal OUTSIDE
-    the cyan vessels is tracer that has leaked out of the blood into the tissue.
+    Each panel is the RAW tracer plane as a heatmap WITH a colorbar (so the
+    amount of signal is readable, not just false color), with the PROCESSED
+    layers drawn over it: the segmented vessel lumen as a translucent cyan fill
+    + outline (everything inside is intravascular) and each microglia footprint
+    as a lime outline. The takeaway: bright heatmap signal OUTSIDE the cyan
+    vessels is tracer that has leaked out of the blood into the tissue.
+
+    Keeping the tracer as its own single-channel heatmap — never a merged RGB —
+    is what stops a white-looking tracer from also reading as red.
+    ``source_label`` records on the figure which files those planes came from.
     """
     import matplotlib
     matplotlib.use('Agg')
@@ -1135,7 +1453,12 @@ def _save_bbb_overlay(path, vessel_mask, tracers, cell_masks=None,
 
     names = list(tracers.keys()) or ['tracer']
     vmask = vessel_mask > 0
-    vessel_rgba = (0.0, 0.85, 1.0, 0.35)  # translucent cyan
+    # Outline each structure in the colour ITS OWN channel is displayed in, so
+    # the figure and the image agree: if CD31 shows green, the vessel outline
+    # is green. Falls back to cyan/lime when a channel has no colour assigned.
+    v_rgb = _channel_rgb01(vessel_colour, (0.0, 0.85, 1.0))
+    c_rgb = _channel_rgb01(cell_colour, (0.2, 1.0, 0.2))
+    vessel_rgba = v_rgb + (0.35,)          # translucent fill, same hue
     fig, axes = plt.subplots(1, len(names), figsize=(6.8 * len(names), 6.2),
                              squeeze=False)
     for ax, name in zip(axes[0], names):
@@ -1151,24 +1474,42 @@ def _save_bbb_overlay(path, vessel_mask, tracers, cell_masks=None,
             fill = np.zeros(vmask.shape + (4,), dtype=float)
             fill[vmask] = vessel_rgba
             ax.imshow(fill)
-            ax.contour(vmask, levels=[0.5], colors='cyan', linewidths=0.8)
+            ax.contour(vmask, levels=[0.5], colors=[v_rgb], linewidths=0.8)
         if cell_masks:
             for cm in cell_masks:
-                ax.contour(cm > 0, levels=[0.5], colors='lime', linewidths=0.6)
+                ax.contour(cm > 0, levels=[0.5], colors=[c_rgb], linewidths=0.6)
         cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
         cbar.set_label('%s intensity (a.u.)' % name)
-        ax.set_title(name)
+        ax.set_title('%s (raw) — vessels and microglia outlined in their own '
+                     'channel colours' % name)
         ax.axis('off')
+    if source_label:
+        fig.suptitle('channels from %s' % source_label, fontsize=9, color='0.35')
     fig.tight_layout()
     fig.savefig(path, dpi=110, bbox_inches='tight')
     plt.close(fig)
 
 
 def _save_vessel_seg_preview(path, cd31, pixel_size_um,
-                             sigmas=_VESSEL_TUBENESS_SIGMAS):
-    """Save a 2-panel PNG comparing the CD31 vessel mask WITHOUT tubeness (plain
-    Otsu) vs WITH tubeness (Sato), each as a cyan outline over CD31, so the user
-    can see the difference and decide whether to enable tubeness."""
+                             sigmas=_VESSEL_TUBENESS_SIGMAS,
+                             vessel_mask=None, vessel_colour=None):
+    """Save a PNG of the CD31 vessel segmentation.
+
+    The first panel is THE MASK THAT WAS MEASURED — the one every BBB number in
+    this run comes from, including any hand-drawn marks and whatever
+    sensitivity or target-area rule was accepted in the review window. It is
+    passed in as ``vessel_mask``.
+
+    The other two recompute plain Otsu and tubeness from the raw CD31 at default
+    settings, to show what those rules would have given. They are a comparison,
+    nothing more.
+
+    Keeping that distinction visible is the point. This file used to draw only
+    the two recomputed panels, so after a manual review it showed a mask nobody
+    measured: vessels painted in by hand were simply absent from it, and the
+    obvious reading of a file called "<image>_vessels.png" is that it shows the
+    vessels the run used.
+    """
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -1176,17 +1517,305 @@ def _save_vessel_seg_preview(path, cd31, pixel_size_um,
     tube, _ = _vessel_binary(cd31, pixel_size_um, use_tubeness=True, sigmas=sigmas)
     cd = np.asarray(cd31, dtype=np.float64)
     vmax = float(np.percentile(cd, 99)) if cd.size else 1.0
-    fig, ax = plt.subplots(1, 2, figsize=(13, 6.2))
-    for a, mask, title in ((ax[0], plain, 'CD31 vessels — Otsu (no tubeness)'),
-                           (ax[1], tube, 'CD31 vessels — tubeness (Sato)')):
+
+    # Every panel outlines vessels, so they all take the CD31 channel's own
+    # display colour; the measured one is told apart by a solid, heavier line
+    # against the comparisons' dashed ones, which leaves colour free to mean
+    # "this is the vessel channel".
+    v_rgb = _channel_rgb01(vessel_colour, (0.0, 0.85, 1.0))
+    panels = []
+    if vessel_mask is not None:
+        panels.append((np.asarray(vessel_mask) > 0,
+                       'MASK USED — every BBB number comes from this',
+                       'solid', 1.1))
+    panels.append((plain, 'for comparison: Otsu at default settings',
+                   'dashed', 0.6))
+    panels.append((tube, 'for comparison: tubeness at default settings',
+                   'dashed', 0.6))
+
+    fig, axes = plt.subplots(1, len(panels), figsize=(6.5 * len(panels), 6.2),
+                             squeeze=False)
+    for a, (mask, title, style, lw) in zip(axes[0], panels):
         a.imshow(cd, cmap='gray', vmax=vmax if vmax > 0 else 1.0)
         if np.any(mask):
-            a.contour(mask, levels=[0.5], colors='cyan', linewidths=0.6)
-        a.set_title('%s\narea fraction %.2f%%' % (title, 100.0 * float(mask.mean())))
+            a.contour(mask, levels=[0.5], colors=[v_rgb], linewidths=lw,
+                      linestyles=style)
+        a.set_title('%s\narea fraction %.2f%%'
+                    % (title, 100.0 * float(mask.mean())))
         a.axis('off')
     fig.tight_layout()
     fig.savefig(path, dpi=110, bbox_inches='tight')
     plt.close(fig)
+
+
+BBB_PROGRESS_DIR = 'bbb_progress'
+
+
+def _bbb_checkpoint_path(out_dir, img_base):
+    return os.path.join(out_dir, BBB_PROGRESS_DIR, img_base + '.json')
+
+
+def _bbb_save_checkpoint(out_dir, img_base, vessel_row, cell_rows, settings,
+                         vessel_mask=None, pixel_size_um=None):
+    """Persist one image's BBB result the moment it is finished.
+
+    Everything used to be buffered in memory and written after the LAST image,
+    so an interrupted run wrote nothing at all -- every vessel reviewed in it
+    was lost, and vessel review is the expensive part. One file per image means
+    the work survives whatever ends the run, and a later run can pick up from
+    the images that are still missing.
+
+    The reviewed mask is saved beside the numbers so resuming does not have to
+    ask about an image again: the review IS the expensive decision, and it is
+    the one thing that was never recoverable.
+    """
+    try:
+        d = os.path.join(out_dir, BBB_PROGRESS_DIR)
+        os.makedirs(d, exist_ok=True)
+        payload = {
+            'image': img_base,
+            'saved_at': datetime.datetime.now().isoformat(timespec='seconds'),
+            'vessel_row': vessel_row,
+            'cell_rows': cell_rows,
+            'settings': settings or {},
+        }
+        if vessel_mask is not None:
+            mpath = os.path.join(d, img_base + '_vesselmask.tif')
+            try:
+                tifffile.imwrite(mpath,
+                                 (np.asarray(vessel_mask) > 0).astype(np.uint8))
+                payload['vessel_mask_file'] = os.path.basename(mpath)
+            except Exception:
+                pass
+        # Write beside the target and rename, so a crash mid-write cannot leave
+        # a half-written checkpoint that reads as a finished image.
+        tmp = os.path.join(d, img_base + '.json.part')
+        with open(tmp, 'w') as f:
+            json.dump(payload, f, separators=(',', ':'))
+        os.replace(tmp, _bbb_checkpoint_path(out_dir, img_base))
+        return True
+    except Exception:
+        return False
+
+
+def _bbb_load_checkpoints(out_dir):
+    """Every finished image, as {img_base: payload}. Unreadable ones are skipped."""
+    out = {}
+    d = os.path.join(out_dir, BBB_PROGRESS_DIR)
+    if not os.path.isdir(d):
+        return out
+    for fn in sorted(os.listdir(d)):
+        if not fn.endswith('.json'):
+            continue
+        try:
+            with open(os.path.join(d, fn)) as f:
+                payload = json.load(f)
+            base = payload.get('image') or os.path.splitext(fn)[0]
+            if payload.get('vessel_row') is not None:
+                out[base] = payload
+        except Exception:
+            continue
+    return out
+
+
+def _bbb_load_checkpoint_mask(out_dir, payload):
+    """The reviewed vessel mask for a finished image, or None."""
+    fn = payload.get('vessel_mask_file')
+    if not fn:
+        return None
+    try:
+        arr = tifffile.imread(os.path.join(out_dir, BBB_PROGRESS_DIR, fn))
+        return (np.asarray(arr) > 0)
+    except Exception:
+        return None
+
+
+def _attach_bbb_columns(rows, fieldnames, out_dir, morphology_path):
+    """Carry the per-cell BBB columns into a merge that did not read them.
+
+    The BBB columns are written into combined_morphology_results.csv, or into
+    bbb_microglia_exposure.csv when that master did not exist yet. The ImageJ
+    merge reads ONE morphology CSV -- whichever was picked in its dialog -- so
+    choosing a simple-characteristics export, or having BBB fall back to the
+    standalone file, silently produced a merged sheet with no BBB columns at
+    all. Nothing errored; the columns were simply not in the file it read.
+
+    Looks for them in the other place and joins on image_name + soma_id.
+    Returns the column names added, or [] if there were none to add.
+    """
+    import csv as _csv
+
+    def _norm(name):
+        n = str(name).strip()
+        low = n.lower()
+        if low.endswith('.tiff'):
+            return n[:-5]
+        if low.endswith('.tif'):
+            return n[:-4]
+        return n
+
+    if not rows or 'image_name' not in fieldnames or 'soma_id' not in fieldnames:
+        return []
+
+    here = os.path.abspath(morphology_path or '')
+    for cand in ('combined_morphology_results.csv',
+                 'bbb_microglia_exposure.csv'):
+        path = os.path.join(out_dir, cand)
+        if not os.path.exists(path) or os.path.abspath(path) == here:
+            continue
+        try:
+            with open(path, newline='') as f:
+                reader = _csv.DictReader(f)
+                # Only the columns this sheet does NOT already have. With two
+                # tracers a sheet can carry bbb_bsa_* and still be missing
+                # bbb_dextran_*; bailing on "has any bbb_ column" would leave
+                # the second tracer's numbers out and look like the first bug.
+                cols = [c for c in (reader.fieldnames or [])
+                        if c.startswith('bbb_') and c not in fieldnames]
+                if not cols:
+                    continue
+                lut = {}
+                for r in reader:
+                    vals = {c: r.get(c, '') for c in cols}
+                    if any(str(v).strip() for v in vals.values()):
+                        lut[(_norm(r.get('image_name', '')),
+                             str(r.get('soma_id', '')).strip())] = vals
+        except Exception:
+            continue
+        if not lut:
+            continue
+        hit = 0
+        for row in rows:
+            got = lut.get((_norm(row.get('image_name', '')),
+                           str(row.get('soma_id', '')).strip()))
+            if got:
+                row.update(got)
+                hit += 1
+            else:
+                for c in cols:
+                    row.setdefault(c, '')
+        if hit:
+            return cols
+    return []
+
+
+def _bbb_channel_count(path):
+    """How many channels a TIFF has, WITHOUT reading its pixels.
+
+    Opening the BBB panel used to load a whole multi-channel image off disk to
+    ask it ``shape[2]`` -- the one and only thing the panel wants from it. On a
+    large stack over a USB drive that is seconds of the main thread blocked
+    before anything appears, which macOS renders as a beachball and, if you
+    click through it, by hiding the app. It read as a crash.
+
+    tifffile exposes the series shape from the header alone, so this costs a
+    seek instead of a read. Returns None when it cannot tell.
+    """
+    try:
+        with tifffile.TiffFile(path) as tf:
+            shape = tf.series[0].shape
+    except Exception:
+        return None
+    if not shape:
+        return None
+    if len(shape) == 2:
+        return 1
+    # Channels are the smallest axis of a plain multi-channel plane; a (C,Y,X)
+    # and a (Y,X,C) file are both common, and a size-2 axis is never an image
+    # dimension here.
+    if len(shape) == 3:
+        y_x = sorted(shape)[-2:]
+        for ax in shape:
+            if ax not in y_x or shape.count(ax) > 1 and ax == min(shape):
+                return int(ax)
+        return int(min(shape))
+    return int(min(shape))
+
+
+def _bbb_adopt_prior_csv(out_dir, already_done):
+    """Recognise images finished BEFORE checkpoints existed, from the CSVs.
+
+    A run that predates ``bbb_progress/`` still left its results on disk: one
+    row per image in bbb_vessel_leakage.csv, and the per-cell BBB columns in
+    combined_morphology_results.csv. That is enough to know the image is done
+    and to carry its numbers forward, which is the whole point -- the user
+    should not re-review 50 vessels because the app changed underneath them.
+
+    What cannot be recovered is the reviewed MASK; a PNG preview is a picture,
+    not a mask. So an adopted image is carried as numbers only: it is skipped
+    on a later run and its rows are written out again, but it cannot be
+    re-measured without reviewing it again. Re-running that image deliberately
+    is always available, and replaces this.
+
+    Returns {img_base: payload} for images not already in ``already_done``.
+    """
+    import csv as _csv
+    adopted = {}
+    vpath = os.path.join(out_dir, 'bbb_vessel_leakage.csv')
+    if not os.path.exists(vpath):
+        return adopted
+
+    def _norm(name):
+        n = str(name).strip()
+        low = n.lower()
+        if low.endswith('.tiff'):
+            return n[:-5]
+        if low.endswith('.tif'):
+            return n[:-4]
+        return n
+
+    try:
+        with open(vpath, newline='') as f:
+            for row in _csv.DictReader(f):
+                base = _norm(row.get('image_name', ''))
+                if not base or base in already_done:
+                    continue
+                adopted[base] = {'image': base, 'vessel_row': dict(row),
+                                 'cell_rows': [], 'settings': {},
+                                 'adopted_from_csv': True}
+    except Exception:
+        return {}
+    if not adopted:
+        return adopted
+
+    # Per-cell rows: the master sheet if the merge already happened, otherwise
+    # the standalone file. Only the BBB columns are carried -- the morphology
+    # columns belong to the master and must not be written back from here.
+    for cpath, only_bbb in (
+            (os.path.join(out_dir, 'bbb_microglia_exposure.csv'), False),
+            (os.path.join(out_dir, 'combined_morphology_results.csv'), True)):
+        if not os.path.exists(cpath):
+            continue
+        try:
+            with open(cpath, newline='') as f:
+                reader = _csv.DictReader(f)
+                fields = list(reader.fieldnames or [])
+                if 'image_name' not in fields or 'soma_id' not in fields:
+                    continue
+                # Every per-cell BBB column is bbb_-prefixed by contract
+                # (see _microglia_leakage_exposure), tracer name included, so
+                # the prefix is the whole rule. This used to also match two
+                # suffixes that no column actually has -- a guess at tracer
+                # naming that matched nothing and would have broken the moment
+                # a tracer was named something else.
+                keep = [c for c in fields
+                        if not only_bbb or c.startswith('bbb_')]
+                for row in reader:
+                    base = _norm(row.get('image_name', ''))
+                    payload = adopted.get(base)
+                    if payload is None:
+                        continue
+                    vals = {c: row.get(c, '') for c in keep}
+                    if not any(str(v).strip() for v in vals.values()):
+                        continue      # this cell was never covered by a run
+                    vals['image_name'] = base
+                    vals['soma_id'] = row.get('soma_id', '')
+                    payload['cell_rows'].append(vals)
+        except Exception:
+            continue
+        if any(p['cell_rows'] for p in adopted.values()):
+            break
+    return adopted
 
 
 def _merge_bbb_into_morphology(csv_path, cell_rows, bbb_cols):
@@ -2665,17 +3294,16 @@ class MorphologyCalculator:
         self.pixel_size = pixel_size_um
         # Note: use_imagej parameter kept for backwards compatibility but not used
 
-    def calculate_all_parameters(self, cell_mask, soma_centroid, soma_area_um2=None,
-                                 soma_mask=None):
+    def calculate_all_parameters(self, cell_mask, soma_centroid,
+                                 soma_area_um2=None):
         """Calculate ONLY simple parameters - Sholl, Fractal, Hull, Skeleton done in ImageJ"""
         params = {}
 
-        params.update(self._calculate_simple_descriptors(cell_mask, soma_area_um2,
-                                                         soma_mask))
+        params.update(self._calculate_simple_descriptors(cell_mask, soma_area_um2))
 
         return params
 
-    def _calculate_simple_descriptors(self, mask, soma_area_um2=None, soma_mask=None):
+    def _calculate_simple_descriptors(self, mask, soma_area_um2=None):
         params = {}
         props = measure.regionprops(mask.astype(int))[0] if np.any(mask) else None
         if props:
@@ -2710,28 +3338,22 @@ class MorphologyCalculator:
             distances = np.sqrt(np.sum((extremities - centroid) ** 2, axis=1))
             params['avg_centroid_distance'] = np.mean(distances) * self.pixel_size
 
-            if soma_area_um2 is not None:
-                params['soma_area'] = soma_area_um2
-            else:
-                params['soma_area'] = props.area * 0.1 * (self.pixel_size ** 2)
+            # No soma outline for this cell means no soma area. This used to
+            # fall back to 10% of the mask area, which put a fabricated number
+            # in a column that otherwise holds a measurement, with nothing
+            # marking which rows were which -- and mmps_phenotype_classifier.R
+            # divides this by mask_area, so every fallback row fed the
+            # classifier a soma_cell_ratio of exactly 0.1. Blank reads as NA.
+            params['soma_area'] = (soma_area_um2 if soma_area_um2 is not None
+                                   else '')
 
             # Directional polarity via PCA on mask coordinates
             params.update(self._calculate_polarity(coords, centroid))
-
-            # Bulbous (spheroidal) terminal swellings — dystrophic marker.
-            bulb = _detect_bulbous_endings(mask, self.pixel_size,
-                                           soma_mask=soma_mask,
-                                           soma_area_um2=soma_area_um2)
-            params['num_bulbous_endings'] = bulb['num_bulbous_endings']
-            params['mean_bulb_diameter_um'] = bulb['mean_bulb_diameter_um']
-            params['beading_index'] = bulb['beading_index']
         else:
             params = {k: 0 for k in ['perimeter', 'mask_area', 'eccentricity',
                                      'roundness', 'avg_centroid_distance', 'soma_area',
                                      'polarity_index', 'principal_angle',
-                                     'major_axis_um', 'minor_axis_um',
-                                     'num_bulbous_endings', 'mean_bulb_diameter_um',
-                                     'beading_index']}
+                                     'major_axis_um', 'minor_axis_um']}
         return params
 
     def _calculate_polarity(self, coords, centroid):
@@ -2775,9 +3397,15 @@ class MorphologyCalculator:
         angle_deg = np.degrees(angle_rad) % 180  # Map to 0-180 range
         params['principal_angle'] = round(angle_deg, 2)
 
-        # Axis extents in microns (2 * sqrt(eigenvalue) gives the std dev extent)
-        params['major_axis_um'] = round(2 * np.sqrt(major_val) * self.pixel_size, 4)
-        params['minor_axis_um'] = round(2 * np.sqrt(max(minor_val, 0)) * self.pixel_size, 4)
+        # FULL axis length, 4 * sqrt(eigenvalue) -- the standard definition,
+        # the one skimage's axis_major_length uses, and the one the
+        # eccentricity and roundness in this same row are already built on.
+        # This was 2 * sqrt(...), which is the SEMI-axis: every major_axis_um
+        # and minor_axis_um was exactly half its own column name, and half what
+        # ImageJ or skimage report for the same cell. Values exported before
+        # this are recoverable by doubling them.
+        params['major_axis_um'] = round(4 * np.sqrt(major_val) * self.pixel_size, 4)
+        params['minor_axis_um'] = round(4 * np.sqrt(max(minor_val, 0)) * self.pixel_size, 4)
 
         return params
 
@@ -2858,7 +3486,6 @@ class MorphologyCalculationThread(QThread):
 
             # Process remaining masks serially (in-memory)
             calculator_cache = {}
-            soma_mask_cache = {}
             somas_dir = os.path.join(self.output_dir, "somas") if self.output_dir else None
             for i in serial_indices:
                 flat_data = self.approved_masks[i]
@@ -2906,25 +3533,8 @@ class MorphologyCalculationThread(QThread):
                     calculator_cache[cache_key] = MorphologyCalculator(processed_img, ps_for_calc, use_imagej=self.use_imagej)
                 calculator = calculator_cache[cache_key]
 
-                # Real soma outline (full-image, pixel-aligned with the mask) so
-                # bulb detection excludes the exact soma rather than estimating it.
-                soma_mask_arr = None
-                if somas_dir:
-                    img_basename = os.path.splitext(img_name)[0]
-                    soma_key = (img_basename, mask_data['soma_id'])
-                    if soma_key not in soma_mask_cache:
-                        soma_path = os.path.join(
-                            somas_dir, f"{img_basename}_{mask_data['soma_id']}_soma.tif")
-                        try:
-                            soma_mask_cache[soma_key] = (
-                                (safe_tiff_read(soma_path) > 0)
-                                if os.path.exists(soma_path) else None)
-                        except Exception:
-                            soma_mask_cache[soma_key] = None
-                    soma_mask_arr = soma_mask_cache[soma_key]
-
                 params = calculator.calculate_all_parameters(
-                    mask_data['mask'], soma_centroid, soma_area_um2, soma_mask_arr)
+                    mask_data['mask'], soma_centroid, soma_area_um2)
 
                 meta = task_metadata[i]
                 params['image_name'] = meta[0]
@@ -2967,6 +3577,105 @@ class MorphologyCalculationThread(QThread):
                 sys.stderr = old_stderr
 
 
+#: Below this radius the exact rolling ball is cheap enough to just run.
+_FAST_BG_MIN_RADIUS = 15
+#: Smallest radius worth estimating at, in downsampled pixels.
+_FAST_BG_MIN_SCALED_RADIUS = 8
+
+
+def _rolling_ball_background(img, radius, fast=True):
+    """Rolling-ball background estimate.
+
+    ``fast`` estimates the background on a downsampled copy with a
+    proportionally smaller radius and resizes it back. The background is
+    low-frequency by definition -- that is the whole premise of subtracting it
+    -- so this costs about s**4 less and tracks the exact result more closely
+    than any other shortcut: measured against skimage's own output on a
+    synthetic field at radius 50, correlation 0.9988 and the lowest structural
+    error of the alternatives, against 0.9976 for a flat-disk opening and
+    0.9858 for a gaussian high-pass. It is also what ImageJ's Subtract
+    Background does, via its "shrink" step.
+
+    Why the exact call is slow: skimage's ball is a NON-FLAT structuring
+    element, which defeats the separable-erosion tricks, so cost scales with
+    kernel AREA. Measured on 512x512: 1.0 s, 4.1 s, 16.3 s at radius 25, 50,
+    100. On a 2048x2048 uint16 frame at radius 50 it is 64.45 s against 0.26 s
+    for this.
+
+    Small radii run exactly: there is nothing worth saving, and a scaled radius
+    of a couple of pixels stops meaning anything.
+    """
+    arr = np.asarray(img)
+    r = float(radius)
+    if not fast or r < _FAST_BG_MIN_RADIUS or arr.ndim != 2:
+        return restoration.rolling_ball(arr, radius=r)
+    scale = int(min(8, max(1, r // _FAST_BG_MIN_SCALED_RADIUS)))
+    if scale < 2:
+        return restoration.rolling_ball(arr, radius=r)
+    h, w = arr.shape[:2]
+    small = cv2.resize(arr.astype(np.float32),
+                       (max(w // scale, 1), max(h // scale, 1)),
+                       interpolation=cv2.INTER_AREA)
+    bg_small = restoration.rolling_ball(small, radius=max(r / scale, 1.0))
+    bg = cv2.resize(np.asarray(bg_small, dtype=np.float32), (w, h),
+                    interpolation=cv2.INTER_LINEAR)
+    # The subtraction that follows runs on unsigned data and is only safe
+    # because a rolling-ball background never exceeds the image. Bilinear
+    # upsampling can break that by a pixel here and there, which would wrap the
+    # subtraction and turn the dimmest pixels into the brightest, so clamp.
+    return np.minimum(bg, arr.astype(np.float32))
+
+
+def _clean_channel(raw_img, ch_idx, radius, rb_enabled, denoise_enabled,
+                   denoise_size, sharpen_enabled, sharpen_amount,
+                   branch_boost_enabled=False, branch_boost_amount=0,
+                   fast_background=True):
+    """The cleaning pipeline for ONE channel.
+
+    Module-level and shared by the preview and the batch worker, so the two
+    cannot drift apart. They used to have separate copies, and the preview's
+    ran extract_channel() first -- rescaling to 0-255 by that image's own min
+    and max -- so the picture you tuned against was not the picture that got
+    written, and caching one for the other would have been unsound.
+    """
+    if raw_img.ndim == 3:
+        # NOT extract_channel(): that rescales to 0-255 uint8 and destroys both
+        # the bit depth and the relative intensity between channels.
+        img = raw_img[:, :, ch_idx].copy()
+    else:
+        img = raw_img
+    img_dtype = img.dtype
+    result = img.copy()
+
+    # Upper clip bound: the dtype's own ceiling for integers, and the image's
+    # own max for floats -- np.iinfo raises on a float dtype, which made a
+    # float32 (e.g. deconvolved) TIFF fail to process at all.
+    if np.issubdtype(img_dtype, np.integer):
+        clip_max = float(np.iinfo(img_dtype).max)
+    else:
+        clip_max = float(np.asarray(img).max()) or 1.0
+
+    if rb_enabled:
+        background = _rolling_ball_background(img, radius, fast=fast_background)
+        result = np.clip(np.asarray(img, dtype=np.float64)
+                         - np.asarray(background, dtype=np.float64),
+                         0, clip_max).astype(img_dtype)
+
+    if denoise_enabled:
+        result = ndimage.median_filter(result, size=denoise_size)
+
+    if sharpen_enabled:
+        blurred = ndimage.gaussian_filter(result.astype(np.float32), sigma=2)
+        result_float = result.astype(np.float32)
+        sharpened = result_float + sharpen_amount * (result_float - blurred)
+        result = np.clip(sharpened, 0, clip_max).astype(img_dtype)
+
+    if branch_boost_enabled and branch_boost_amount and branch_boost_amount > 0:
+        result = _branch_boost(result, branch_boost_amount)
+
+    return result
+
+
 class BackgroundRemovalThread(QThread):
     progress = pyqtSignal(int)
     status_update = pyqtSignal(str)
@@ -2975,44 +3684,28 @@ class BackgroundRemovalThread(QThread):
     finished_extra_channels = pyqtSignal(str, object)
     error_occurred = pyqtSignal(str)
 
-    def __init__(self, image_data_list, output_dir):
+    def __init__(self, image_data_list, output_dir, precomputed=None,
+                 fast_background=True):
         super().__init__()
         self.image_data_list = image_data_list
         self.output_dir = output_dir
+        # {(img_name, channel index): already-cleaned array}, from a preview run
+        # with these exact settings. Reused rather than recomputed.
+        self.precomputed = precomputed or {}
+        self.fast_background = bool(fast_background)
 
     def _clean_single_channel(self, raw_img, ch_idx, radius, rb_enabled,
                                denoise_enabled, denoise_size,
                                sharpen_enabled, sharpen_amount,
-                               branch_boost_enabled=False, branch_boost_amount=0):
-        """Apply the cleaning pipeline to one channel and return the result."""
-        if raw_img.ndim == 3:
-            # Extract channel WITHOUT normalization to preserve original
-            # intensity range. extract_channel() rescales to 0-255 uint8
-            # which destroys relative intensities between channels.
-            img = raw_img[:, :, ch_idx].copy()
-        else:
-            img = raw_img
-        img_dtype = img.dtype
-        result = img.copy()
-
-        if rb_enabled:
-            background = restoration.rolling_ball(img, radius=radius)
-            result = img - background
-            result = np.clip(result, 0, np.iinfo(img_dtype).max)
-
-        if denoise_enabled:
-            result = ndimage.median_filter(result, size=denoise_size)
-
-        if sharpen_enabled:
-            blurred = ndimage.gaussian_filter(result.astype(np.float32), sigma=2)
-            result_float = result.astype(np.float32)
-            sharpened = result_float + sharpen_amount * (result_float - blurred)
-            result = np.clip(sharpened, 0, np.iinfo(img_dtype).max).astype(img_dtype)
-
-        if branch_boost_enabled and branch_boost_amount and branch_boost_amount > 0:
-            result = _branch_boost(result, branch_boost_amount)
-
-        return result
+                               branch_boost_enabled=False, branch_boost_amount=0,
+                               fast_background=True):
+        """Clean one channel. Thin wrapper over the shared _clean_channel so the
+        preview and this worker can never compute different things."""
+        return _clean_channel(raw_img, ch_idx, radius, rb_enabled,
+                              denoise_enabled, denoise_size,
+                              sharpen_enabled, sharpen_amount,
+                              branch_boost_enabled, branch_boost_amount,
+                              fast_background)
 
     def run(self):
         try:
@@ -3023,7 +3716,8 @@ class BackgroundRemovalThread(QThread):
                     branch_boost_amount, process_channels) in enumerate(
                 self.image_data_list):
                 try:
-                    self.status_update.emit(f"Processing: {img_name}")
+                    self.status_update.emit(
+                        f"Processing {i + 1}/{total}: {img_name}")
                     raw_img = load_tiff_image(img_path)
 
                     # process_channels is a list; first element is the primary channel
@@ -3034,12 +3728,20 @@ class BackgroundRemovalThread(QThread):
                     primary_ch = process_channels[0]
                     extra_channels = process_channels[1:] if len(process_channels) > 1 else []
 
-                    # Clean the primary channel
-                    result = self._clean_single_channel(
-                        raw_img, primary_ch, radius, rb_enabled,
-                        denoise_enabled, denoise_size,
-                        sharpen_enabled, sharpen_amount,
-                        branch_boost_enabled, branch_boost_amount)
+                    # Clean the primary channel — or take the preview's
+                    # result, which was computed with these exact settings by
+                    # the same function.
+                    result = self.precomputed.get((img_name, primary_ch))
+                    if result is None:
+                        result = self._clean_single_channel(
+                            raw_img, primary_ch, radius, rb_enabled,
+                            denoise_enabled, denoise_size,
+                            sharpen_enabled, sharpen_amount,
+                            branch_boost_enabled, branch_boost_amount,
+                            self.fast_background)
+                    else:
+                        self.status_update.emit(
+                            f"Reusing preview {i + 1}/{total}: {img_name}")
 
                     name = os.path.splitext(img_name)[0]
                     out_path = os.path.join(self.output_dir, f"{name}_processed.tif")
@@ -3052,12 +3754,16 @@ class BackgroundRemovalThread(QThread):
                         for ch_idx in extra_channels:
                             if ch_idx < raw_img.shape[2]:
                                 self.status_update.emit(
-                                    f"Processing: {img_name} (Ch {ch_idx + 1})")
-                                ch_result = self._clean_single_channel(
-                                    raw_img, ch_idx, radius, rb_enabled,
-                                    denoise_enabled, denoise_size,
-                                    sharpen_enabled, sharpen_amount,
-                                    branch_boost_enabled, branch_boost_amount)
+                                    f"Processing {i + 1}/{total}: {img_name} "
+                                    f"(Ch {ch_idx + 1})")
+                                ch_result = self.precomputed.get((img_name, ch_idx))
+                                if ch_result is None:
+                                    ch_result = self._clean_single_channel(
+                                        raw_img, ch_idx, radius, rb_enabled,
+                                        denoise_enabled, denoise_size,
+                                        sharpen_enabled, sharpen_amount,
+                                        branch_boost_enabled, branch_boost_amount,
+                                        self.fast_background)
                                 ch_path = os.path.join(
                                     self.output_dir,
                                     f"{name}_processed_ch{ch_idx + 1}.tif")
@@ -3066,7 +3772,9 @@ class BackgroundRemovalThread(QThread):
                         if extra_results:
                             self.finished_extra_channels.emit(img_name, extra_results)
 
-                    self.progress.emit(int((i + 1) / total * 100))
+                    # A COUNT, not a percentage: the bar's range is the
+                    # image count, so "3 / 12 images" is what it shows.
+                    self.progress.emit(i + 1)
                 except Exception as e:
                     self.error_occurred.emit(f"Error: {img_name}: {e}")
         except Exception as e:
@@ -3111,6 +3819,14 @@ class InteractiveImageLabel(QLabel):
         self.measure_pt2 = None
         # Mask overlay opacity (0.0 - 1.0)
         self.overlay_opacity = 0.4
+        # Outline, like the QA grid, rather than a filled overlay. Filling
+        # every mask pixel draws the interior as it really is -- speckled,
+        # full of one-pixel holes where growth skipped a dim pixel -- and at
+        # full resolution that reads as a ragged blob rather than a cell. The
+        # grid has always drawn a contour, which is why it looks clean.
+        # Painting turns the fill back on, because you cannot edit what you
+        # cannot see.
+        self.mask_outline_only = True
         # Centroid dragging
         self.dragging_centroid = False
         self.dragging_centroid_idx = None
@@ -3607,9 +4323,22 @@ class InteractiveImageLabel(QLabel):
         mask = self.mask_overlay
         if not self.pix_source or not self.scaled_pixmap:
             return
-        mask_coords = np.argwhere(mask > 0)
-        if len(mask_coords) == 0:
+        if not np.any(mask):
             return
+
+        # The outline is ALWAYS drawn, fill or not. Opacity applies only to the
+        # fill, and a mask drawn solely as a fill disappears completely at 0 --
+        # which reads as the mask failing to load, or as the view not switching
+        # at all, because the grid beside it draws a contour and still shows
+        # the cell. Drawing the contour underneath costs nothing and makes an
+        # invisible mask impossible.
+        if not getattr(self, 'mask_outline_only', True) and self.overlay_opacity > 0:
+            self._draw_mask_fill(painter, mask)
+        self._draw_mask_outline(painter, mask)
+
+    def _draw_mask_fill(self, painter, mask):
+        """Shade every mask pixel, so paint and erase have something to hit."""
+        mask_coords = np.argwhere(mask > 0)
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor(0, 255, 0))
         painter.setOpacity(self.overlay_opacity)
@@ -3625,6 +4354,39 @@ class InteractiveImageLabel(QLabel):
             x_pos, y_pos = self._to_display_coords((img_y, img_x))
             painter.drawRect(int(x_pos), int(y_pos), rect_w, rect_h)
         painter.setOpacity(1.0)
+
+    def _draw_mask_outline(self, painter, mask):
+        """Trace the mask boundary, the way the QA grid does.
+
+        Same call the grid uses (findContours + RETR_EXTERNAL), so the two
+        views agree about where the mask ends. It is also far cheaper: a
+        contour is a few hundred points where the fill was one drawRect per
+        mask pixel, tens of thousands of them on every repaint.
+        """
+        try:
+            import cv2 as _cv2
+        except Exception:
+            return
+        contours, _ = _cv2.findContours((mask > 0).astype(np.uint8),
+                                        _cv2.RETR_EXTERNAL,
+                                        _cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return
+        painter.setOpacity(1.0)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(0, 255, 0), 2))
+        for cnt in contours:
+            pts = []
+            for point in cnt:
+                px, py = int(point[0][0]), int(point[0][1])
+                x_pos, y_pos = self._to_display_coords((py, px))
+                pts.append(QPoint(int(x_pos), int(y_pos)))
+            if len(pts) > 2:
+                painter.drawPolygon(QPolygon(pts))
+            elif len(pts) == 2:
+                painter.drawLine(pts[0], pts[1])
+            elif pts:
+                painter.drawPoint(pts[0])
 
     def _draw_polygon(self, painter):
         pen = QPen(QColor(255, 165, 0), 3)
@@ -4067,12 +4829,17 @@ class VesselReviewDialog(QDialog):
         self.draw_combo.addItem("Off", "off")
         self.draw_combo.addItem("Mark vessel (include)", "mark")
         self.draw_combo.addItem("Erase (exclude)", "erase")
+        # Start on the brush, not on Off. Marking vessels is what this window
+        # is for -- every review that needed a correction began by noticing
+        # nothing happened, then finding the combo. Off stays one click away.
+        self.draw_combo.setCurrentIndex(
+            max(0, self.draw_combo.findData("mark")))
         prow.addWidget(self.draw_combo)
         prow.addWidget(QLabel("Brush:"))
         self.brush_spin = QSpinBox()
         self.brush_spin.setRange(1, 100)
-        # Vessels are drawn over at full-frame zoom, where a small brush means
-        # dozens of strokes per image.
+        # Vessels are drawn over at full-frame zoom, where a small brush
+        # means dozens of strokes per image.
         self.brush_spin.setValue(40)
         self.brush_spin.setSuffix(" px")
         prow.addWidget(self.brush_spin)
@@ -4366,22 +5133,103 @@ class VesselReviewDialog(QDialog):
                 'action': self.result_action}
 
 
-class BBBAnalysisDialog(QDialog):
+def _fit_dialog_to_screen(dialog, layout, keep_last=1, max_height_frac=0.85):
+    """Set a tall settings dialog's layout so its buttons stay reachable.
+
+    These dialogs grew past the height of a laptop screen -- Mask Generation
+    Settings alone asks for sizes, intensity floor, local window, smoothing,
+    segmentation and the circular constraint, and comes out around 850px. A
+    window taller than the screen has its bottom row pushed off the edge, where
+    it can be neither clicked nor scrolled to: the dialog opens, and then there
+    is no way to press Generate. Nothing errors and the button that opened it
+    behaves normally, so it reads as the click doing nothing.
+
+    Everything except the last ``keep_last`` items of ``layout`` (the row of
+    action buttons) goes into a scroll area, and the dialog is capped to a
+    fraction of the screen it opens on. On a big screen the cap never binds and
+    the dialog looks exactly as it did.
+
+    Call INSTEAD of ``dialog.setLayout(layout)``.
+    """
+    from PyQt5.QtWidgets import QScrollArea, QWidget
+
+    tail = []
+    for _ in range(max(0, int(keep_last))):
+        if layout.count() == 0:
+            break
+        tail.insert(0, layout.takeAt(layout.count() - 1))
+
+    inner = QWidget()
+    inner.setLayout(layout)
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QScrollArea.NoFrame)
+    scroll.setWidget(inner)
+
+    outer = QVBoxLayout()
+    outer.setContentsMargins(0, 0, 0, 0)
+    outer.addWidget(scroll)
+    for item in tail:
+        if item.layout() is not None:
+            outer.addLayout(item.layout())
+        elif item.widget() is not None:
+            outer.addWidget(item.widget())
+    dialog.setLayout(outer)
+
+    # Cap against the screen this dialog will actually open on, not the primary
+    # one -- an external monitor is usually the taller of the two.
+    avail = None
+    try:
+        scr = dialog.screen() if hasattr(dialog, 'screen') else None
+        if scr is None:
+            scr = QApplication.primaryScreen()
+        if scr is not None:
+            avail = scr.availableGeometry()
+    except Exception:
+        avail = None
+    hint = dialog.sizeHint()
+    if avail is not None and avail.height() > 200:
+        max_h = int(avail.height() * max_height_frac)
+        dialog.setMaximumHeight(max_h)
+        dialog.resize(hint.width(), min(hint.height(), max_h))
+    else:
+        dialog.resize(hint)
+
+
+class BBBAnalysisPanel(QWidget):
     """Assign channels and run BBB analysis: CD31 vessel segmentation, tracer
     extravasation/leakage, and per-microglia tracer exposure. The number of
     tracers is user-settable (1..#channels) and each tracer is named by the user
     (the name is used as the column prefix and overlay title). Non-destructive.
+
+    A PANEL, not a dialog, so it can live in a tab beside Masks. It was a modal
+    pop-up, which took the whole app hostage while it was up and -- being a
+    separate top-level window -- opened wherever the window manager felt like
+    putting it, routinely on another screen or behind the main window, so it
+    read as the menu item doing nothing. In a tab it opens where the user is
+    looking, and the images stay visible behind the settings being chosen for
+    them.
     """
-    def __init__(self, parent, color_image=None, defaults=None):
+    runRequested = pyqtSignal()
+    closeRequested = pyqtSignal()
+    # Tracer rows are built once and shown/hidden, so pointing the dialog at a
+    # raw folder with MORE channels than the loaded composite still has rows to
+    # show. Eight is the channel ceiling the TIFF loaders already assume.
+    MAX_TRACER_ROWS = 8
+
+    def __init__(self, parent=None, color_image=None, defaults=None,
+                 image_names=None):
         super().__init__(parent)
         self.setWindowTitle("Blood-Brain-Barrier Analysis")
-        self.setModal(True)
-        from PyQt5.QtWidgets import QComboBox, QSpinBox, QLineEdit, QSizePolicy
+        from PyQt5.QtWidgets import QComboBox, QSpinBox, QLineEdit
         n = 4
         if color_image is not None and getattr(color_image, 'ndim', 0) == 3:
             n = color_image.shape[2]
         self.num_channels = max(n, 1)
+        self.image_names = list(image_names or [])
         defaults = defaults or {}
+        # Every channel picker, so a new raw folder can renumber them all.
+        self._all_combos = []
 
         def channel_combo(default, allow_none):
             combo = QComboBox()
@@ -4393,82 +5241,116 @@ class BBBAnalysisDialog(QDialog):
                 else (-1 if allow_none else 0)
             idx = combo.findData(valid)
             combo.setCurrentIndex(idx if idx >= 0 else 0)
+            self._all_combos.append((combo, allow_none))
             return combo
 
-        # Keeps the tracer header and its rows in the same columns.
-        _TRACER_LABEL_W = 24
+        layout = QVBoxLayout()   # parented at the end by _fit_dialog_to_screen
+        layout.setSpacing(10)
+        layout.setContentsMargins(14, 14, 14, 14)
 
-        layout = QVBoxLayout(self)
-        layout.setSpacing(12)
-        layout.setContentsMargins(16, 16, 16, 16)
+        # This panel is as wide as the whole right-hand side of the window, and
+        # a settings form stretched across it reads as broken: a one-word
+        # dropdown 750px long, its label stranded at the far left with nothing
+        # between them. Cap the form at a readable column and let the rest of
+        # the panel stay empty, which is what empty space is for.
+        FORM_W = 740
+        CTRL_W = 190
+        col = QWidget()
+        col.setMaximumWidth(FORM_W)
+        form = QVBoxLayout(col)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(12)
+        layout.addWidget(col, 0, Qt.AlignLeft | Qt.AlignTop)
 
-        intro = QLabel("Say which channel holds each stain. Leak tracers must "
-                       "be intravascular — the analysis measures how far they "
-                       "have left the vessel.")
-        intro.setWordWrap(True)
-        intro.setStyleSheet("color: gray;")
-        layout.addWidget(intro)
+        # --- 1. Raw individual-channel folder ------------------------------
+        raw_group = QGroupBox("1. Raw channel folder")
+        raw_v = QVBoxLayout()
+        raw_v.setSpacing(6)
+        raw_row = QHBoxLayout()
+        raw_row.setSpacing(6)
+        self.rawdir_edit = QLineEdit()
+        self.rawdir_edit.setText(str(defaults.get('raw_dir') or ''))
+        self.rawdir_edit.setPlaceholderText(
+            "Folder of individual channel TIFFs — C1-image.tif, image_C2.tif, …")
+        raw_row.addWidget(self.rawdir_edit, 1)
+        self.rawdir_btn = QPushButton("Browse…")
+        self.rawdir_btn.setFixedWidth(90)
+        raw_row.addWidget(self.rawdir_btn)
+        raw_v.addLayout(raw_row)
+        self.rawdir_label = QLabel("")
+        self.rawdir_label.setWordWrap(True)
+        self.rawdir_label.setStyleSheet("color: gray;")
+        raw_v.addWidget(self.rawdir_label)
+        why = QLabel(
+            "Optional but strongly recommended. Measuring tracers off a merged "
+            "composite conflates colours: a white tracer is bright in red, "
+            "green AND blue, so it is counted as red as well. Point this at "
+            "the split channel files and each tracer is read from its own "
+            "plane instead.")
+        why.setWordWrap(True)
+        why.setStyleSheet("color: gray;")
+        raw_v.addWidget(why)
+        raw_group.setLayout(raw_v)
+        form.addWidget(raw_group)
 
-        # --- channels -------------------------------------------------
-        # A form, so every control starts at the same x. Each row used to build
-        # its own horizontal box, which left the dropdowns in a ragged column
-        # whose indent changed with the length of the label beside it.
-        ch_group = QGroupBox("Channels")
+        # --- 2. Channel assignment -----------------------------------------
+        # A form, so the pickers line up in one column instead of each row
+        # indenting itself by the width of whatever label sits beside it.
+        ch_group = QGroupBox("2. Channels")
         ch_form = QFormLayout()
         ch_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
         ch_form.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
         ch_form.setHorizontalSpacing(10)
         ch_form.setVerticalSpacing(8)
         self.cd31_combo = channel_combo(defaults.get('cd31', 0), allow_none=False)
-        self.cd31_combo.setMinimumWidth(150)
+        self.cd31_combo.setFixedWidth(CTRL_W)
         ch_form.addRow("CD31 (vessels):", self.cd31_combo)
         self.iba1_combo = channel_combo(defaults.get('iba1', -1), allow_none=True)
-        self.iba1_combo.setMinimumWidth(150)
+        self.iba1_combo.setFixedWidth(CTRL_W)
         ch_form.addRow("IBA1 (microglia):", self.iba1_combo)
         ch_group.setLayout(ch_form)
-        layout.addWidget(ch_group)
+        form.addWidget(ch_group)
 
-        # --- tracers --------------------------------------------------
-        tr_group = QGroupBox("Leak tracers")
-        tr_layout = QVBoxLayout()
-        tr_layout.setSpacing(8)
-
+        # --- 3. Tracers -----------------------------------------------------
+        tr_group = QGroupBox("3. Leak tracers")
+        tr_v = QVBoxLayout()
+        tr_v.setSpacing(8)
         nt_row = QHBoxLayout()
         nt_row.addWidget(QLabel("How many:"))
         self.ntracer_spin = QSpinBox()
         self.ntracer_spin.setRange(1, max(1, self.num_channels))
         self.ntracer_spin.setFixedWidth(60)
         nt_row.addWidget(self.ntracer_spin)
+        nt_row.addWidget(QLabel(
+            "<span style='color:gray'>must be intravascular</span>"))
         nt_row.addStretch()
-        tr_layout.addLayout(nt_row)
+        tr_v.addLayout(nt_row)
 
+        NUM_W = 24
         hdr = QHBoxLayout()
+        hdr.setSpacing(10)
         hdr.setContentsMargins(0, 4, 0, 0)
-        # The first column holds only the row number, so the heading for the
-        # name field has to start after it, not in it -- "Name" does not fit in
-        # the number's width and was clipped to "Na".
-        _spacer = QLabel("")
-        _spacer.setFixedWidth(_TRACER_LABEL_W)
-        hdr.addWidget(_spacer)
-        _h2 = QLabel("Name  <span style='color: gray;'>— becomes the column "
-                     "prefix</span>")
-        hdr.addWidget(_h2, 1)
-        _h3 = QLabel("Channel")
-        _h3.setFixedWidth(150)
-        hdr.addWidget(_h3)
-        tr_layout.addLayout(hdr)
+        _sp = QLabel("")
+        _sp.setFixedWidth(NUM_W)
+        hdr.addWidget(_sp)
+        hdr.addWidget(QLabel("Name  <span style='color:gray'>— becomes the "
+                             "column prefix</span>"), 1)
+        _hc = QLabel("Channel")
+        _hc.setFixedWidth(CTRL_W)
+        hdr.addWidget(_hc)
+        tr_v.addLayout(hdr)
 
         default_tracers = defaults.get('tracers') or [
             {'name': 'red_dextran', 'channel': 1 if self.num_channels > 1 else 0},
             {'name': 'far_red_albumin', 'channel': 2 if self.num_channels > 2 else 0}]
         self.tracer_rows = []
-        for i in range(max(1, self.num_channels)):
+        for i in range(max(1, self.num_channels, self.MAX_TRACER_ROWS)):
             w = QWidget()
             rl = QHBoxLayout(w)
             rl.setContentsMargins(0, 0, 0, 0)
             rl.setSpacing(10)
             num = QLabel(f"{i + 1}.")
-            num.setFixedWidth(_TRACER_LABEL_W)
+            num.setFixedWidth(NUM_W)
             rl.addWidget(num)
             name_edit = QLineEdit()
             dt = default_tracers[i] if i < len(default_tracers) else {}
@@ -4477,38 +5359,48 @@ class BBBAnalysisDialog(QDialog):
             rl.addWidget(name_edit, 1)
             combo = channel_combo(dt.get('channel', min(i + 1, self.num_channels - 1)),
                                   allow_none=False)
-            combo.setFixedWidth(150)
+            combo.setFixedWidth(CTRL_W)
             rl.addWidget(combo)
-            tr_layout.addWidget(w)
+            tr_v.addWidget(w)
             self.tracer_rows.append((w, name_edit, combo))
-
-        tr_group.setLayout(tr_layout)
-        layout.addWidget(tr_group)
-
-        def _fit_height():
-            # Qt's own minimum for this dialog comes out shorter than the
-            # content needs, because it measures the wrapped labels at their
-            # shortest. Dragged down to that minimum, the group boxes were
-            # compressed and the tracer rows drew over one another. Take the
-            # minimum from the layout instead, releasing it first so hiding a
-            # tracer row can still shrink the dialog.
-            self.setMinimumHeight(0)
-            self.setMinimumHeight(self.sizeHint().height())
+        tr_group.setLayout(tr_v)
+        form.addWidget(tr_group)
 
         def _update_visible(nt):
             for j, (row_w, _, _) in enumerate(self.tracer_rows):
                 row_w.setVisible(j < nt)
-            _fit_height()
-            if self.isVisible():
-                self.adjustSize()
         self.ntracer_spin.valueChanged.connect(_update_visible)
         self.ntracer_spin.setValue(min(len(default_tracers), max(1, self.num_channels)) or 1)
         _update_visible(self.ntracer_spin.value())
 
-        # --- vessel detection -----------------------------------------
-        vd_group = QGroupBox("Vessel detection")
-        vd_layout = QVBoxLayout()
-        vd_layout.setSpacing(8)
+        # --- 4. Options ------------------------------------------------------
+        opt_group = QGroupBox("4. Measurement")
+        opt_v = QVBoxLayout()
+        opt_v.setSpacing(8)
+
+        from PyQt5.QtWidgets import QDoubleSpinBox
+        rad_row = QHBoxLayout()
+        rad_row.setSpacing(8)
+        rad_row.addWidget(QLabel("Extra exposure radius:"))
+        self.radius_spin = QDoubleSpinBox()
+        self.radius_spin.setRange(0.0, 500.0)
+        self.radius_spin.setSingleStep(5.0)
+        self.radius_spin.setDecimals(1)
+        self.radius_spin.setSuffix(" µm")
+        self.radius_spin.setSpecialValueText("none")
+        self.radius_spin.setFixedWidth(110)
+        self.radius_spin.setValue(float(defaults.get('extra_radius_um') or 0.0))
+        self.radius_spin.setToolTip(
+            "Tracer exposure is always measured on the microglia mask itself "
+            "and on the mask grown 10, 20 and 30 µm.\n"
+            "Set a distance here to add ONE more, e.g. 50 µm -> "
+            "bbb_<tracer>_exposure_50um. Leave at none to add nothing.")
+        rad_row.addWidget(self.radius_spin)
+        rad_row.addWidget(QLabel(
+            "<span style='color:gray'>10, 20 and 30 µm are always "
+            "measured</span>"))
+        rad_row.addStretch()
+        opt_v.addLayout(rad_row)
 
         self.tubeness_check = QCheckBox("Enhance faint vessels (tubeness)")
         # On by default: plain Otsu splits a hazy CD31 background into large
@@ -4519,52 +5411,179 @@ class BBBAnalysisDialog(QDialog):
             "Recommended for faint CD31. Runs a multi-scale ridge filter before "
             "thresholding so thin, faint vessels are found instead of bright "
             "background patches. Untick only if your CD31 is high-contrast.")
-        vd_layout.addWidget(self.tubeness_check)
+        opt_v.addWidget(self.tubeness_check)
 
         self.review_check = QCheckBox("Review each vessel mask before measuring")
         self.review_check.setChecked(True)
         self.review_check.setToolTip(
             "Shows the CD31 image with the vessel outline and a sensitivity "
             "slider so you can confirm or adjust it, one image at a time.")
-        vd_layout.addWidget(self.review_check)
-        vd_group.setLayout(vd_layout)
-        layout.addWidget(vd_group)
+        opt_v.addWidget(self.review_check)
+        opt_group.setLayout(opt_v)
+        form.addWidget(opt_group)
 
         note = QLabel(
             "Runs on every loaded image that has masks. Writes leak overlays to "
-            "<b>bbb_overlays/</b>, an Otsu-vs-tubeness comparison to "
+            "<b>bbb_overlays/</b> — each raw tracer plane under the segmented "
+            "vessels and microglia — an Otsu-vs-tubeness comparison to "
             "<b>bbb_vessel_previews/</b>, and folds per-cell exposure into the "
-            "morphology master CSV. Nothing existing is overwritten.")
+            "morphology master CSV. <b>bbb_vessel_leakage.csv</b> records, per "
+            "image, which files the channels were read from.")
         note.setWordWrap(True)
         note.setStyleSheet("color: gray;")
-        layout.addWidget(note)
+        form.addWidget(note)
 
         # A wrapped label's height depends on the width it is given, and a
-        # vertical box layout does not account for that: it computes a minimum
-        # from the labels at their shortest, then the labels wrap to more lines
-        # than that and the difference comes out of the group boxes, which were
-        # compressed to two-thirds of their height with the tracer rows drawn
-        # over one another. Fixing their vertical policy makes them
-        # incompressible, so the dialog grows instead.
-        for _g in (ch_group, tr_group, vd_group):
+        # vertical box layout does not account for that: it takes a minimum
+        # from the labels at their shortest, the labels then wrap to more lines
+        # than that, and the difference is taken out of the group boxes. They
+        # came out clipped mid-sentence. Fixing their vertical policy makes
+        # them incompressible, so the panel scrolls instead of cutting text.
+        from PyQt5.QtWidgets import QSizePolicy
+        # A wrapped label only knows its height once it knows its width, and
+        # the layout asks for the height first. Left to guess, these reported
+        # one line, the groups were sized for that, and the text was clipped
+        # mid-sentence. Telling each one its real width settles the question
+        # before it is asked.
+        for _lb, _w in ((self.rawdir_label, FORM_W - 44), (why, FORM_W - 44),
+                        (note, FORM_W - 8)):
+            _lb.setFixedWidth(_w)
+            # An empty label answers -1, which Qt then rejects as a negative
+            # minimum size. The status line starts empty and is filled in by
+            # the folder probe, so this is the normal case, not an edge one.
+            _h = _lb.heightForWidth(_w)
+            if _h > 0:
+                _lb.setMinimumHeight(_h)
+        for _g in (raw_group, ch_group, tr_group, opt_group):
             _g.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        col.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
 
-        layout.addStretch()
+        # Absorb the slack HERE. In a tab the scroll area is resizable, so the
+        # inner widget grows to fill it and a QVBoxLayout hands the extra
+        # height out between the rows -- every label ends up floating in its
+        # own band of empty space. One stretch at the bottom takes all of it,
+        # and the rows sit together at the top where they are readable.
+        layout.addStretch(1)
 
         btns = QHBoxLayout()
-        btns.addStretch()
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.clicked.connect(self.reject)
-        btns.addWidget(cancel_btn)
+        btns.setContentsMargins(14, 0, 14, 10)
+        # Held to the same column as the form. Left to itself the row spans the
+        # whole panel and the buttons end up a screen away from the settings
+        # they act on.
+        _bw = QWidget()
+        _bw.setMaximumWidth(FORM_W)
+        _bl = QHBoxLayout(_bw)
+        _bl.setContentsMargins(0, 0, 0, 0)
+        _bl.addStretch()
+        cancel_btn = QPushButton("Close")
+        cancel_btn.setFixedWidth(110)
+        cancel_btn.clicked.connect(self.closeRequested.emit)
+        _bl.addWidget(cancel_btn)
         run_btn = QPushButton("Run BBB Analysis")
         run_btn.setDefault(True)
+        run_btn.setFixedWidth(180)
         run_btn.setStyleSheet("font-weight: bold; padding: 6px 14px;")
-        run_btn.clicked.connect(self.accept)
-        btns.addWidget(run_btn)
+        run_btn.clicked.connect(self.runRequested.emit)
+        _bl.addWidget(run_btn)
+        btns.addWidget(_bw, 0, Qt.AlignLeft)
+        btns.addStretch()
         layout.addLayout(btns)
 
-        self.setMinimumWidth(560)
-        _fit_height()
+        # A dialog with eight tracer rows showing runs past a laptop screen, so
+        # the Run/Cancel row is held outside the scrolling part.
+        _fit_dialog_to_screen(self, layout)
+
+        # Wired last: the probe touches the combos and the tracer rows, so
+        # every widget it reaches has to exist before it can run.
+        self.rawdir_btn.clicked.connect(self._browse_raw_dir)
+        self.rawdir_edit.textChanged.connect(lambda _t: self._probe_raw_dir())
+        self._probe_raw_dir()
+
+    def _browse_raw_dir(self):
+        """Pick the folder holding the individual channel TIFFs."""
+        start = self.rawdir_edit.text().strip() or os.path.expanduser('~')
+        folder = QFileDialog.getExistingDirectory(
+            self, "Folder with the raw individual channel files", start)
+        if folder:
+            self.rawdir_edit.setText(folder)   # textChanged re-probes
+
+    def _probe_raw_dir(self):
+        """Report what the raw folder matches and renumber the channel pickers.
+
+        Shows the match for a real loaded image rather than just a file count,
+        because the failure that matters is a folder full of channels whose
+        names do not line up with the images in the list.
+        """
+        folder = self.rawdir_edit.text().strip()
+        if not folder:
+            self.rawdir_label.setText(
+                "Not set — channels are read from the images loaded in MMPS.")
+            return
+        if not os.path.isdir(folder):
+            self.rawdir_label.setText("Folder not found.")
+            return
+        index = _index_raw_channel_folder(folder)
+        if not index:
+            self.rawdir_label.setText("No TIFF files in that folder.")
+            return
+        matched, first = [], None
+        for nm in self.image_names:
+            try:
+                entry = _lookup_raw_entry(index, nm)
+            except Exception:
+                entry = None
+            if entry is None:
+                continue
+            nch, desc = None, ''
+            if entry.get('channels'):
+                nch = len(entry['channels'])
+                desc = "%d channel files (C%s)" % (
+                    nch, "+C".join(str(k) for k in sorted(entry['channels'])))
+            elif entry.get('whole'):
+                desc = os.path.basename(entry['whole'])
+            else:
+                continue
+            matched.append(nm)
+            if first is None:
+                first = (nm, nch, desc)
+        if not matched:
+            self.rawdir_label.setText(
+                "Found %d image(s) in that folder, but none of their names "
+                "match the images loaded in MMPS — channels will still come "
+                "from the loaded images." % len(index))
+            return
+        nm, nch, desc = first
+        if nch:
+            self._rebuild_channel_combos(nch)
+            self.rawdir_label.setText(
+                "Matched %d of %d loaded image(s). %s → %s. Channel 1 = C1."
+                % (len(matched), max(len(self.image_names), 1), nm, desc))
+        else:
+            self.rawdir_label.setText(
+                "Matched %d of %d loaded image(s). %s → %s (multi-channel "
+                "file)." % (len(matched), max(len(self.image_names), 1), nm, desc))
+
+    def _rebuild_channel_combos(self, n):
+        """Renumber every channel picker for an n-channel source, keeping each
+        current choice where it still exists."""
+        n = max(1, int(n))
+        if n == self.num_channels:
+            return
+        self.num_channels = n
+        for combo, allow_none in self._all_combos:
+            want = combo.currentData()
+            combo.blockSignals(True)
+            combo.clear()
+            if allow_none:
+                combo.addItem("(none)", -1)
+            for i in range(n):
+                combo.addItem(f"Channel {i + 1}", i)
+            if want is None or want >= n:
+                want = -1 if allow_none else 0
+            idx = combo.findData(want)
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+            combo.blockSignals(False)
+        self.ntracer_spin.setMaximum(max(1, min(n, len(self.tracer_rows))))
 
     def get_channels(self):
         import re
@@ -4579,8 +5598,42 @@ class BBBAnalysisDialog(QDialog):
         return {'cd31': self.cd31_combo.currentData(),
                 'iba1': self.iba1_combo.currentData(),
                 'tracers': tracers,
+                'raw_dir': self.rawdir_edit.text().strip(),
+                'extra_radius_um': float(self.radius_spin.value()),
                 'use_tubeness': self.tubeness_check.isChecked(),
                 'review_vessels': self.review_check.isChecked()}
+
+
+class BBBAnalysisDialog(QDialog):
+    """The BBB panel in a modal window.
+
+    The app puts the panel in a tab instead. This is kept so the panel can
+    still be opened standalone, and so a caller that only wants the settings
+    back has a blocking form to use.
+    """
+
+    def __init__(self, parent=None, color_image=None, defaults=None,
+                 image_names=None):
+        super().__init__(parent)
+        self.setWindowTitle("Blood-Brain-Barrier Analysis")
+        self.setModal(True)
+        self.panel = BBBAnalysisPanel(self, color_image=color_image,
+                                      defaults=defaults,
+                                      image_names=image_names)
+        self.panel.runRequested.connect(self.accept)
+        self.panel.closeRequested.connect(self.reject)
+        lay = QVBoxLayout()
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.panel)
+        self.setLayout(lay)
+
+    def __getattr__(self, name):
+        # Forward to the panel, so get_channels() and every control a caller
+        # reaches for still answer on the dialog.
+        panel = self.__dict__.get('panel')
+        if panel is not None and hasattr(panel, name):
+            return getattr(panel, name)
+        raise AttributeError(name)
 
 
 class MicrogliaAnalysisGUI(QMainWindow):
@@ -4637,6 +5690,19 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.mask_floor_radius_px = 100
         self.mask_smooth_enabled = True
         self.mask_smooth_gap_size = 4
+        # Close the ragged edge of each grown mask, so the mask MEASURED is
+        # the shape being reviewed rather than a speckled version of it.
+        self.mask_solidify_px = 2
+        # Let region growing cross a short out-of-focus break in a process and
+        # keep following it. 0 = off. Filling holes in the finished mask cannot
+        # do this: the growth never reaches the far side of a break.
+        # Remembers the outline setting across a paint session, so leaving
+        # paint mode restores the view instead of stranding the user in fill.
+        self._outline_before_paint = None
+        # The BBB panel lives in a tab, created on demand and removed on Close.
+        self.bbb_panel = None
+        self.mask_bridge_gaps = False
+        self.mask_bridge_px = 3
         self.use_imagej = False
         # Colocalization mode - show images in color
         self.colocalization_mode = False
@@ -4653,6 +5719,12 @@ class MicrogliaAnalysisGUI(QMainWindow):
             'cd31': 0, 'iba1': 3,
             'tracers': [{'name': 'red_dextran', 'channel': 1},
                         {'name': 'far_red_albumin', 'channel': 2}]}
+        # Folder of individual raw channel TIFFs. When set, BBB reads CD31 and
+        # every tracer from these instead of the (possibly RGB-merged) image
+        # loaded in MMPS, so a white tracer is never also counted as red.
+        self.bbb_raw_dir = ''
+        # One optional extra exposure radius; microglia/10/20/30 µm always run.
+        self.bbb_extra_radius_um = 0.0
         # Channel names (can be customized by user)
         self.channel_names = {0: '', 1: '', 2: ''}
         # What the grayscale view shows: 'process' (the analysed channel) or
@@ -4767,8 +5839,6 @@ class MicrogliaAnalysisGUI(QMainWindow):
                 self.prev_mask()
             elif key == Qt.Key_Right:
                 self.next_mask()
-            elif key == Qt.Key_Space:
-                self.approve_current_mask()
             else:
                 super().keyPressEvent(event)
         except Exception as e:
@@ -4843,6 +5913,27 @@ class MicrogliaAnalysisGUI(QMainWindow):
             "Needed when a dataset puts IBA1 or DAPI on different channels "
             "than the images the model was trained on.")
         map_ch_action.triggered.connect(self._ml_channel_map_dialog)
+        self.exact_rolling_ball = False
+        exact_rb_action = advanced_menu.addAction(
+            "Exact Rolling Ball (slow)")
+        exact_rb_action.setCheckable(True)
+        exact_rb_action.setChecked(False)
+        exact_rb_action.setToolTip(
+            "Background subtraction normally estimates the background on a "
+            "downsampled copy — about 250x faster at radius 50 (0.3 s vs 64 s "
+            "on a 2048x2048 frame) and closer to the exact result than any "
+            "other shortcut.\nTick this to run skimage's rolling ball at full "
+            "resolution instead, to compare on one image.")
+        exact_rb_action.toggled.connect(
+            lambda v: setattr(self, 'exact_rolling_ball', bool(v)))
+        self.auto_pipeline_action = advanced_menu.addAction(
+            "Run Full Pipeline (ML)...")
+        self.auto_pipeline_action.setEnabled(False)
+        self.auto_pipeline_action.setToolTip(
+            "Outline, grow masks and size every picked cell in one run.\n"
+            "Asks everything up front, then runs unattended.\n"
+            "Whatever the models are unsure of goes to a review queue.")
+        self.auto_pipeline_action.triggered.connect(self.run_auto_pipeline)
         clear_outlines_action = advanced_menu.addAction("Clear Soma Outlines...")
         clear_outlines_action.setToolTip(
             "Delete the outlines for a range of somas so they can be redone")
@@ -5103,20 +6194,24 @@ class MicrogliaAnalysisGUI(QMainWindow):
         branch_boost_layout.setContentsMargins(sub_indent, 0, 0, 0)
         branch_boost_layout.addWidget(QLabel("Boost strength:"))
         self.branch_boost_slider = QSlider(Qt.Horizontal)
-        self.branch_boost_slider.setRange(0, 100)     # 0-100 strength dial
+        self.branch_boost_slider.setRange(0, 200)     # 0-200 strength dial
         self.branch_boost_slider.setValue(30)
         self.branch_boost_slider.setSingleStep(1)
         self.branch_boost_slider.setPageStep(5)
         self.branch_boost_slider.setTickPosition(QSlider.TicksBelow)
-        self.branch_boost_slider.setTickInterval(10)
+        self.branch_boost_slider.setTickInterval(20)
         branch_boost_layout.addWidget(self.branch_boost_slider)
         self.branch_boost_spin = QSpinBox()
-        self.branch_boost_spin.setRange(0, 100)
+        # MUST match the slider's range. The two are bound to each other, so a
+        # spin box still capped at 100 would catch every slider move above it
+        # and drag the slider straight back down -- the dial would look like it
+        # simply refused to go past 100.
+        self.branch_boost_spin.setRange(0, 200)
         self.branch_boost_spin.setValue(30)
         self.branch_boost_slider.valueChanged.connect(self.branch_boost_spin.setValue)
         self.branch_boost_spin.valueChanged.connect(self.branch_boost_slider.setValue)
         branch_boost_layout.addWidget(self.branch_boost_spin)
-        branch_boost_layout.addWidget(QLabel("(0–100)"))
+        branch_boost_layout.addWidget(QLabel("(0–200)"))
         extra_layout.addLayout(branch_boost_layout)
 
         extra_processing_group.setLayout(extra_layout)
@@ -5238,30 +6333,15 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.clear_masks_btn.setVisible(False)
         self.clear_masks_btn.setStyleSheet("border: 2px solid #F44336; font-weight: bold; padding: 4px 10px;")
 
-        self.auto_pipeline_btn = QPushButton("⚡ Run Full Pipeline (ML)")
-        self.auto_pipeline_btn.clicked.connect(self.run_auto_pipeline)
-        self.auto_pipeline_btn.setEnabled(False)
-        self.auto_pipeline_btn.setStyleSheet(
-            "border: 2px solid #9C27B0; font-weight: bold; padding: 4px;")
-        self.auto_pipeline_btn.setToolTip(
-            "Outline, grow masks and size every picked cell in one run.\n"
-            "Asks everything up front, then runs unattended.\n"
-            "Whatever the models are unsure of goes to a review queue.")
-        batch_layout.addWidget(self.auto_pipeline_btn)
-
-        self.ml_qa_btn = QPushButton("🤖 Auto QA (ML)")
-        self.ml_qa_btn.clicked.connect(self._ml_mask_qa_dialog)
-        self.ml_qa_btn.setEnabled(False)
-        self.ml_qa_btn.setToolTip(
-            "Size every cell with the trained model.\n"
-            "Confident cells are approved without review; the rest go to the "
-            "grid opened on the model's answer.")
-        batch_layout.addWidget(self.ml_qa_btn)
-
+        # Full Pipeline lives in the Advanced menu (see _build_menu_bar) and
+        # Auto QA is the first question "QA All Masks" asks, so neither takes a
+        # slot in the ordinary step-by-step panel any more.
         self.batch_qa_btn = QPushButton("QA All Masks")
         self.batch_qa_btn.clicked.connect(self.start_batch_qa)
         self.batch_qa_btn.setEnabled(False)
-        self.ml_qa_btn.setEnabled(False)
+        self.batch_qa_btn.setToolTip(
+            "Review every mask. Starts by offering to let the trained mask "
+            "model size the cells first, so each one opens on its answer.")
         batch_layout.addWidget(self.batch_qa_btn)
         self.undo_qa_btn = QPushButton("Undo QA")
         self.undo_qa_btn.clicked.connect(self.undo_last_qa)
@@ -5415,6 +6495,21 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.opacity_value_label = QLabel("40%")
         self.opacity_value_label.setFixedWidth(35)
         opacity_layout.addWidget(self.opacity_value_label)
+
+        # Outline vs fill. The fill shows the mask interior exactly as grown,
+        # holes and all, which at full resolution reads as a ragged blob; the
+        # outline is what the QA grid draws, and what most review actually
+        # wants. Opacity only means something for the fill, so it is disabled
+        # while the outline is on rather than sitting there doing nothing.
+        self.mask_outline_check = QCheckBox("Outline")
+        self.mask_outline_check.setChecked(True)
+        self.mask_outline_check.setToolTip(
+            "Draw the mask as a contour, the way the QA grid does.\n"
+            "Unchecked fills every mask pixel instead, which shows the "
+            "interior — useful while painting, noisy while reviewing.")
+        self.mask_outline_check.toggled.connect(self._on_mask_outline_toggled)
+        opacity_layout.addWidget(self.mask_outline_check)
+        self.opacity_slider.setEnabled(False)
         self.opacity_widget.setVisible(False)
         layout.addWidget(self.opacity_widget)
 
@@ -7513,8 +8608,7 @@ Generated by MMPS on {timestamp}
 Computes per-mask morphology metrics from MMPS-exported mask TIFF files:
   - cell_spread, perimeter, mask_area, eccentricity, roundness
   - polarity_index, principal_angle, major_axis_um, minor_axis_um
-  - num_bulbous_endings, mean_bulb_diameter_um, beading_index (dystrophy)
-  - soma_area (from somas/ folder if available)
+  - soma_area (from somas/ folder; blank when there is no outline for a cell)
 
 Usage:
     # Process all images:
@@ -7628,151 +8722,7 @@ def get_soma_area(somas_dir, image_name, soma_id, pixel_size):
     return None
 
 
-def get_soma_mask(somas_dir, image_name, soma_id):
-    """Load the soma outline TIFF as a binary mask (for bulb detection)."""
-    if not somas_dir or not os.path.isdir(somas_dir):
-        return None
-    candidates = [
-        f"{{image_name}}_{{soma_id}}_soma.tif",
-        f"{{image_name}}_{{soma_id}}.tif",
-    ]
-    for c in candidates:
-        path = os.path.join(somas_dir, c)
-        if os.path.exists(path):
-            return (tifffile.imread(path) > 0)
-    for f in os.listdir(somas_dir):
-        if soma_id in f and f.endswith(".tif") and not f.startswith("."):
-            return (tifffile.imread(os.path.join(somas_dir, f)) > 0)
-    return None
-
-
-def detect_bulbous_endings(mask, pixel_size, min_bulb_diameter_um=1.4,
-                           soma_mask=None, soma_area_um2=None, soma_margin=1.3,
-                           open_radius_px=None, soma_dilation_px=3,
-                           min_tip_dist_factor=1.5, min_conn_len_px=10,
-                           max_connections=1, distal_min_len_px=4,
-                           distal_cos=-0.2):
-    """Detect bulbous terminal swellings (ATP-sensor end-bulbs) on microglia.
-
-    A bulb is a rounded terminal lobe connected to the cell by exactly one thin
-    process. Opening with a disk of open_radius_px removes thin processes leaving
-    blobs; the soma/body component is dropped; remaining blobs are kept if their
-    diameter >= min_bulb_diameter_um, they lie >= min_tip_dist_factor soma-radii
-    from the soma, and at most max_connections thin-process branches (length
-    >= min_conn_len_px) touch them (junctions have more and are rejected).
-    """
-    from skimage.morphology import skeletonize, opening, disk
-    from scipy import ndimage
-
-    out = {{'num_bulbous_endings': 0, 'mean_bulb_diameter_um': 0.0,
-           'beading_index': 0.0}}
-
-    binary = (mask > 0)
-    if not np.any(binary):
-        return out
-
-    radius = ndimage.distance_transform_edt(binary)
-    skeleton = skeletonize(binary)
-    struct = np.ones((3, 3), dtype=int)
-
-    use_real_soma = (soma_mask is not None
-                     and np.shape(soma_mask) == binary.shape
-                     and np.any(soma_mask))
-    if use_real_soma:
-        soma_bin = (np.asarray(soma_mask) > 0)
-        srows, scols = np.nonzero(soma_bin)
-        soma_center = (float(srows.mean()), float(scols.mean()))
-        soma_radius_px = np.sqrt(srows.size / np.pi)
-        soma_region = soma_bin
-        if soma_dilation_px and soma_dilation_px > 0:
-            soma_region = ndimage.binary_dilation(soma_region,
-                                                  iterations=int(soma_dilation_px))
-    else:
-        soma_center = np.unravel_index(int(np.argmax(radius)), radius.shape)
-        if soma_area_um2 and soma_area_um2 > 0:
-            soma_radius_px = np.sqrt(soma_area_um2 / np.pi) / pixel_size
-        else:
-            soma_radius_px = float(radius[soma_center])
-        rr, cc = np.indices(binary.shape)
-        soma_region = (np.hypot(rr - soma_center[0],
-                                cc - soma_center[1]) <= soma_radius_px * soma_margin)
-
-    if open_radius_px is None:
-        proc_dt = radius[skeleton & ~soma_region]
-        thin_half = float(np.percentile(proc_dt, 25)) if proc_dt.size else 2.0
-        ceiling = max(3, int((min_bulb_diameter_um / pixel_size) / 2.0) - 1)
-        open_radius_px = int(min(max(round(thin_half + 2), 3), ceiling))
-
-    opened = opening(binary, disk(int(open_radius_px)))
-    labeled, n_labels = ndimage.label(opened, structure=struct)
-    if n_labels == 0:
-        return out
-
-    sc = (int(round(soma_center[0])), int(round(soma_center[1])))
-    soma_label = labeled[sc] if (0 <= sc[0] < labeled.shape[0]
-                                 and 0 <= sc[1] < labeled.shape[1]) else 0
-    if soma_label == 0:
-        overlap = labeled[soma_region]; overlap = overlap[overlap > 0]
-        if overlap.size:
-            soma_label = int(np.bincount(overlap).argmax())
-
-    proc_skel = skeleton & ~opened
-    proc_labeled, _ = ndimage.label(proc_skel, structure=struct)
-    proc_sizes = np.bincount(proc_labeled.ravel())
-
-    min_bulb_radius_px = (min_bulb_diameter_um / pixel_size) / 2.0
-    min_tip_dist_px = min_tip_dist_factor * soma_radius_px
-
-    diameters = []
-    for lab in range(1, n_labels + 1):
-        if lab == soma_label:
-            continue
-        comp = (labeled == lab)
-        blob_radius = float(radius[comp].max())
-        if blob_radius < min_bulb_radius_px:
-            continue
-        ys, xs = np.nonzero(comp); cy, cx = ys.mean(), xs.mean()
-        if np.hypot(cy - soma_center[0], cx - soma_center[1]) < min_tip_dist_px:
-            continue
-        ring = ndimage.binary_dilation(comp, iterations=2)
-        touching = set(np.unique(proc_labeled[ring & proc_skel])) - {{0}}
-        n_conn = sum(1 for t in touching if proc_sizes[t] >= min_conn_len_px)
-        if n_conn > max_connections:
-            continue
-        # Reject if a process extends PAST the bulb (far side from the soma).
-        v_s = np.array([soma_center[0] - cy, soma_center[1] - cx], dtype=float)
-        ns = np.linalg.norm(v_s) + 1e-9
-        extends_past = False
-        for t in touching:
-            if proc_sizes[t] < distal_min_len_px:
-                continue
-            ty, tx = np.nonzero((proc_labeled == t) & ring)
-            if ty.size == 0:
-                continue
-            v_t = np.array([ty.mean() - cy, tx.mean() - cx], dtype=float)
-            if float(v_t @ v_s / (np.linalg.norm(v_t) * ns + 1e-9)) < distal_cos:
-                extends_past = True
-                break
-        if extends_past:
-            continue
-        diameters.append(2.0 * blob_radius * pixel_size)
-
-    if not diameters:
-        return out
-
-    skel_nosoma = skeleton & ~soma_region
-    su = skel_nosoma.astype(np.uint8)
-    nbr = ndimage.convolve(su, np.ones((3, 3), dtype=np.uint8),
-                           mode='constant', cval=0) - su
-    n_tips = int(np.count_nonzero(skel_nosoma & (nbr == 1)))
-
-    out['num_bulbous_endings'] = len(diameters)
-    out['mean_bulb_diameter_um'] = round(float(np.mean(diameters)), 4)
-    out['beading_index'] = round(len(diameters) / n_tips, 4) if n_tips else 0.0
-    return out
-
-
-def compute_metrics(mask_path, pixel_size, soma_area_um2=None, soma_mask=None):
+def compute_metrics(mask_path, pixel_size, soma_area_um2=None):
     """Load a mask TIFF and compute all morphology metrics."""
     mask = tifffile.imread(mask_path)
     mask = (mask > 0).astype(np.uint8)
@@ -7815,11 +8765,11 @@ def compute_metrics(mask_path, pixel_size, soma_area_um2=None, soma_mask=None):
     distances = np.sqrt(np.sum((extremities - centroid) ** 2, axis=1))
     params['cell_spread'] = round(np.mean(distances) * pixel_size, 4)
 
-    # Soma area
-    if soma_area_um2 is not None:
-        params['soma_area'] = round(soma_area_um2, 4)
-    else:
-        params['soma_area'] = round(p.area * 0.1 * (pixel_size ** 2), 4)
+    # Soma area. Blank when the somas/ folder has no outline for this cell:
+    # 10% of the mask area was a fabricated stand-in, and anything dividing it
+    # by mask_area got exactly 0.1 for every such row. Mirrors MMPSv2.12.py.
+    params['soma_area'] = (round(soma_area_um2, 4)
+                           if soma_area_um2 is not None else '')
 
     # Polarity via PCA
     centered = coords - centroid
@@ -7837,20 +8787,15 @@ def compute_metrics(mask_path, pixel_size, soma_area_um2=None, soma_mask=None):
 
         angle_rad = np.arctan2(major_vec[0], major_vec[1])
         params['principal_angle'] = round(np.degrees(angle_rad) % 180, 2)
-        params['major_axis_um'] = round(2 * np.sqrt(major_val) * pixel_size, 4)
-        params['minor_axis_um'] = round(2 * np.sqrt(max(minor_val, 0)) * pixel_size, 4)
+        # FULL axis length: 4 * sqrt(eigenvalue), matching skimage and the
+        # eccentricity/roundness in the same row. 2 * sqrt(...) is the SEMI-axis.
+        params['major_axis_um'] = round(4 * np.sqrt(major_val) * pixel_size, 4)
+        params['minor_axis_um'] = round(4 * np.sqrt(max(minor_val, 0)) * pixel_size, 4)
     else:
         params['polarity_index'] = 0
         params['principal_angle'] = 0
         params['major_axis_um'] = 0
         params['minor_axis_um'] = 0
-
-    # Bulbous (spheroidal) terminal swellings — dystrophic microglia marker.
-    bulb = detect_bulbous_endings(mask, pixel_size, soma_mask=soma_mask,
-                                  soma_area_um2=soma_area_um2)
-    params['num_bulbous_endings'] = bulb['num_bulbous_endings']
-    params['mean_bulb_diameter_um'] = bulb['mean_bulb_diameter_um']
-    params['beading_index'] = bulb['beading_index']
 
     return params
 
@@ -7884,11 +8829,10 @@ def process_image(image_name, masks_dir, somas_dir, pixel_size, output_dir, meta
     for filename, soma_id, area in mask_files:
         mask_path = os.path.join(masks_dir, filename)
         soma_area = get_soma_area(somas_dir, image_name, soma_id, pixel_size)
-        soma_mask = get_soma_mask(somas_dir, image_name, soma_id)
         aid, treat, sidx = get_meta_ids(metadata, image_name, soma_id)
 
         try:
-            metrics = compute_metrics(mask_path, pixel_size, soma_area, soma_mask)
+            metrics = compute_metrics(mask_path, pixel_size, soma_area)
         except Exception as e:
             print(f"  ERROR: {{filename}}: {{e}}")
             continue
@@ -7921,7 +8865,6 @@ def process_image(image_name, masks_dir, somas_dir, pixel_size, output_dir, meta
         'cell_spread', 'soma_area',
         'polarity_index', 'principal_angle',
         'major_axis_um', 'minor_axis_um',
-        'num_bulbous_endings', 'mean_bulb_diameter_um', 'beading_index',
     ]
     with open(csv_path, 'w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -8331,7 +9274,7 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
         elif mode == "Mask QA":
             html += "<tr><td colspan='2' style='border-bottom: 1px solid #ccc;'><b>Mask QA Review</b></td></tr>"
             shortcuts = [
-                ("A / Space", "Approve current mask"),
+                ("A", "Approve current mask"),
                 ("R", "Reject current mask"),
                 ("B", "Undo last QA decision"),
                 ("Left arrow", "Previous mask"),
@@ -8378,6 +9321,30 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
         else:
             self.log("Measure tool OFF")
 
+    def _on_mask_outline_toggled(self, checked):
+        """Switch every image label between contour and filled overlay."""
+        self.opacity_slider.setEnabled(not checked)
+        for label in (self.original_label, self.preview_label,
+                      self.processed_label, self.mask_label):
+            label.mask_outline_only = checked
+            label._update_display()
+
+    def _paint_needs_fill(self, on):
+        """Painting needs the fill: you cannot edit what you cannot see.
+
+        Turning a paint tool on drops to the filled overlay and remembers the
+        outline setting, so leaving paint puts the view back the way the user
+        had it instead of stranding them in fill.
+        """
+        if on:
+            if self._outline_before_paint is None:
+                self._outline_before_paint = self.mask_outline_check.isChecked()
+            self.mask_outline_check.setChecked(False)
+        elif not (self.mask_label.paint_mode or self.mask_label.erase_mode):
+            if self._outline_before_paint is not None:
+                self.mask_outline_check.setChecked(self._outline_before_paint)
+                self._outline_before_paint = None
+
     def _toggle_paint_mode(self, checked):
         """Toggle paint fill mode for mask editing during QA."""
         self.mask_label.paint_mode = checked
@@ -8390,6 +9357,7 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
             if not self.mask_label.erase_mode:
                 self.mask_label.setCursor(Qt.ArrowCursor)
             self.log("Paint fill OFF")
+        self._paint_needs_fill(checked)
 
     def _toggle_erase_mode(self, checked):
         self.mask_label.erase_mode = checked
@@ -8402,6 +9370,7 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
             if not self.mask_label.paint_mode:
                 self.mask_label.setCursor(Qt.ArrowCursor)
             self.log("Pixel smooth OFF")
+        self._paint_needs_fill(checked)
 
     def _cascade_erase_to_smaller_masks(self):
         """After flood-disconnect on current mask, remove those pixels from all smaller masks."""
@@ -8770,6 +9739,9 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
             'mask_floor_mode': self.mask_floor_mode,
             'mask_smooth_enabled': self.mask_smooth_enabled,
             'mask_smooth_gap_size': self.mask_smooth_gap_size,
+            'mask_solidify_px': getattr(self, 'mask_solidify_px', 2),
+            'mask_bridge_gaps': getattr(self, 'mask_bridge_gaps', False),
+            'mask_bridge_px': getattr(self, 'mask_bridge_px', 3),
             'coloc_channel_1': self.coloc_channel_1,
             'coloc_channel_2': self.coloc_channel_2,
             'grayscale_channel': self.grayscale_channel,
@@ -8829,6 +9801,7 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
                 'somas': [tuple(float(c) for c in s) for s in img_data.get('somas', [])],
                 'soma_ids': img_data.get('soma_ids', []),
                 'soma_groups': img_data.get('soma_groups', []),
+                'coloc_passes_seen': list(img_data.get('coloc_passes_seen') or []),
                 'soma_outlines': [],
             }
             # Save soma outlines with full metadata (2D only)
@@ -9103,6 +10076,57 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
         smooth_layout_d1.addWidget(smooth_label)
         intensity_layout.addLayout(smooth_layout_d1)
 
+        solid_row = QHBoxLayout()
+        solid_row.addWidget(QLabel("Solidify ragged edges:"))
+        solid_spin = QSpinBox()
+        solid_spin.setRange(0, 10)
+        solid_spin.setSuffix(" px")
+        solid_spin.setValue(max(0, int(getattr(self, 'mask_solidify_px', 2))))
+        solid_spin.setToolTip("""Close the ragged edge of each grown mask, so the mask MEASURED is the shape you are reviewing.\n\n'Max gap size' above only fills a hole that is fully enclosed. Where growth took roughly every other pixel the gaps join up and reach the outside through the frayed edge, so none of them counts as a hole and the mask stays speckled at any gap size.\n\nThis closes channels narrower than the radius, then fills what that encloses. It can only ADD pixels, never remove them, so area and skeleton length come out at or above the same cell unsolidified — do not mix solidified and unsolidified cells in one analysis.\n\nKeep it small: a radius wider than half a thin process starts merging neighbouring branches. 0 = leave as grown.""")
+        solid_row.addWidget(solid_spin)
+        solid_row.addStretch()
+        intensity_layout.addLayout(solid_row)
+
+        # --- bridge out-of-focus breaks while growing ----------------------
+        bridge_check = QCheckBox("Follow processes across small breaks")
+        bridge_check.setChecked(bool(getattr(self, 'mask_bridge_gaps', False)))
+        bridge_check.setToolTip(
+            "A process that dips out of the focal plane for a few pixels stops "
+            "the growth dead, and everything past the break is lost — the cell "
+            "reads as truncated, or as beaded and dystrophic when it is "
+            "neither.\nWith this on, growth looks past a short dim run and "
+            "carries on when the process continues on the far side. The gap is "
+            "only crossed when real signal is found beyond it, so a process "
+            "that genuinely ends is not extended.\n\nThis is NOT the same as "
+            "'Smooth masks' above, which fills holes in the finished mask and "
+            "cannot recover anything past a break.\n\nApplies to the None and "
+            "Watershed segmentation modes. Competitive growth uses a different "
+            "grower and ignores it; the log says so if you pick that.")
+        intensity_layout.addWidget(bridge_check)
+
+        bridge_row = QHBoxLayout()
+        bridge_row.addWidget(QLabel("Largest break to cross:"))
+        # A spin box, not a slider: how many pixels a process drops out of
+        # focus for is a number the user measures off their own images, and a
+        # slider capped at 15 px silently refuses anything wider. At 0.316
+        # µm/px that cap was under 5 µm.
+        bridge_slider = QSpinBox()
+        bridge_slider.setObjectName('bridge_span')
+        bridge_slider.setRange(1, 500)
+        bridge_slider.setSuffix(" px")
+        bridge_slider.setValue(max(1, int(getattr(self, 'mask_bridge_px', 3))))
+        bridge_row.addWidget(bridge_slider)
+        bridge_label = QLabel("")
+        bridge_row.addWidget(bridge_label)
+        bridge_row.addStretch()
+
+        def _bridge_um(v):
+            px = self._get_pixel_size()
+            bridge_label.setText(f"≈ {v * px:.1f} µm" if px else "")
+        bridge_slider.valueChanged.connect(_bridge_um)
+        _bridge_um(bridge_slider.value())
+        intensity_layout.addLayout(bridge_row)
+
         intensity_group.setLayout(intensity_layout)
         layout.addWidget(intensity_group)
 
@@ -9191,7 +10215,10 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
         local_intensity_window = local_win_spin.value()
         self.mask_floor_mode = floor_mode_combo.currentData()
         self.mask_smooth_enabled = smooth_check.isChecked()
+        self.mask_bridge_gaps = bridge_check.isChecked()
+        self.mask_bridge_px = bridge_slider.value()
         self.mask_smooth_gap_size = smooth_slider.value()
+        self.mask_solidify_px = solid_spin.value()
         mask_min_area = min_area_spin.value()
         mask_max_area = max_area_spin.value()
         mask_step_size = step_spin.value()
@@ -10027,41 +11054,97 @@ if __name__ == '__main__':
         if not self.images:
             QMessageBox.warning(self, "BBB Analysis", "Load images first.")
             return
-        color_img = None
+        # Only the CHANNEL COUNT is needed here, so read it from the TIFF
+        # header rather than loading the image. Loading blocked the main thread
+        # for seconds on a drive-backed stack before the tab appeared, which
+        # reads as the app hanging or quitting.
+        n_channels = None
         for name in ([self.current_image_name] + list(self.images)):
             if not name:
                 continue
             idata = self.images.get(name, {})
-            ci = None
             rp = idata.get('raw_path')
-            # Prefer the raw file via tifffile so ALL channels (incl. far-red)
-            # are exposed; fall back to any cached color image.
             if rp and os.path.exists(rp):
-                try:
-                    raw = _load_bbb_image(rp)
-                    ci = raw if (raw is not None and raw.ndim == 3) else None
-                except Exception:
-                    ci = None
-            if ci is None:
-                cc = idata.get('color_image')
-                ci = cc if (cc is not None and getattr(cc, 'ndim', 0) == 3) else None
-            if ci is not None and getattr(ci, 'ndim', 0) == 3:
-                color_img = ci
+                n_channels = _bbb_channel_count(rp)
+                if n_channels and n_channels > 1:
+                    break
+            cc = idata.get('color_image')
+            if cc is not None and getattr(cc, 'ndim', 0) == 3:
+                n_channels = int(cc.shape[2])
                 break
+        # The panel reads shape[2] and nothing else, so a 1x1 stand-in carries
+        # the channel count without a single pixel being read.
+        color_img = (np.zeros((1, 1, int(n_channels)), np.uint8)
+                     if n_channels and n_channels > 1 else None)
+        # A single-channel loaded image is no longer a dead end: the dialog's
+        # raw channel folder can supply the channels, and that is exactly the
+        # case where it is needed most.
         if color_img is None:
-            QMessageBox.warning(self, "BBB Analysis",
-                                "No multi-channel image found — BBB analysis needs "
-                                "a color/multi-channel image.")
+            QMessageBox.information(
+                self, "BBB Analysis",
+                "None of the loaded images is multi-channel.\n\n"
+                "Set the raw channel folder in the next dialog to read CD31 "
+                "and the tracers from the individual channel files.")
+        defaults = dict(self.bbb_channels)
+        defaults.setdefault('raw_dir', getattr(self, 'bbb_raw_dir', ''))
+        defaults.setdefault('extra_radius_um',
+                            getattr(self, 'bbb_extra_radius_um', 0.0))
+        self._open_bbb_tab(color_img, defaults)
+
+    def _open_bbb_tab(self, color_img, defaults):
+        """Show the BBB panel in a tab beside Masks, creating it on demand.
+
+        The tab exists only once BBB analysis has been asked for, and Close
+        takes it away again, so it is not sitting in the tab bar for the many
+        sessions that never touch BBB.
+        """
+        existing = getattr(self, 'bbb_panel', None)
+        if existing is not None and self.tabs.indexOf(existing) >= 0:
+            # Already open. Re-point it at the current images rather than
+            # stacking a second copy, and bring it forward.
+            self.tabs.setCurrentIndex(self.tabs.indexOf(existing))
             return
-        dlg = BBBAnalysisDialog(self, color_image=color_img, defaults=self.bbb_channels)
-        if dlg.exec_() != QDialog.Accepted:
+
+        panel = BBBAnalysisPanel(self, color_image=color_img,
+                                 defaults=defaults,
+                                 image_names=list(self.images))
+        panel.runRequested.connect(self._run_bbb_from_panel)
+        panel.closeRequested.connect(self._close_bbb_tab)
+        self.bbb_panel = panel
+        idx = self.tabs.addTab(panel, "BBB")
+        self.tabs.setCurrentIndex(idx)
+        self.log("BBB Analysis opened in its own tab — set the channels there, "
+                 "then Run. Close removes the tab.")
+
+    def _close_bbb_tab(self):
+        """Take the BBB tab away and drop the panel."""
+        panel = getattr(self, 'bbb_panel', None)
+        if panel is None:
             return
-        ch = dlg.get_channels()
+        idx = self.tabs.indexOf(panel)
+        if idx >= 0:
+            self.tabs.removeTab(idx)
+        panel.deleteLater()
+        self.bbb_panel = None
+
+    def _run_bbb_from_panel(self):
+        """Read the panel's settings and run, leaving the tab open.
+
+        The tab stays up on purpose: the settings that produced a run are still
+        on screen to compare against the overlays, and a second run with one
+        radius changed costs one click instead of reopening everything.
+        """
+        panel = getattr(self, 'bbb_panel', None)
+        if panel is None:
+            return
+        ch = panel.get_channels()
         if ch.get('cd31', -1) < 0 or not ch.get('tracers'):
             QMessageBox.warning(self, "BBB Analysis",
                                 "Assign the CD31 channel and at least one tracer.")
             return
         self.bbb_channels = ch
+        self.bbb_raw_dir = ch.get('raw_dir', '')
+        self.bbb_extra_radius_um = ch.get('extra_radius_um', 0.0)
         self.bbb_use_tubeness = bool(ch.get('use_tubeness', False))
         self.run_bbb_analysis(ch)
 
@@ -10084,7 +11167,59 @@ if __name__ == '__main__':
             tracer_specs = [{'name': n, 'channel': channels.get(n, -1)}
                             for n in ('dextran', 'albumin')
                             if channels.get(n, -1) >= 0]
+        # The fixed radii always run; the dialog may add exactly one more, kept
+        # last so the column the user asked for is the obvious one in the sheet.
+        exposure_radii = list(_EXPOSURE_RADII_UM)
+        extra_um = float(channels.get('extra_radius_um') or 0.0)
+        if extra_um > 0 and not any(abs(extra_um - r) < 1e-6
+                                    for r in exposure_radii):
+            exposure_radii.append(extra_um)
+        self.log("BBB: exposure measured at " + ", ".join(
+            _exposure_radius_tag(r) for r in exposure_radii))
+
+        raw_dir = channels.get('raw_dir') or ''
+        raw_index = _index_raw_channel_folder(raw_dir) if raw_dir else {}
+        if raw_dir and not raw_index:
+            self.log(f"BBB: no TIFFs in the raw channel folder — {raw_dir}")
+        elif raw_index:
+            self.log(f"BBB: reading channels from {raw_dir} "
+                     f"({len(raw_index)} image(s) indexed)")
+
+        raw_misses = {}        # image -> why the raw folder could not serve it
+
+        def _image_channels(img_name, idata):
+            """Return ((H, W, C) channels, where they came from) for one image.
+
+            The raw per-channel folder wins whenever it has a match. A merged
+            composite cannot be un-merged: a white tracer is bright in red,
+            green and blue at once, so reading 'red' off it counts the white
+            tracer too. Individual channel files keep each tracer in its own
+            plane. Falls back to the loaded image when the folder has no match,
+            so a partly-matched folder still analyses every image.
+            """
+            if raw_index:
+                try:
+                    arr, why = _load_raw_channel_stack(raw_index, img_name)
+                except Exception as e:
+                    arr, why = None, str(e)
+                if arr is not None and getattr(arr, 'ndim', 0) == 3:
+                    return arr, 'raw folder (%s)' % why
+                raw_misses[img_name] = why
+            rp = idata.get('raw_path')
+            if rp and os.path.exists(rp):
+                try:
+                    a = _load_bbb_image(rp)
+                    if a is not None and getattr(a, 'ndim', 0) == 3:
+                        return a, 'loaded image'
+                except Exception:
+                    pass
+            cc = idata.get('color_image')
+            if cc is not None and getattr(cc, 'ndim', 0) == 3:
+                return np.asarray(cc), 'cached colour image'
+            return None, 'not multi-channel'
+
         vessel_rows, cell_rows, n_imgs = [], [], 0
+        stopped_early = False
         skipped_imgs = []      # images that could not be analysed, with reason
         self._bbb_no_vessels = []   # segmented, but the mask came out empty
         review_vessels = bool(channels.get('review_vessels', False))
@@ -10102,6 +11237,57 @@ if __name__ == '__main__':
                 "No images are selected.\n\nTick the images you want to "
                 "analyse in the file list, then run BBB again.")
             return
+
+        # --- resume ---------------------------------------------------------
+        # One checkpoint per finished image, written the moment that image is
+        # done. A run that ends early -- a drive ejecting, a bad file, a
+        # cancelled review -- therefore costs only the image in progress, and
+        # the images already reviewed are not asked about again.
+        done = _bbb_load_checkpoints(out_dir)
+        # Runs from before checkpoints existed left their results in the CSVs.
+        # Reading them back is what stops the app asking a user to re-review
+        # images they already did, just because it gained a progress file.
+        adopted = _bbb_adopt_prior_csv(out_dir, done)
+        done.update(adopted)
+        todo = [(nm, d) for nm, d in targets
+                if os.path.splitext(nm)[0] not in done]
+        resumed = len(targets) - len(todo)
+        n_adopted = sum(1 for nm, _ in targets
+                        if os.path.splitext(nm)[0] in adopted)
+        if resumed:
+            adopted_note = ""
+            if n_adopted:
+                adopted_note = (
+                    f"\n\n{n_adopted} of those were found in the existing "
+                    f"CSVs rather than in {BBB_PROGRESS_DIR}/ — their numbers "
+                    f"carry forward, but the vessel masks they were measured "
+                    f"from were not saved, so they cannot be re-measured "
+                    f"without reviewing them again.")
+            ans = QMessageBox.question(
+                self, "BBB Analysis",
+                f"{resumed} of {len(targets)} selected image(s) already have "
+                f"BBB results.{adopted_note}\n\n"
+                f"Keep them and review only the remaining {len(todo)}?\n\n"
+                f"No = review all {len(targets)} again, replacing what is "
+                f"saved for them.",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                QMessageBox.Yes)
+            if ans == QMessageBox.Cancel:
+                return
+            if ans == QMessageBox.Yes:
+                targets = todo
+                src = (f" ({n_adopted} read back from the existing CSVs)"
+                       if n_adopted else "")
+                self.log(f"BBB: resuming — keeping {resumed} finished image(s)"
+                         f"{src}, {len(todo)} left to review")
+            else:
+                done = {}
+                self.log(f"BBB: re-reviewing all {len(targets)} image(s)")
+        if not targets:
+            # Everything is already done: nothing to review, but the CSVs are
+            # still written out of the checkpoints below.
+            self.log("BBB: every selected image already has results — "
+                     "rewriting the CSVs from them, nothing to review")
 
         from PyQt5.QtWidgets import QProgressDialog
 
@@ -10123,10 +11309,7 @@ if __name__ == '__main__':
             progress0.setValue(_i)
             QApplication.processEvents()
             try:
-                rp = dat.get('raw_path')
-                col = _load_bbb_image(rp) if (rp and os.path.exists(rp)) else None
-                if col is None or getattr(col, 'ndim', 0) != 3:
-                    col = dat.get('color_image')
+                col, _src = _image_channels(nm, dat)
                 if col is None or getattr(col, 'ndim', 0) != 3:
                     continue
                 for spec in tracer_specs:
@@ -10157,29 +11340,48 @@ if __name__ == '__main__':
             progress.setValue(_k)
             QApplication.processEvents()
             masks = idata.get('masks') or []
-            # Load all channels from the raw file via tifffile (preserves the
-            # far-red / 4th+ channels PIL would collapse); fall back to cache.
-            color = None
-            rp = idata.get('raw_path')
-            if rp and os.path.exists(rp):
-                try:
-                    color = _load_bbb_image(rp)
-                except Exception:
-                    color = None
-            if color is None or getattr(color, 'ndim', 0) != 3:
-                cc = idata.get('color_image')
-                color = cc if (cc is not None and getattr(cc, 'ndim', 0) == 3) else None
+            # Channels come from the raw individual-channel folder when one is
+            # set, else from the loaded image (tifffile preserves the far-red /
+            # 4th+ channels PIL would collapse), else from the cache.
+            color, ch_source = _image_channels(img_name, idata)
             if color is None:
                 self.log(f"BBB: skipped {img_name} — could not read it as a "
                          f"multi-channel image (no CD31/tracer channels).")
                 skipped_imgs.append((img_name, "not multi-channel"))
                 continue
+            # Masks, soma centroids and every distance live in the LOADED
+            # image's pixel grid. Channels of a different size would put the
+            # vessels somewhere else entirely and still produce numbers, so
+            # refuse them rather than silently measure the wrong pixels.
+            ref_shape = None
+            for _cand in (idata.get('processed'), idata.get('color_image')):
+                if _cand is not None and getattr(_cand, 'ndim', 0) >= 2:
+                    ref_shape = tuple(np.asarray(_cand).shape[:2])
+                    break
+            if ref_shape and tuple(color.shape[:2]) != ref_shape:
+                got = '%dx%d' % color.shape[:2]
+                want = '%dx%d' % ref_shape
+                self.log(f"BBB: skipped {img_name} — {ch_source} is {got} but "
+                         f"the loaded image is {want}; masks would not line up.")
+                skipped_imgs.append((img_name, f"channel size {got} != {want}"))
+                continue
+            self.log(f"BBB: {img_name} — channels from {ch_source}")
             nch = color.shape[2]
             if not (0 <= cd31_i < nch):
                 self.log(f"BBB: skipped {img_name} — CD31 set to Channel "
                          f"{cd31_i + 1} but this image has {nch} channel(s).")
                 skipped_imgs.append((img_name, f"CD31 ch{cd31_i + 1} > {nch} ch"))
                 continue
+            # Outline colours follow the channels themselves: whatever CD31
+            # and IBA1 are displayed as is what they are drawn as in the
+            # figures, so an outline and the signal under it are obviously the
+            # same structure. Placed after the CD31 index is known good.
+            iba1_i = channels.get('iba1', -1)
+            vessel_colour = (self.channel_colors.get(cd31_i)
+                             or _default_channel_color(cd31_i, nch))
+            cell_colour = ((self.channel_colors.get(iba1_i)
+                            or _default_channel_color(iba1_i, nch))
+                           if 0 <= iba1_i < nch else None)
             ps = float(self._get_pixel_size(img_name))
             animal_id = idata.get('animal_id', '')
             treatment = idata.get('treatment', '')
@@ -10216,13 +11418,16 @@ if __name__ == '__main__':
                     # Closing the window (red X / Esc) aborts the whole run,
                     # rather than quietly skipping just this image.
                     if not accepted:
-                        self.log("BBB analysis cancelled — vessel review window "
-                                 "was closed.")
-                        progress.close()
-                        QMessageBox.information(
-                            self, "BBB Analysis",
-                            "BBB analysis cancelled.\n\nNo results were written.")
-                        return
+                        # Stop reviewing, but still write what is finished.
+                        # This used to return outright, so closing the review
+                        # window on image 50 of 135 threw away all 50 -- the
+                        # CSVs were only written after the last image. Every
+                        # finished image is now checkpointed, so stopping here
+                        # costs nothing that was already done.
+                        self.log("BBB: stopped at the vessel review — writing "
+                                 "the images finished so far.")
+                        stopped_early = True
+                        break
                     if st['action'] == 'skip':
                         self.log(f"BBB: skipped {img_base} (vessel review)")
                         continue
@@ -10244,17 +11449,22 @@ if __name__ == '__main__':
                     self._bbb_no_vessels.append(img_base)
                     self.log(f"BBB: ⚠ NO VESSELS found in {img_base} — its "
                              f"rows are zeros, not measurements")
-                # Save an Otsu-vs-tubeness vessel comparison so the choice is visible.
+                # Save the mask that was actually measured, beside what the
+                # two automatic rules would have given. Passing vessel_mask is
+                # what makes the first panel the real one -- without it the
+                # file shows a recomputed mask that ignores the review.
                 try:
                     prev_dir = os.path.join(out_dir, 'bbb_vessel_previews')
                     os.makedirs(prev_dir, exist_ok=True)
                     _save_vessel_seg_preview(
-                        os.path.join(prev_dir, img_base + '_vessels.png'), cd31, ps)
+                        os.path.join(prev_dir, img_base + '_vessels.png'), cd31, ps,
+                        vessel_mask=vessel_mask, vessel_colour=vessel_colour)
                 except Exception as e:
                     self.log(f"BBB: vessel preview failed for {img_name}: {e}")
                 row = {'image_name': os.path.splitext(img_name)[0],
                        'animal_id': animal_id, 'treatment': treatment,
-                       'region': region, 'timepoint': timepoint}
+                       'region': region, 'timepoint': timepoint,
+                       'channel_source': ch_source}
                 row.update(vmetrics)
                 tracers = {}
                 for spec in tracer_specs:
@@ -10269,6 +11479,7 @@ if __name__ == '__main__':
                 vessel_rows.append(row)
 
                 # One row per microglia — EVERY picked soma, mask or not.
+                cell_rows_start = len(cell_rows)
                 dist_um = ndimage.distance_transform_edt(~(vessel_mask > 0)) * ps
 
                 # Largest approved mask per soma_id (best footprint when present).
@@ -10366,11 +11577,10 @@ if __name__ == '__main__':
                     soma_masks[sid] = mk
                     exp = _microglia_leakage_exposure(
                         mk, vessel_mask, tracers, ps, dist_um=dist_um,
-                        soma_mask=soma_region, cd31=cd31)
+                        soma_mask=soma_region, halo_radii_um=exposure_radii)
                     crow = {'image_name': img_base, 'animal_id': animal_id,
                             'treatment': treatment, 'region': region,
-                            'timepoint': timepoint, 'soma_id': sid,
-                            'bbb_footprint': source}
+                            'timepoint': timepoint, 'soma_id': sid}
                     crow.update(exp)
                     cell_rows.append(crow)
 
@@ -10383,9 +11593,28 @@ if __name__ == '__main__':
                             os.path.join(ov_dir, img_base + '_bbb.png'),
                             vessel_mask, tracers,
                             cell_masks=list(soma_masks.values()),
-                            vmax_map=overlay_vmax)
+                            vmax_map=overlay_vmax,
+                            source_label=ch_source,
+                            vessel_colour=vessel_colour,
+                            cell_colour=cell_colour)
                     except Exception as e:
                         self.log(f"BBB: overlay failed for {img_name}: {e}")
+
+                # Checkpoint NOW, not at the end of the run. Vessel review is
+                # the expensive part and it was the one thing never persisted:
+                # everything was buffered until after the last image, so a run
+                # that ended early wrote nothing and every review in it was
+                # lost. Saved here, an interrupted run costs one image.
+                if not _bbb_save_checkpoint(
+                        out_dir, img_base, row,
+                        cell_rows[cell_rows_start:],
+                        {'use_tubeness': bool(use_tube),
+                         'thr_scale': float(thr_scale),
+                         'target_area_pct': target_area_pct},
+                        vessel_mask=vessel_mask, pixel_size_um=ps):
+                    self.log(f"BBB: could NOT save progress for {img_base} — "
+                             f"is {out_dir} still mounted and writable? This "
+                             f"image would have to be reviewed again.")
                 n_imgs += 1
             except Exception as e:
                 self.log(f"BBB: error on {img_name}: {e}")
@@ -10393,6 +11622,24 @@ if __name__ == '__main__':
         progress.setLabelText("Writing results…")
         progress.setValue(len(targets))
         QApplication.processEvents()
+
+        # Fold in every image finished in an EARLIER run. Without this the CSV
+        # would hold only what this run covered, and because the morphology
+        # merge blanks the BBB columns of any row it does not match, finishing
+        # an interrupted run used to ERASE the part already done.
+        carried = 0
+        run_images = {r.get('image_name') for r in vessel_rows}
+        for base, payload in sorted(done.items()):
+            if base in run_images:
+                continue          # reviewed again in this run; that wins
+            vrow = payload.get('vessel_row')
+            if vrow:
+                vessel_rows.append(vrow)
+                cell_rows.extend(payload.get('cell_rows') or [])
+                carried += 1
+        if carried:
+            self.log(f"BBB: carried {carried} image(s) forward from earlier "
+                     f"runs; the CSVs cover all {len(vessel_rows)}")
 
         def _write(path, rows):
             keys = []
@@ -10404,6 +11651,13 @@ if __name__ == '__main__':
                 w = _csv.DictWriter(f, fieldnames=keys, extrasaction='ignore')
                 w.writeheader()
                 w.writerows(rows)
+
+        if raw_index and raw_misses:
+            self.log("BBB: %d image(s) did NOT match the raw channel folder and "
+                     "were measured from the loaded image instead — %s"
+                     % (len(raw_misses),
+                        "; ".join(f"{k} ({v})" for k, v in
+                                  list(raw_misses.items())[:6])))
 
         if vessel_rows:
             _write(os.path.join(out_dir, 'bbb_vessel_leakage.csv'), vessel_rows)
@@ -10435,12 +11689,23 @@ if __name__ == '__main__':
                           "bbb_microglia_exposure.csv (run morphology first to "
                           "merge into the master)")
         progress.close()
-        self.log(f"BBB analysis complete: {n_imgs} images, {len(cell_rows)} microglia.")
+        carried_msg = (f" ({n_imgs} reviewed now, {carried} carried forward "
+                       f"from earlier runs)" if carried else "")
+        if stopped_early:
+            left = len(todo) - n_imgs if resumed else len(targets) - n_imgs
+            self.log(f"BBB: stopped early — {max(0, left)} image(s) still to "
+                     f"review. Run BBB again and choose Yes to pick up from "
+                     f"here.")
+        self.log(f"BBB analysis complete: {len(vessel_rows)} images"
+                 f"{carried_msg}, {len(cell_rows)} microglia.")
         self.log(f"  {merged_msg}")
         self.log(f"  Vessel/leakage: bbb_vessel_leakage.csv; overlays: bbb_overlays/")
+        self.log(f"  Per-image progress kept in {BBB_PROGRESS_DIR}/ — delete a "
+                 f"file there to make that image reviewable again.")
         QMessageBox.information(
             self, "BBB Analysis",
-            f"Done: {n_imgs} images, {len(cell_rows)} microglia.\n"
+            f"Done: {len(vessel_rows)} images{carried_msg}, "
+            f"{len(cell_rows)} microglia.\n"
             f"{merged_msg}\n"
             f"Leak overlays saved to bbb_overlays/ in:\n{out_dir}")
         if self._bbb_no_vessels:
@@ -10485,9 +11750,9 @@ if __name__ == '__main__':
             self.show_color_view = False
             self.color_toggle_btn.setText("Show Color (C)")
 
-        # Refresh display if an image is loaded
-        if self.current_image_name:
-            self._display_current_image()
+        # Refresh the display. _display_current_image resolves a current image
+        # itself, so this works before anything has been clicked.
+        self._display_current_image()
 
 
     # ----------------------------------------------------------------
@@ -10869,6 +12134,7 @@ if __name__ == '__main__':
             self.mask_floor_mode = session.get('mask_floor_mode', 'percent')
             self.mask_smooth_enabled = session.get('mask_smooth_enabled', True)
             self.mask_smooth_gap_size = session.get('mask_smooth_gap_size', 4)
+            self.mask_solidify_px = session.get('mask_solidify_px', 2)
             self.coloc_channel_1 = session.get('coloc_channel_1', 0)
             self.coloc_channel_2 = session.get('coloc_channel_2', 1)
             self.grayscale_channel = session.get('grayscale_channel', 0)
@@ -11042,6 +12308,8 @@ if __name__ == '__main__':
                     'somas': [tuple(s) for s in img_session.get('somas', [])],
                     'soma_ids': img_session.get('soma_ids', []),
                     'soma_groups': img_session.get('soma_groups', []),
+                    'coloc_passes_seen': list(
+                        img_session.get('coloc_passes_seen') or []),
                     'masks': [],
                     'status': img_session.get('status', 'loaded'),
                     'selected': img_session.get('selected', False),
@@ -11273,12 +12541,12 @@ if __name__ == '__main__':
         has_somas = any(d['somas'] for d in self.images.values())
         has_outlines = any(d['soma_outlines'] for d in self.images.values())
 
-        self.process_selected_btn.setEnabled(has_selected)
+        self._refresh_process_button()
         if has_processed:
             self.batch_pick_somas_btn.setEnabled(True)
         if has_somas:
             self.batch_outline_btn.setEnabled(True)
-            self.auto_pipeline_btn.setEnabled(True)
+            self.auto_pipeline_action.setEnabled(True)
         if has_outlines:
             self.batch_generate_masks_btn.setEnabled(True)
 
@@ -11286,7 +12554,6 @@ if __name__ == '__main__':
         has_qa_complete = any(d['status'] in ('qa_complete', 'analyzed') for d in self.images.values())
         if has_masks:
             self.batch_qa_btn.setEnabled(True)
-            self.ml_qa_btn.setEnabled(True)
             self.opacity_widget.setVisible(True)
         if has_qa_complete:
             self.batch_calculate_btn.setEnabled(True)
@@ -11323,7 +12590,9 @@ if __name__ == '__main__':
                     QMessageBox.Yes | QMessageBox.No
                 )
                 if reply == QMessageBox.Yes:
-                    self.start_batch_qa()
+                    # Resuming an interrupted pass: the sizing question was
+                    # answered when it started.
+                    self._begin_mask_qa()
 
     # ========================================================================
     # IMPORT IMAGEJ RESULTS
@@ -11397,10 +12666,16 @@ if __name__ == '__main__':
                         if area is None:
                             for fld in ('mask_file', 'cell_name',
                                         'skeleton_file'):
-                                m = _re.search(r'_area(\d+)',
-                                               str(row.get(fld, '')))
-                                if m:
-                                    area = int(m.group(1))
+                                # LAST match, not the first: the mask name is
+                                # <image>_<soma>_area<N>_mask.tif, and an image
+                                # name that itself contains '_area<digits>'
+                                # would otherwise hand back that number and
+                                # merge the whole file as zero matches -- the
+                                # very failure this fallback exists to prevent.
+                                hits = _re.findall(r'_area(\d+)',
+                                                   str(row.get(fld, '')))
+                                if hits:
+                                    area = int(hits[-1])
                                     break
 
                     prefix_map = {'sholl': 'sholl_', 'skeleton': 'skel_', 'fractal': 'fractal_'}
@@ -11562,6 +12837,19 @@ if __name__ == '__main__':
                 self.log(f"  Morphology: loaded {len(morphology_rows)} cells from {os.path.basename(morphology_path)}")
             except Exception as e:
                 self.log(f"  ERROR reading morphology results: {e}")
+
+        # The BBB columns live in combined_morphology_results.csv (or in
+        # bbb_microglia_exposure.csv when that master did not exist at the
+        # time). This merge reads ONE morphology CSV, so picking a
+        # simple-characteristics export used to drop them without a word.
+        bbb_added = _attach_bbb_columns(morphology_rows, morph_fieldnames,
+                                        self.output_dir, morphology_path)
+        if bbb_added:
+            morph_fieldnames = morph_fieldnames + [
+                c for c in bbb_added if c not in morph_fieldnames]
+            self.log(f"  Carried {len(bbb_added)} BBB column(s) in from the "
+                     f"BBB results; they are not in "
+                     f"{os.path.basename(morphology_path)}")
 
         # Build descriptive filename from what's being merged
         merge_parts = []
@@ -12164,14 +13452,37 @@ if __name__ == '__main__':
         for i, ch_check in enumerate(self.clean_ch_checks):
             ch_check.setVisible(i < n)
 
+    def _solidify_px(self):
+        """Closing radius for the ragged mask edge. 0 = leave it as grown."""
+        if not getattr(self, 'mask_smooth_enabled', True):
+            return 0
+        return max(0, int(getattr(self, 'mask_solidify_px', 2)))
+
+    def _bridge_px(self):
+        """Gap-bridging span for region growing, in pixels. 0 when switched off."""
+        if not getattr(self, 'mask_bridge_gaps', False):
+            return 0
+        return max(0, int(getattr(self, 'mask_bridge_px', 0)))
+
     def _get_channels_to_clean(self):
-        """Return list of channel indices to clean. Always includes the primary channel."""
-        channels = [self.grayscale_channel]
+        """Channel indices to clean, PRIMARY FIRST.
+
+        The ORDER is the contract. BackgroundRemovalThread takes element 0 as
+        the primary and writes it to <name>_processed.tif -- the image soma
+        picking, outlining, mask growing and every morphology measurement then
+        use. This returned sorted(), which puts the lowest-numbered ticked
+        channel first instead: with IBA1 on Channel 3 and Channel 1 also ticked
+        for cleaning, the list was [0, 2] and the whole analysis ran on
+        Channel 1. Single-channel cleaning was never affected, because then the
+        list holds only the primary.
+        """
+        primary = self.grayscale_channel
+        extras = []
         if self.multi_clean_check.isChecked():
             for i, ch_check in enumerate(self.clean_ch_checks):
-                if ch_check.isChecked() and i != self.grayscale_channel:
-                    channels.append(i)
-        return sorted(set(channels))
+                if ch_check.isChecked() and i != primary:
+                    extras.append(i)
+        return [primary] + sorted(set(extras))
 
     def _on_process_channel_changed(self, index):
         """Update the grayscale channel when user changes the dropdown"""
@@ -12196,7 +13507,10 @@ if __name__ == '__main__':
     def update_display(self):
         """Update the display with current brightness/contrast settings"""
         try:
-            # Refresh the current image display
+            # Refresh the current image display. Resolve a current image first,
+            # or the C hotkey and the colour button no-op whenever nothing has
+            # been clicked yet.
+            self._ensure_current_image()
             if self.current_image_name and self.current_image_name in self.images:
                 current_tab = self.tabs.currentIndex()
                 img_data = self.images[self.current_image_name]
@@ -12483,7 +13797,12 @@ if __name__ == '__main__':
             img_name = item.data(Qt.UserRole)
             self.images[img_name]['selected'] = True
         self.log(f"Selected all {self.file_list.count()} images")
-        # self.update_workflow_status()
+        self._refresh_process_button()
+        # Show one of them. Select All used to tick every box and leave the
+        # canvas blank, so the next thing the user did -- colocalization, the
+        # colour toggle -- had nothing to act on.
+        if self._ensure_current_image():
+            self._display_current_image()
 
     def clear_all_images(self):
         """Deselect all images and uncheck all checkboxes"""
@@ -12493,8 +13812,35 @@ if __name__ == '__main__':
             img_name = item.data(Qt.UserRole)
             self.images[img_name]['selected'] = False
         self.log(f"Cleared selection for all images")
-        # self.update_workflow_status()
-        # self.update_workflow_status()
+        self._refresh_process_button()
+
+    def _on_clean_error(self, msg):
+        """Log a cleaning failure and hand the button back.
+
+        This used to only log. Process Selected Images is disabled the moment a
+        run starts and re-enabled by the finished handler, so a worker that died
+        first left it dead with no way back short of restarting the app.
+        """
+        self.log(f"ERROR: {msg}")
+        self._refresh_process_button()
+
+    def _refresh_process_button(self):
+        """Enable "Process Selected Images" whenever images are loaded.
+
+        Ticking a checkbox only ever updated images[...]['selected'], so a
+        session restored with nothing ticked left this button disabled by
+        _update_buttons_after_session_load with NOTHING able to re-enable it --
+        not ticking an image, not Select All. The same dead end followed a
+        processing run that raised before its finished handler.
+
+        Loading a folder enables it on self.images alone, and
+        process_selected_images already warns when nothing is ticked, so match
+        that: the button offers the action and the handler explains what is
+        missing. Stays disabled only while a run is actually in flight.
+        """
+        th = getattr(self, 'thread', None)
+        running = bool(th is not None and hasattr(th, 'isRunning') and th.isRunning())
+        self.process_selected_btn.setEnabled(bool(self.images) and not running)
 
     def on_item_checkbox_changed(self, item):
         """Handle checkbox state changes for images in the list"""
@@ -12502,6 +13848,7 @@ if __name__ == '__main__':
         if img_name and img_name in self.images:
             is_checked = item.checkState() == Qt.Checked
             self.images[img_name]['selected'] = is_checked
+        self._refresh_process_button()
 
     def on_image_selected(self, item):
         img_name = item.data(Qt.UserRole)
@@ -12520,8 +13867,34 @@ if __name__ == '__main__':
         else:
             self._display_current_image()
 
+    def _ensure_current_image(self):
+        """Point current_image_name at something real when nothing is current.
+
+        EVERY display path is gated on this name, so while it is None the
+        colour toggle, the C hotkey and colocalization mode all silently do
+        nothing: the mode flips, the button text changes, and the canvas never
+        redraws. Clicking an image in the list was the only thing that set it,
+        which is why clicking one appeared to "fix" the colour -- and why
+        turning colocalization on before touching the list looked like a dead
+        app.
+
+        Prefers a selected image, since that is what the user has told the app
+        they care about, and falls back to the first loaded one.
+        """
+        if self.current_image_name and self.current_image_name in self.images:
+            return self.current_image_name
+        if not self.images:
+            return None
+        selected = [n for n, d in self.images.items() if d.get('selected')]
+        self.current_image_name = sorted(selected or self.images)[0]
+        try:
+            self._set_image_name_overlay(self.current_image_name)
+        except Exception:
+            pass
+        return self.current_image_name
+
     def _display_current_image(self):
-        if not self.current_image_name or self.current_image_name not in self.images:
+        if self._ensure_current_image() is None:
             return
         self._set_image_name_overlay()
         try:
@@ -12696,6 +14069,23 @@ if __name__ == '__main__':
         img = img.copy()
         return QPixmap.fromImage(img)
 
+    def _clean_settings_key(self):
+        """Everything that changes what cleaning produces, as one hashable key.
+
+        A preview result may only be reused for processing when this matches
+        exactly -- the radius, each toggle, and whether the fast background
+        estimate was used.
+        """
+        return (int(self.rb_slider.value()),
+                bool(self.rb_check.isChecked()),
+                bool(self.denoise_check.isChecked()),
+                int(self.denoise_spin.value()),
+                bool(self.sharpen_check.isChecked()),
+                round(self.sharpen_slider.value() / 10.0, 4),
+                bool(self.branch_boost_check.isChecked()),
+                int(self.branch_boost_slider.value() * 2),
+                not bool(getattr(self, 'exact_rolling_ball', False)))
+
     def preview_current_image(self):
         if not self.current_image_name:
             QMessageBox.warning(self, "Warning", "Select an image first")
@@ -12703,32 +14093,27 @@ if __name__ == '__main__':
 
         img_data = self.images[self.current_image_name]
         raw_img = load_tiff_image(img_data['raw_path'])
-        if raw_img.ndim == 3:
-            channel_img = extract_channel(raw_img, self.grayscale_channel)
-        else:
-            channel_img = raw_img
-        result = channel_img.copy()
-
         rb_enabled = self.rb_check.isChecked()
-        if rb_enabled:
-            radius = self.rb_slider.value()
-            background = restoration.rolling_ball(channel_img, radius=radius)
-            result = channel_img - background
-            result = np.clip(result, 0, channel_img.max())
+        radius = self.rb_slider.value()
+        # The SAME function the batch worker calls, on the SAME raw channel.
+        # This used to run extract_channel() first, rescaling to 0-255 by the
+        # image's own min and max, so the preview was not a preview of what got
+        # written -- and a result computed that way could not be reused.
+        result = _clean_channel(
+            raw_img, self.grayscale_channel, radius, rb_enabled,
+            self.denoise_check.isChecked(), self.denoise_spin.value(),
+            self.sharpen_check.isChecked(), self.sharpen_slider.value() / 10.0,
+            self.branch_boost_check.isChecked(),
+            self.branch_boost_slider.value() * 2,
+            not bool(getattr(self, 'exact_rolling_ball', False)))
 
-        if self.denoise_check.isChecked():
-            denoise_size = self.denoise_spin.value()
-            result = ndimage.median_filter(result, size=denoise_size)
-
-        if self.sharpen_check.isChecked():
-            sharpen_amount = self.sharpen_slider.value() / 10.0
-            blurred = ndimage.gaussian_filter(result.astype(np.float32), sigma=2)
-            result_float = result.astype(np.float32)
-            sharpened = result_float + sharpen_amount * (result_float - blurred)
-            result = np.clip(sharpened, 0, channel_img.max()).astype(result.dtype)
-
-        if self.branch_boost_check.isChecked() and self.branch_boost_slider.value() > 0:
-            result = _branch_boost(result, self.branch_boost_slider.value() * 2)
+        # Keep it so "Process Selected Images" with unchanged settings does not
+        # redo the work. Keyed on the file, the channel and every setting, so a
+        # stale result can never be substituted.
+        if not hasattr(self, '_clean_cache'):
+            self._clean_cache = {}
+        self._clean_cache[(self.current_image_name, self.grayscale_channel,
+                           self._clean_settings_key())] = result
 
         # Store the preview (without adjustments)
         img_data['preview'] = result
@@ -12896,26 +14281,69 @@ if __name__ == '__main__':
                                  denoise_enabled, denoise_size, sharpen_enabled, sharpen_amount,
                                  branch_boost_enabled, branch_boost_amount,
                                  channels_to_clean))
-        self.thread = BackgroundRemovalThread(process_list, self.processed_dir)
-        self.thread.status_update.connect(self.log)
+        # Anything the preview already produced with these exact settings is
+        # reused rather than recomputed.
+        key = self._clean_settings_key()
+        cache = getattr(self, '_clean_cache', {})
+        precomputed = {}
+        for img_name, _ in selected_images:
+            for ch in channels_to_clean:
+                hit = cache.get((img_name, ch, key))
+                if hit is not None:
+                    precomputed[(img_name, ch)] = hit
+        if precomputed:
+            self.log(f"Reusing {len(precomputed)} previewed channel(s) — "
+                     f"same settings, no need to recompute")
+        self.thread = BackgroundRemovalThread(
+            process_list, self.processed_dir, precomputed=precomputed,
+            fast_background=not bool(getattr(self, 'exact_rolling_ball', False)))
+        self.thread.status_update.connect(self._on_clean_status)
         self.thread.progress.connect(self._update_progress)
         self.thread.finished_image.connect(self._handle_processed_image)
         self.thread.finished_extra_channels.connect(self._handle_extra_channels)
         self.thread.finished.connect(self._background_removal_finished)
-        self.thread.error_occurred.connect(lambda msg: self.log(f"ERROR: {msg}"))
-        self.progress_bar.setVisible(True)
+        self.thread.error_occurred.connect(self._on_clean_error)
+        self._begin_progress(len(process_list), "%v / %m images")
         self.progress_status_label.setVisible(True)
-        if len(channels_to_clean) > 1:
-            self.progress_status_label.setText(f"Processing {len(channels_to_clean)} channels...")
-        elif len(steps) > 1:
-            self.progress_status_label.setText(f"Processing Channel {process_channel + 1}...")
-        else:
-            self.progress_status_label.setText(f"Extracting Channel {process_channel + 1}...")
+        n_img = len(process_list)
+        self.progress_status_label.setText(
+            f"Starting: {n_img} image{'s' if n_img != 1 else ''}"
+            + (f", {len(channels_to_clean)} channels each"
+               if len(channels_to_clean) > 1 else ""))
+        QApplication.processEvents()   # paint the bar before the thread starts
         self.process_selected_btn.setEnabled(False)
         self.thread.start()
 
+    def _begin_progress(self, total, fmt="%v / %m"):
+        """Take the shared progress bar for a new run.
+
+        Cleaning, outlining, mask generation and morphology all drive
+        self.progress_bar, and most of them set only its VALUE.
+        _update_outline_progress leaves a maximum of the soma count behind and
+        _finish_outlining resets the format but not the maximum, so the next run
+        wrote percentages into a bar whose maximum was the soma count and it
+        slammed to full on the first step -- or kept the "%v / %m somas
+        outlined" caption over an unrelated run. Claiming range, format and
+        value together is what makes a run's bar mean what it says.
+        """
+        self.progress_bar.setRange(0, max(int(total), 1))
+        self.progress_bar.setFormat(fmt)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(True)
+
     def _update_progress(self, value):
         self.progress_bar.setValue(value)
+
+    def _on_clean_status(self, msg):
+        """Cleaning progress goes to the status line as well as the log.
+
+        The worker already said which image it was on, but that only reached
+        the log pane; the visible caption sat on a static "Processing Channel
+        1..." for the whole run, so a long run looked like nothing happening.
+        """
+        self.log(msg)
+        self.progress_status_label.setText(msg)
+        self.progress_status_label.setVisible(True)
 
     def _handle_processed_image(self, output_path, img_name, processed_data):
         if img_name in self.images:
@@ -13013,6 +14441,8 @@ if __name__ == '__main__':
     def _background_removal_finished(self):
 
         self.progress_bar.setVisible(False)
+        self.progress_bar.setFormat("%p%")      # leave it as the next run expects
+        self.progress_bar.setRange(0, 100)
         self.progress_status_label.setVisible(False)
         self.process_selected_btn.setEnabled(True)
         self.batch_pick_somas_btn.setEnabled(True)
@@ -13184,6 +14614,16 @@ if __name__ == '__main__':
         if not self.current_image_name:
             return
         img_data = self.images[self.current_image_name]
+        # Remember that this image was put in front of the user on this pass.
+        # An image reviewed in BOTH coloc passes with nothing clicked is a
+        # measured zero and has to appear in the counts as such; without this
+        # record an image with no cells is indistinguishable from one the run
+        # never reached, so it was silently left out of the CSV.
+        pass_no = getattr(self, '_coloc_soma_pass', 0)
+        if pass_no:
+            seen = img_data.setdefault('coloc_passes_seen', [])
+            if pass_no not in seen:
+                seen.append(pass_no)
         self._set_image_name_overlay()
         # Keep the other tabs on the image the queue has advanced to.
         self._render_original_tab(img_data)
@@ -13441,7 +14881,7 @@ if __name__ == '__main__':
         self.done_btn.setEnabled(False)
         total_somas = sum(len(data['somas']) for data in self.images.values() if data['selected'])
         self.batch_outline_btn.setEnabled(True)
-        self.auto_pipeline_btn.setEnabled(True)
+        self.auto_pipeline_action.setEnabled(True)
 
         # Log group counts if coloc mode was used
         if self.colocalization_mode:
@@ -15331,7 +16771,6 @@ if __name__ == '__main__':
                     self.log(f"Warning: Could not delete {os.path.basename(mask_file)}: {e}")
         
         self.batch_qa_btn.setEnabled(False)
-        self.ml_qa_btn.setEnabled(False)
         self.batch_calculate_btn.setEnabled(False)
         self.clear_masks_btn.setEnabled(False)
         self.clear_masks_btn.setVisible(False)
@@ -15604,7 +17043,22 @@ if __name__ == '__main__':
         cl_path = self._get_checklist_path('soma_checklist.csv')
         if cl_path and os.path.exists(cl_path):
             self._update_checklist_row(cl_path, 0, f"{img_name}_{soma_id}", 1, 1)
+        self._refresh_generate_masks_enabled()
         return soma_area_um2
+
+    def _refresh_generate_masks_enabled(self):
+        """Enable "Generate All Masks" as soon as ANY outline exists.
+
+        It used to be enabled only by _finish_outlining, which runs only when
+        every soma in the queue has an outline. Any run that ends short of that
+        -- somas the auto-outliner could not do, a cancelled Auto All, a queue
+        left part-way -- left outlines on disk and the button greyed out, with
+        no way back to it but saving and reloading the session (which enables
+        it on exactly this rule). Masks can be grown for the outlines that do
+        exist, so the button follows the outlines, not the queue.
+        """
+        if any(d.get('soma_outlines') for d in self.images.values()):
+            self.batch_generate_masks_btn.setEnabled(True)
 
     def auto_outline_all_somas(self):
         """Auto-outline every soma still waiting in the queue.
@@ -15996,6 +17450,9 @@ if __name__ == '__main__':
         self._clear_ml_review_order()
         self.progress_bar.setVisible(False)
         self.progress_bar.setFormat("%p%")  # Reset to default format
+        self.progress_bar.setRange(0, 100)  # ...and its range, or the next run
+                                            # writes percentages into a bar
+                                            # whose maximum is the soma count
         self.outline_controls_widget.setVisible(False)
         self.batch_mode = False
         self.processed_label.polygon_mode = False
@@ -16302,7 +17759,9 @@ if __name__ == '__main__':
 
         layout.addLayout(button_layout)
 
-        dialog.setLayout(layout)
+        # The button row (added last) stays outside the scroll area so it is
+        # always reachable, however tall the settings above it get.
+        _fit_dialog_to_screen(dialog, layout)
         dialog.setMinimumWidth(400)
 
         if ask:
@@ -16380,6 +17839,17 @@ if __name__ == '__main__':
                             cl_rows.append([mask_key, '0'])
                     self._write_checklist(img_cl_path, cl_rows, ['Mask', 'Generated'])
 
+                bridge_px = self._bridge_px()
+                if bridge_px:
+                    self.log(f"  Gap bridging ON: growth will cross breaks of "
+                             f"up to {bridge_px} px")
+                if bridge_px and seg_method == 'competitive':
+                    self.log(f"    competitive growth places cell boundaries "
+                             f"along the dark valleys between cells, and a "
+                             f"bridge looks past dark pixels — so keep the "
+                             f"span to what the focus actually lost. A bridge "
+                             f"cannot cross a pixel another cell already "
+                             f"owns, but it can reach unclaimed signal first.")
                 if seg_method == 'competitive':
                     # Competitive growth: all somas grow simultaneously
                     n_img_somas = len(img_data['soma_outlines'])
@@ -16484,7 +17954,9 @@ if __name__ == '__main__':
                             self.local_intensity_window,
                             self.mask_smooth_enabled, self.mask_smooth_gap_size,
                             getattr(self, 'mask_floor_mode', 'percent'),
-                            float(processed_img.max())
+                            float(processed_img.max()),
+                            self._bridge_px(),
+                            self._solidify_px(),
                         ))
 
                     # Run serially (desktops are not set up for parallel work)
@@ -16540,7 +18012,6 @@ if __name__ == '__main__':
                     pass
 
             self.batch_qa_btn.setEnabled(True)
-            self.ml_qa_btn.setEnabled(True)
             self.clear_masks_btn.setEnabled(True)
             self.opacity_widget.setVisible(True)
             # self.update_workflow_status()
@@ -16577,6 +18048,56 @@ if __name__ == '__main__':
             import traceback
             traceback.print_exc()
             QMessageBox.critical(self, "Error", f"Failed: {e}")
+
+    def _qa_recount(self, reset_finalized=False):
+        """Rebuild every index and counter that describes all_masks_flat.
+
+        They are running totals kept for an O(1) status readout, so anything
+        that rebuilds all_masks_flat has to rebuild these with it. Redoing one
+        image's masks does exactly that -- it drops that image's entries and
+        splices new ones in -- and used to leave the totals describing masks
+        that no longer exist, so the progress line drifted further from the
+        truth with every redo.
+        """
+        self._qa_soma_order = []
+        self._qa_soma_order_index = {}
+        self._qa_soma_mask_index = {}
+        seen = set()
+        for i, flat in enumerate(self.all_masks_flat):
+            key = (flat['image_name'], flat['mask_data'].get('soma_id', ''))
+            if key not in seen:
+                seen.add(key)
+                self._qa_soma_order_index[key] = len(self._qa_soma_order)
+                self._qa_soma_order.append(key)
+            # POSITIONS in all_masks_flat, so this has to be rebuilt with the
+            # list. Switching grid -> single picks the mask to show out of
+            # here, and stale positions point into whatever the rebuild left
+            # at that offset.
+            self._qa_soma_mask_index.setdefault(key, []).append(i)
+        if reset_finalized:
+            self._qa_finalized_somas = set()
+        else:
+            # Keep the existing set -- only somas still present matter.
+            self._qa_finalized_somas = {
+                k for k in getattr(self, '_qa_finalized_somas', set())
+                if k in seen}
+
+        self._qa_image_soma_count = {}
+        for img, _sid in self._qa_soma_order:
+            self._qa_image_soma_count[img] = \
+                self._qa_image_soma_count.get(img, 0) + 1
+
+        self._qa_auto_rejected_count = 0
+        self._qa_approved_count = 0
+        self._qa_user_rejected_count = 0
+        for f in self.all_masks_flat:
+            md = f['mask_data']
+            if md.get('duplicate'):
+                self._qa_auto_rejected_count += 1
+            elif md.get('approved') is True:
+                self._qa_approved_count += 1
+            elif md.get('approved') is False:
+                self._qa_user_rejected_count += 1
 
     def regenerate_masks_current_image(self):
         """Regenerate masks for the image currently shown in QA with custom settings."""
@@ -16704,6 +18225,68 @@ if __name__ == '__main__':
 
         layout.addSpacing(5)
 
+        # --- bridge out-of-focus breaks, per image -------------------------
+        # Breaks are a property of one image's focus, not of the batch, so this
+        # is where the setting is actually useful: turn it on for the slide
+        # that drifted, leave every other image grown exactly as it was.
+        layout.addWidget(QLabel("<b>Out-of-Focus Breaks</b>"))
+        regen_bridge_check = QCheckBox("Follow processes across small breaks")
+        regen_bridge_check.setChecked(bool(getattr(self, 'mask_bridge_gaps', False)))
+        regen_bridge_check.setToolTip(
+            "A process that dips out of the focal plane for a few pixels stops "
+            "the growth dead, and everything past the break is lost — the cell "
+            "reads as truncated, or as beaded and dystrophic when it is "
+            "neither.\nWith this on, growth looks past a short dim run and "
+            "carries on when the process continues on the far side. The gap is "
+            "only crossed when real signal is found beyond it, so a process "
+            "that genuinely ends is not extended.\n\nSet here it applies to "
+            "THIS image only. The batch setting in Mask Generation Settings is "
+            "left alone.")
+        layout.addWidget(regen_bridge_check)
+
+        regen_bridge_row = QHBoxLayout()
+        regen_bridge_row.addWidget(QLabel("  Largest break to cross:"))
+        regen_bridge_slider = QSpinBox()
+        regen_bridge_slider.setObjectName('bridge_span')
+        regen_bridge_slider.setRange(1, 500)
+        regen_bridge_slider.setSuffix(" px")
+        regen_bridge_slider.setValue(max(1, int(getattr(self, 'mask_bridge_px', 3))))
+        regen_bridge_row.addWidget(regen_bridge_slider)
+        regen_bridge_label = QLabel("")
+        regen_bridge_row.addWidget(regen_bridge_label)
+        regen_bridge_row.addStretch()
+
+        # In µm, against THIS image's pixel size -- that is the number you can
+        # measure on screen, and it differs between studies (0.1046 vs 0.316).
+        _regen_px = self._get_pixel_size(img_name)
+
+        def _regen_bridge_um(v):
+            regen_bridge_label.setText(
+                f"≈ {v * _regen_px:.1f} µm" if _regen_px else "")
+        regen_bridge_slider.valueChanged.connect(_regen_bridge_um)
+        _regen_bridge_um(regen_bridge_slider.value())
+        layout.addLayout(regen_bridge_row)
+
+        bridge_hint = QLabel(
+            "Bridged pixels become part of the mask, so they count toward area "
+            "and skeleton length. Cross only what the focus actually lost.")
+        bridge_hint.setStyleSheet("color: palette(dark); font-size: 10px;")
+        bridge_hint.setWordWrap(True)
+        layout.addWidget(bridge_hint)
+
+        regen_solid_row = QHBoxLayout()
+        regen_solid_row.addWidget(QLabel("  Solidify ragged edges:"))
+        regen_solid_spin = QSpinBox()
+        regen_solid_spin.setRange(0, 10)
+        regen_solid_spin.setSuffix(" px")
+        regen_solid_spin.setValue(max(0, int(getattr(self, 'mask_solidify_px', 2))))
+        regen_solid_spin.setToolTip("""Close the ragged edge of each grown mask, so the mask MEASURED is the shape you are reviewing.\n\n'Max gap size' above only fills a hole that is fully enclosed. Where growth took roughly every other pixel the gaps join up and reach the outside through the frayed edge, so none of them counts as a hole and the mask stays speckled at any gap size.\n\nThis closes channels narrower than the radius, then fills what that encloses. It can only ADD pixels, never remove them, so area and skeleton length come out at or above the same cell unsolidified — do not mix solidified and unsolidified cells in one analysis.\n\nKeep it small: a radius wider than half a thin process starts merging neighbouring branches. 0 = leave as grown.""")
+        regen_solid_row.addWidget(regen_solid_spin)
+        regen_solid_row.addStretch()
+        layout.addLayout(regen_solid_row)
+
+        layout.addSpacing(5)
+
         # Buttons
         button_layout = QHBoxLayout()
         cancel_btn = QPushButton("Cancel")
@@ -16718,7 +18301,7 @@ if __name__ == '__main__':
         button_layout.addWidget(ok_btn)
 
         layout.addLayout(button_layout)
-        dialog.setLayout(layout)
+        _fit_dialog_to_screen(dialog, layout)
         dialog.setMinimumWidth(420)
 
         if dialog.exec_() != QDialog.Accepted:
@@ -16748,6 +18331,15 @@ if __name__ == '__main__':
                     except Exception:
                         pass
 
+        # Where this image's masks sat in the QA queue. The new ones are
+        # spliced back in at the same place: appending them instead puts this
+        # image BEHIND every other one, so its cells reappear at the very end
+        # of the pass, long after you have moved on. Entries before the first
+        # occurrence are all other images, so this index is the same in the
+        # filtered list.
+        insert_at = next((i for i, flat in enumerate(self.all_masks_flat)
+                          if flat['image_name'] == img_name),
+                         len(self.all_masks_flat))
         self.all_masks_flat = [flat for flat in self.all_masks_flat
                                if flat['image_name'] != img_name]
 
@@ -16758,43 +18350,62 @@ if __name__ == '__main__':
         saved_use_intensity = self.use_min_intensity
         saved_circular = self.use_circular_constraint
         saved_buffer = self.circular_buffer_um2
+        saved_bridge_on = getattr(self, 'mask_bridge_gaps', False)
+        saved_bridge_px = getattr(self, 'mask_bridge_px', 3)
+        saved_solid = getattr(self, 'mask_solidify_px', 2)
         self.min_intensity_percent = regen_intensity
         self.use_min_intensity = regen_intensity > 0
         self.use_circular_constraint = regen_circular_check.isChecked()
         self.circular_buffer_um2 = regen_buffer_spin.value()
+        self.mask_bridge_gaps = regen_bridge_check.isChecked()
+        self.mask_bridge_px = regen_bridge_slider.value()
+        self.mask_solidify_px = regen_solid_spin.value()
 
         circ_info = f", circular buffer {self.circular_buffer_um2} µm²" if self.use_circular_constraint else ""
+        bridge_info = (f", bridging breaks up to {self.mask_bridge_px} px"
+                       if self._bridge_px() else "")
         self.log(f"Redoing masks for {img_name}: {regen_min}-{regen_max} µm², "
-                 f"step {regen_step}, intensity {regen_intensity}%{circ_info}")
+                 f"step {regen_step}, intensity {regen_intensity}%{circ_info}"
+                 f"{bridge_info}")
 
-        # Ensure processed image is loaded (may have been freed to save RAM)
-        processed_img = self._ensure_processed_loaded(img_name)
-        if processed_img is None:
-            QMessageBox.warning(self, "Error", f"Cannot reload processed image for {img_name}")
-            return
+        # try/finally, because the settings above are GLOBALS borrowed for one
+        # image. Every early exit below used to leave them borrowed, so a
+        # failed redo silently re-pointed the next batch generation at this
+        # image's intensity floor, circular buffer and bridge span.
+        self._bridge_tally = {'somas': 0, 'bridges': 0}
+        try:
+            # Ensure processed image is loaded (may have been freed to save RAM)
+            processed_img = self._ensure_processed_loaded(img_name)
+            if processed_img is None:
+                QMessageBox.warning(self, "Error", f"Cannot reload processed image for {img_name}")
+                return
 
-        # Reconstruct outline masks from polygon_points if needed
-        self._ensure_outline_masks(img_name, processed_img.shape[:2])
+            # Reconstruct outline masks from polygon_points if needed
+            self._ensure_outline_masks(img_name, processed_img.shape[:2])
 
-        for soma_data in img_data['soma_outlines']:
-            centroid = soma_data['centroid']
-            soma_idx = soma_data['soma_idx']
-            soma_id = soma_data['soma_id']
-            soma_area_um2 = soma_data.get('soma_area_um2', 0)
-            soma_outline = soma_data.get('outline')
+            for soma_data in img_data['soma_outlines']:
+                centroid = soma_data['centroid']
+                soma_idx = soma_data['soma_idx']
+                soma_id = soma_data['soma_id']
+                soma_area_um2 = soma_data.get('soma_area_um2', 0)
+                soma_outline = soma_data.get('outline')
 
-            masks = self._create_annulus_masks(
-                centroid, area_list, pixel_size, soma_idx, soma_id,
-                processed_img, img_name, soma_area_um2,
-                soma_outline_mask=soma_outline
-            )
-            img_data['masks'].extend(masks)
-
-        # Restore global settings
-        self.min_intensity_percent = saved_intensity
-        self.use_min_intensity = saved_use_intensity
-        self.use_circular_constraint = saved_circular
-        self.circular_buffer_um2 = saved_buffer
+                masks = self._create_annulus_masks(
+                    centroid, area_list, pixel_size, soma_idx, soma_id,
+                    processed_img, img_name, soma_area_um2,
+                    soma_outline_mask=soma_outline
+                )
+                img_data['masks'].extend(masks)
+        finally:
+            # The redo dialog is per-image, so nothing chosen in it is allowed
+            # to leak into the next batch generation.
+            self.min_intensity_percent = saved_intensity
+            self.use_min_intensity = saved_use_intensity
+            self.use_circular_constraint = saved_circular
+            self.circular_buffer_um2 = saved_buffer
+            self.mask_bridge_gaps = saved_bridge_on
+            self.mask_bridge_px = saved_bridge_px
+            self.mask_solidify_px = saved_solid
 
         # Export all regenerated masks to disk
         if self.masks_dir and os.path.isdir(self.masks_dir):
@@ -16804,37 +18415,74 @@ if __name__ == '__main__':
         self._update_file_list_item(img_name)
 
         if img_data['selected']:
-            for mask_data in img_data['masks']:
-                self.all_masks_flat.append({
-                    'image_name': img_name,
-                    'mask_data': mask_data,
-                })
+            self.all_masks_flat[insert_at:insert_at] = [
+                {'image_name': img_name, 'mask_data': mask_data}
+                for mask_data in img_data['masks']]
 
-        # Rebuild soma ordering after regeneration
-        self._qa_soma_order = []
-        seen_somas = set()
-        for flat in self.all_masks_flat:
-            key = (flat['image_name'], flat['mask_data']['soma_id'])
-            if key not in seen_somas:
-                seen_somas.add(key)
-                self._qa_soma_order.append(key)
-        # Keep existing finalized set — only somas still present matter
-        self._qa_finalized_somas = {k for k in self._qa_finalized_somas if k in seen_somas}
+        # Soma ordering AND the running QA counters, both of which describe
+        # the queue that was just rebuilt.
+        self._qa_recount()
 
         total = len(img_data['masks'])
         self.log(f"Generated {total} new masks for {img_name}")
+
+        # Say whether bridging actually did anything. "It does nothing" is
+        # almost always a span shorter than the breaks, and without this the
+        # user cannot tell that apart from the setting not being wired up.
+        tally = self._bridge_tally
+        if tally['somas']:
+            px = self._get_pixel_size(img_name)
+            span_um = f" ({self.mask_bridge_px * px:.1f} µm)" if px else ""
+            if tally['bridges']:
+                self.log(f"  crossed {tally['bridges']} break(s) at up to "
+                         f"{self.mask_bridge_px} px{span_um}")
+            else:
+                self.log(f"  NO break was crossed at {self.mask_bridge_px} px"
+                         f"{span_um}. Either nothing is broken, or the breaks "
+                         f"are wider than that — raise the span and redo. "
+                         f"Growth also has to reach the break in the first "
+                         f"place, so check the intensity floor and, if the "
+                         f"circular constraint is on, that the far side is "
+                         f"inside the circle.")
+        self._bridge_tally = None
         self._auto_save()
 
-        # If QA was active, jump to the first new mask for this image
+        # The queue was rebuilt under the old index, so it now points at
+        # somebody else's mask. Re-anchor it, and ALWAYS put something real on
+        # screen: both ways of finding no new mask to review used to return
+        # here silently, leaving the previous cell on display with a stale
+        # index behind it, so the next accept landed on the wrong mask.
+        #
+        #   * every new mask can be resolved already -- generation
+        #     auto-rejects a size that came out identical to a smaller one,
+        #     and if growth stopped early that is every size
+        #   * the image may not be selected for QA, in which case none of its
+        #     masks is in the queue at all
         if self.mask_qa_active:
-            for i, flat in enumerate(self.all_masks_flat):
-                if flat['image_name'] == img_name and flat['mask_data']['approved'] is None:
-                    self.mask_qa_idx = i
-                    self._show_current_mask()
-                    return
+            target = next((i for i, flat in enumerate(self.all_masks_flat)
+                           if flat['image_name'] == img_name
+                           and flat['mask_data']['approved'] is None), None)
+            if target is None:
+                short = os.path.splitext(img_name)[0]
+                if not img_data['selected']:
+                    self.log(f"  {short} is not selected for QA, so its new "
+                             f"masks are not in the review queue")
+                else:
+                    self.log(f"  nothing left to review for {short} — every "
+                             f"new mask was auto-rejected as a duplicate of a "
+                             f"smaller size, which means growth stopped before "
+                             f"the smallest target. Lower the intensity floor "
+                             f"or check the channel.")
+                target = insert_at
+            self.mask_qa_idx = max(0, min(target, len(self.all_masks_flat) - 1))
+            if self.all_masks_flat:
+                self._show_current_mask()
+            else:
+                self._check_qa_complete()
         else:
+            self.mask_qa_idx = max(0, min(self.mask_qa_idx,
+                                          len(self.all_masks_flat) - 1))
             self.batch_qa_btn.setEnabled(True)
-            self.ml_qa_btn.setEnabled(True)
             self.opacity_widget.setVisible(True)
             QMessageBox.information(self, "Done",
                 f"Regenerated {total} masks for {os.path.splitext(img_name)[0]}.\n\nReady for QA.")
@@ -16932,6 +18580,85 @@ if __name__ == '__main__':
         visited = np.zeros((h, w), dtype=bool)
         heap = []  # shared priority queue: (-intensity, row, col, soma_index)
 
+        # --- gap bridging -----------------------------------------------------
+        # Same idea as in _priority_region_grow: look straight past a short
+        # sub-threshold run and carry on when the process continues on the far
+        # side. Competition makes it stricter here. A dark valley between two
+        # cells is exactly what this mode uses to place the boundary, so a
+        # bridge must never be able to grow one cell through a pixel another
+        # cell has already taken. Two rules keep that true:
+        #
+        #   * a probe refuses to cross any visited pixel, whoever owns it
+        #   * the gap pixels are RESERVED (visited + owned) the moment the
+        #     bridge is queued, not at commit time
+        #
+        # Reserving up front is what guarantees the mask is connected: by the
+        # time the far pixel is popped, the pixels between it and the soma are
+        # still ours and still uncommitted, so they can be added immediately
+        # before it. Reserving also arbitrates between two bridges over the
+        # same gap -- the first probe wins, and the loser simply does not
+        # bridge. A bridge that is abandoned (its far pixel claimed by another
+        # soma, or its soma finishing first) leaves its reserved pixels in no
+        # mask at all, so an unpaid probe still adds nothing.
+        bridge_px = self._bridge_px()
+        bridged_gap = {}          # far pixel -> (soma index, reserved span)
+
+        def _floor_at(r, c):
+            return (intensity_floor_map[r, c]
+                    if intensity_floor_map is not None else intensity_floor)
+
+        def _in_circle(r, c, si):
+            if max_radius_px_sq is None:
+                return True
+            cy_s, cx_s = soma_centroids[si]
+            dy = r - cy_s
+            dx = c - cx_s
+            return (dy * dy + dx * dx) <= max_radius_px_sq
+
+        def _probe_gap(r, c, dr, dc, si):
+            """Look straight past a sub-threshold run for signal that carries on."""
+            span = []
+            for _ in range(bridge_px):
+                r += dr
+                c += dc
+                if not (0 <= r < h and 0 <= c < w):
+                    return None
+                if visited[r, c] or not _in_circle(r, c, si):
+                    return None
+                span.append((r, c))
+                nr, nc = r + dr, c + dc
+                if (0 <= nr < h and 0 <= nc < w and not visited[nr, nc]
+                        and roi[nr, nc] >= _floor_at(nr, nc)
+                        and _in_circle(nr, nc, si)):
+                    return nr, nc, span
+            return None
+
+        def _push_neighbours(r, c, si):
+            """Claim and queue this pixel's 4 neighbours for soma ``si``."""
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = r + dr, c + dc
+                if not (0 <= nr < h and 0 <= nc < w) or visited[nr, nc]:
+                    continue
+                if roi[nr, nc] >= _floor_at(nr, nc):
+                    if not _in_circle(nr, nc, si):
+                        continue
+                    visited[nr, nc] = True
+                    owner_map[nr, nc] = si
+                    heapq.heappush(heap, (-roi[nr, nc], nr, nc, si))
+                elif bridge_px > 0:
+                    # Below the floor. Only a focus break is worth looking
+                    # past, so nothing outside the circle is probed.
+                    got = _probe_gap(r, c, dr, dc, si)
+                    if got is not None:
+                        fr, fc, span = got
+                        for br, bc in span:
+                            visited[br, bc] = True
+                            owner_map[br, bc] = si
+                        visited[fr, fc] = True
+                        owner_map[fr, fc] = si
+                        bridged_gap[(fr, fc)] = (si, span)
+                        heapq.heappush(heap, (-roi[fr, fc], fr, fc, si))
+
         # Per-soma growth tracking
         n_somas = len(soma_outlines_data)
         growth_orders = [[] for _ in range(n_somas)]  # growth_orders[i] = [(r,c), ...]
@@ -16958,19 +18685,7 @@ if __name__ == '__main__':
                         soma_seed_counts[si] += 1
                 # Push boundary neighbors
                 for sr, sc in zip(soma_ys, soma_xs):
-                    for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-                        nr, nc = sr + dr, sc + dc
-                        if 0 <= nr < h and 0 <= nc < w and not visited[nr, nc]:
-                            floor_val = intensity_floor_map[nr, nc] if intensity_floor_map is not None else intensity_floor
-                            if roi[nr, nc] >= floor_val:
-                                if max_radius_px_sq is not None:
-                                    dy = nr - cy
-                                    dx = nc - cx
-                                    if (dy * dy + dx * dx) > max_radius_px_sq:
-                                        continue
-                                visited[nr, nc] = True
-                                owner_map[nr, nc] = si
-                                heapq.heappush(heap, (-roi[nr, nc], nr, nc, si))
+                    _push_neighbours(sr, sc, si)
                 seeded = True
 
             if not seeded:
@@ -16979,19 +18694,7 @@ if __name__ == '__main__':
                     owner_map[cy, cx] = si
                     growth_orders[si].append((cy, cx))
                     soma_seed_counts[si] = 1
-                    for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-                        nr, nc = cy + dr, cx + dc
-                        if 0 <= nr < h and 0 <= nc < w and not visited[nr, nc]:
-                            floor_val = intensity_floor_map[nr, nc] if intensity_floor_map is not None else intensity_floor
-                            if roi[nr, nc] >= floor_val:
-                                if max_radius_px_sq is not None:
-                                    dy = nr - cy
-                                    dx = nc - cx
-                                    if (dy * dy + dx * dx) > max_radius_px_sq:
-                                        continue
-                                visited[nr, nc] = True
-                                owner_map[nr, nc] = si
-                                heapq.heappush(heap, (-roi[nr, nc], nr, nc, si))
+                    _push_neighbours(cy, cx, si)
 
         # Competitive growth: all somas grow simultaneously
         # Stop each soma when it reaches its largest target
@@ -17006,14 +18709,26 @@ if __name__ == '__main__':
             # Check if this pixel was already claimed by another soma
             # (can happen if a neighbor was pushed by multiple somas before being popped)
             if owner_map[r, c] != si:
+                bridged_gap.pop((r, c), None)
                 continue
 
             # Check if this soma has reached its target
             if len(growth_orders[si]) >= largest_target_px:
                 soma_done[si] = True
+                bridged_gap.pop((r, c), None)
                 if all(soma_done):
                     break
                 continue
+
+            # Commit the reserved gap first, so this soma's mask is one
+            # connected piece at every prefix length -- the masks are prefixes
+            # of this list, and a gap committed out of turn would leave a
+            # floating fragment in some of them.
+            got = bridged_gap.pop((r, c), None)
+            if got is not None:
+                for br, bc in got[1]:
+                    growth_orders[si].append((br, bc))
+                    pixels_since_update += 1
 
             growth_orders[si].append((r, c))
             pixels_since_update += 1
@@ -17024,20 +18739,7 @@ if __name__ == '__main__':
                 progress_callback(pct)
 
             # Push unclaimed 4-connected neighbors
-            sc_cy, sc_cx = soma_centroids[si]
-            for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-                nr, nc = r + dr, c + dc
-                if 0 <= nr < h and 0 <= nc < w and not visited[nr, nc]:
-                    floor_val = intensity_floor_map[nr, nc] if intensity_floor_map is not None else intensity_floor
-                    if roi[nr, nc] >= floor_val:
-                        if max_radius_px_sq is not None:
-                            dy = nr - sc_cy
-                            dx = nc - sc_cx
-                            if (dy * dy + dx * dx) > max_radius_px_sq:
-                                continue
-                        visited[nr, nc] = True
-                        owner_map[nr, nc] = si
-                        heapq.heappush(heap, (-roi[nr, nc], nr, nc, si))
+            _push_neighbours(r, c, si)
 
         all_masks = []
         for si, soma_data in enumerate(soma_outlines_data):
@@ -17095,7 +18797,8 @@ if __name__ == '__main__':
                               f"(duplicate of {all_masks[soma_masks_start + keep_idx]['target_area_um2']} µm², both {n_px} px)")
 
             if self.mask_smooth_enabled:
-                _smooth_masks(all_masks[soma_masks_start:], self.mask_smooth_gap_size)
+                _smooth_masks(all_masks[soma_masks_start:],
+                              self.mask_smooth_gap_size, self._solidify_px())
 
             # Enforce subset invariant for this soma's masks
             _enforce_mask_subset_invariant(all_masks[soma_masks_start:])
@@ -17189,10 +18892,20 @@ if __name__ == '__main__':
         # Priority region growing (shared core), seeded from the soma outline.
         soma_outline_roi = (soma_outline_mask[y_min:y_max, x_min:x_max]
                             if soma_outline_mask is not None else None)
-        growth_order, soma_seed_count = _priority_region_grow(
+        bridge_px = self._bridge_px()
+        growth_order, soma_seed_count, bridges_taken = _priority_region_grow(
             roi, cy_roi, cx_roi, soma_outline_roi,
             intensity_floor, intensity_floor_map,
-            territory_roi, my_label, max_radius_px_sq, largest_target_px)
+            territory_roi, my_label, max_radius_px_sq, largest_target_px,
+            bridge_px)
+        # Tally it. Asked to bridge and never managed it is the case that makes
+        # the setting look broken, when the real answer is usually that the
+        # breaks are wider than the span allows -- so it has to be reportable.
+        if bridge_px:
+            tally = getattr(self, '_bridge_tally', None)
+            if tally is not None:
+                tally['somas'] += 1
+                tally['bridges'] += bridges_taken
 
         print(f"  {soma_id}: soma={soma_seed_count}px, grew to {len(growth_order)}px (target: {largest_target_px})")
 
@@ -17264,7 +18977,8 @@ if __name__ == '__main__':
                           f"(duplicate of {masks[keep_idx]['target_area_um2']} µm², both {n_px} px)")
 
         if self.mask_smooth_enabled:
-            _smooth_masks(masks, self.mask_smooth_gap_size)
+            _smooth_masks(masks, self.mask_smooth_gap_size,
+                          self._solidify_px())
 
         # Enforce subset invariant
         _enforce_mask_subset_invariant(masks)
@@ -17895,10 +19609,15 @@ if __name__ == '__main__':
             self._ml_review_order = None
             self._start_review_mode()
         elif b_mask is not None and box.clickedButton() is b_mask:
-            self.start_batch_qa()
+            # The pipeline already ran the model over these cells.
+            self._begin_mask_qa()
 
     def _ml_mask_qa_dialog(self):
-        """Offer the accuracy/coverage trade the model measured, then run it."""
+        """Offer the accuracy/coverage trade the model measured, then run it.
+
+        Returns True when the caller should carry on into the review pass,
+        False when the user cancelled out.
+        """
         mq = get_mask_qa_model()
         for _m in drain_ml_messages():
             self.log(_m)
@@ -17907,7 +19626,7 @@ if __name__ == '__main__':
                 self, "ML Mask QA",
                 "No mask-QA model found.\n\nPut mask_qa_model.joblib beside "
                 "MMPS or in your Downloads folder.")
-            return
+            return False
 
         got = self._mq_gate_dialog(
             mq, "Auto QA with the mask model",
@@ -17916,7 +19635,7 @@ if __name__ == '__main__':
             "review. Everything else goes to the grid as usual, opened on "
             "the model's own answer.")
         if got is None:
-            return
+            return False
         gate, apply_decisions = got
 
         self.log("=" * 50)
@@ -17925,8 +19644,10 @@ if __name__ == '__main__':
         t0 = time.time()
         stats = self._run_ml_mask_qa(gate, apply_decisions=apply_decisions)
         if stats is None:
+            # Nothing for the model to do is not a reason to refuse the
+            # review pass; let it open and say for itself what it found.
             self.log("  nothing to size")
-            return
+            return True
         self.log(f"  scored {stats['scored']} cells across "
                  f"{stats['images']} images in {time.time() - t0:.0f}s")
         if apply_decisions:
@@ -17950,10 +19671,59 @@ if __name__ == '__main__':
             + (f"{stats['auto']} approved automatically.\n" if apply_decisions
                else "")
             + f"{stats['review']} left for you to review.\n\n"
-            f"Open QA All Masks to work through the rest — each cell opens "
-            f"on the model's proposed size.")
+            f"The review grid opens next — each cell opens on the model's "
+            f"proposed size.")
+        return True
 
     def start_batch_qa(self):
+        """Button slot: offer the model's help, then start the QA pass.
+
+        Auto QA used to be a button of its own sitting beside this one, which
+        put the choice in front of the user before they had said they wanted to
+        QA anything. It is the same decision either way, so ask it here, as the
+        first question of the QA pass. Kept argument-free: Qt fills a checked
+        flag into any slot that will accept one.
+        """
+        if not self._offer_ml_mask_qa():
+            return
+        self._begin_mask_qa()
+
+    def _offer_ml_mask_qa(self):
+        """Ask whether the mask model should size the cells before review.
+
+        Returns True to go on into the review pass, False if the user backed
+        out. With no model installed there is nothing to choose between, so it
+        returns True without asking.
+        """
+        mq = get_mask_qa_model()
+        for _m in drain_ml_messages():
+            self.log(_m)
+        if mq is None:
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("Mask QA")
+        box.setIcon(QMessageBox.Question)
+        box.setText("<b>How should these cells be sized?</b>")
+        box.setInformativeText(
+            "The trained mask model can size every cell first, so each one "
+            "opens on its proposed answer — and the cells it is confident "
+            "about can be approved without review.\n\n"
+            "Either way you review the rest in the same grid.")
+        b_auto = box.addButton("Auto QA with the model…", QMessageBox.AcceptRole)
+        b_manual = box.addButton("Review by hand", QMessageBox.AcceptRole)
+        box.addButton("Cancel", QMessageBox.RejectRole)
+        box.setDefaultButton(b_auto)
+        box.exec_()
+        clicked = box.clickedButton()
+        if clicked is b_auto:
+            # Cancelling the model's own dialog backs out of QA rather than
+            # dropping silently into a hand review nobody asked for.
+            return bool(self._ml_mask_qa_dialog())
+        return clicked is b_manual
+
+    def _begin_mask_qa(self):
+        """Start the QA pass itself. Call this, not start_batch_qa, from code
+        that has already settled how the cells get sized."""
         # Flatten all masks from all images
         self.all_masks_flat = []
         for img_name, img_data in self.images.items():
@@ -17981,36 +19751,9 @@ if __name__ == '__main__':
 
         # Build soma ordering for sliding window memory management
         # and soma->masks index for O(1) lookup instead of O(n) scans
-        self._qa_soma_order = []
-        self._qa_soma_order_index = {}  # soma_key -> position in _qa_soma_order
-        self._qa_finalized_somas = set()
-        self._qa_soma_mask_index = {}  # (img, soma_id) -> [list of flat indices]
-        seen_somas = set()
-        for i, flat in enumerate(self.all_masks_flat):
-            key = (flat['image_name'], flat['mask_data'].get('soma_id', ''))
-            if key not in seen_somas:
-                seen_somas.add(key)
-                self._qa_soma_order_index[key] = len(self._qa_soma_order)
-                self._qa_soma_order.append(key)
-            self._qa_soma_mask_index.setdefault(key, []).append(i)
-
-        # Per-image soma count for fast "all somas finalized?" check
-        self._qa_image_soma_count = {}
-        for key in self._qa_soma_order:
-            self._qa_image_soma_count[key[0]] = self._qa_image_soma_count.get(key[0], 0) + 1
-
-        # Build running counters for O(1) status display (avoid O(n) scans)
-        self._qa_auto_rejected_count = 0
-        self._qa_approved_count = 0
-        self._qa_user_rejected_count = 0
-        for f in self.all_masks_flat:
-            md = f['mask_data']
-            if md.get('duplicate'):
-                self._qa_auto_rejected_count += 1
-            elif md.get('approved') is True:
-                self._qa_approved_count += 1
-            elif md.get('approved') is False:
-                self._qa_user_rejected_count += 1
+        # One implementation, shared with the rebuild a per-image redo does, so
+        # the two cannot drift apart over which indexes exist.
+        self._qa_recount(reset_finalized=True)
 
         # Deferred checklist: track updates in memory, flush with auto-save
         self._qa_checklist_dirty = {}
@@ -18098,6 +19841,9 @@ if __name__ == '__main__':
         self._qa_grid_soma_idx = 0
         self._qa_skipped_somas = set()
         self._qa_grid_edit_return = False
+        # Which cell the single view last drew, so a zoom-out can be held
+        # across that cell's other mask sizes. None = auto-zoom on.
+        self._qa_last_shown_soma = None
 
         self.mask_qa_progress_bar.setVisible(True)
 
@@ -18152,7 +19898,7 @@ if __name__ == '__main__':
                 self.log(f"  {auto_rejected_count} duplicates auto-rejected")
             if manually_reviewed_count > 0:
                 self.log(f"  Resuming: {manually_reviewed_count}/{masks_needing_review} reviewed")
-            self.log("A=Approve, R=Reject, ←→=Navigate, Space=Approve&Next, P=Paint, E=Erase")
+            self.log("A=Approve, R=Reject, ←→=Navigate, P=Paint, E=Erase")
             self.log("=" * 50)
 
     def _evict_old_qa_masks(self):
@@ -18418,8 +20164,22 @@ if __name__ == '__main__':
         img_name = flat_data['image_name']
         img_data = self.images.get(img_name, {})
 
+        # Zooming back out is a decision about THIS cell: the next size up or
+        # down is the same cell in the same place, so snapping back in undoes
+        # the user's view on every accept. Honour it for as long as the cell
+        # stays the same -- the next cell is somewhere else and has to be
+        # found again, so auto-zoom returns there.
+        soma_key = (img_name, mask_data.get('soma_id', ''))
+        stay_zoomed_out = (
+            soma_key == getattr(self, '_qa_last_shown_soma', None)
+            and self.mask_label.zoom_level <= 1.0)
+
         # Keep current_image_name in sync when QA switches images
         self.current_image_name = img_name
+        # ...and the top-left name overlay with it. Only the picking and
+        # outlining steps used to set it, so through the whole QA pass it kept
+        # showing whichever image outlining had stopped on.
+        self._set_image_name_overlay(img_name)
 
         try:
             # Reload processed image from disk if it was freed to save RAM
@@ -18462,9 +20222,12 @@ if __name__ == '__main__':
             self.original_label.info_text_right = os.path.splitext(img_name)[0]
             self.original_label._update_display()
 
-            # Auto-zoom to mask center
-            mask_coords = np.argwhere(mask_data['mask'] > 0)
-            if len(mask_coords) > 0:
+            # Auto-zoom to mask center, unless the user zoomed out on this
+            # same cell and has not moved on from it yet.
+            current_mask = mask_data.get('mask')
+            mask_coords = (np.argwhere(current_mask > 0)
+                           if current_mask is not None else [])
+            if len(mask_coords) > 0 and not stay_zoomed_out:
                 center_row = float(np.mean(mask_coords[:, 0]))
                 center_col = float(np.mean(mask_coords[:, 1]))
                 self.mask_label.zoom_to_point(center_row, center_col, zoom_level=self.qa_autozoom_spin.value())
@@ -18472,6 +20235,8 @@ if __name__ == '__main__':
             self.log(f"ERROR displaying mask: {str(e)}")
             import traceback
             traceback.print_exc()
+
+        self._qa_last_shown_soma = soma_key
 
         status = mask_data.get('approved')
         status_text = "Approved" if status is True else "Rejected" if status is False else "Not reviewed"
@@ -18489,8 +20254,47 @@ if __name__ == '__main__':
         self.mask_qa_progress_bar.setValue(reviewed)
 
 
+    def _qa_grid_largest_unreviewed(self):
+        """Flat index of the largest unreviewed mask of the soma the grid shows.
+
+        The grid lays out one soma's whole size ladder at once, so "the current
+        mask" only means something once a size is named. Largest-unreviewed is
+        the one single view would be sitting on, which keeps the A key doing
+        the same thing in both views.
+        """
+        order = getattr(self, '_qa_soma_order', None) or []
+        si = getattr(self, '_qa_grid_soma_idx', 0)
+        if not order or not (0 <= si < len(order)):
+            return None
+        best, best_size = None, None
+        for fi in self._qa_soma_mask_index.get(order[si], []):
+            md = self.all_masks_flat[fi]['mask_data']
+            if md.get('approved') is not None or md.get('duplicate'):
+                continue
+            size = md.get('target_area_um2', md.get('area_um2', 0))
+            if best is None or size > best_size:
+                best, best_size = fi, size
+        return best
+
     def approve_current_mask(self):
-        if not self.mask_qa_active or self.mask_qa_idx >= len(self.all_masks_flat):
+        """Approve the mask on screen and every smaller mask of the same soma.
+
+        In grid mode this used to approve whatever mask_qa_idx still pointed
+        at -- a soma the user was not looking at, usually the first in the run.
+        The soma on screen kept its unreviewed state and the grid stayed put,
+        so Approve read as skipping the mask while quietly accepting somebody
+        else's cells. Reject already worked off the displayed soma; this now
+        does too.
+        """
+        if not self.mask_qa_active:
+            return
+        if getattr(self, '_qa_use_grid', False):
+            idx = self._qa_grid_largest_unreviewed()
+            if idx is None:
+                self.log("Nothing left to approve for this soma.")
+                return
+            self.mask_qa_idx = idx
+        if self.mask_qa_idx >= len(self.all_masks_flat):
             return
 
         flat_data = self.all_masks_flat[self.mask_qa_idx]
@@ -18524,7 +20328,7 @@ if __name__ == '__main__':
         for idx in self._qa_soma_mask_index.get(soma_key, []):
             other_flat = self.all_masks_flat[idx]
             other_mask = other_flat['mask_data']
-            other_size = other_mask.get(size_key, 0)
+            other_size = other_mask.get(size_key, other_mask.get('area_um2', 0))
 
             if other_size < current_size and other_mask.get('approved') is None:
                 other_mask['approved'] = True
@@ -19144,9 +20948,16 @@ if __name__ == '__main__':
             if self._qa_grid_soma_idx < len(self._qa_soma_order) - 1:
                 self._qa_grid_soma_idx += 1
                 self._show_qa_grid()
-                return
+            else:
+                # Last soma, nothing left on it: the pass is over. Falling
+                # through here redrew the finished grid instead, so approving
+                # the final cell looked like the click did nothing. Reject
+                # always ended properly, because it goes via _qa_grid_next.
+                self._handle_grid_qa_end()
+            return
 
         self.current_image_name = img_name
+        self._set_image_name_overlay(img_name)
 
         # Load processed image
         processed_img = self._ensure_processed_loaded(img_name)
@@ -19986,6 +21797,15 @@ if __name__ == '__main__':
 
         dialog.exec_()
 
+    @staticmethod
+    def _coloc_fully_reviewed(img_data):
+        """True if this image was shown in both colocalization picking passes.
+
+        Only then does "no somas picked" mean a cell-free image rather than one
+        the picking run never reached, so only then may it be counted as zero.
+        """
+        return {1, 2}.issubset(set(img_data.get('coloc_passes_seen') or ()))
+
     def export_coloc_counts(self, auto=False):
         """Per-image colocalization counts straight from the picked somas.
 
@@ -19996,7 +21816,12 @@ if __name__ == '__main__':
         required.
         """
         import csv as _csv
-        picked = [(nm, d) for nm, d in self.images.items() if d.get('somas')]
+        # An image the user went through in both passes without clicking
+        # anything is a measured zero, so it gets a row of its own. Leaving it
+        # out would drop every cell-free image from the comparison and pull the
+        # group averages up with it.
+        picked = [(nm, d) for nm, d in self.images.items()
+                  if d.get('somas') or self._coloc_fully_reviewed(d)]
         if not picked:
             if auto:
                 return
@@ -20004,9 +21829,10 @@ if __name__ == '__main__':
                                 "No somas have been picked yet.")
             return
 
+        reviewed = [d for _, d in picked if self._coloc_fully_reviewed(d)]
         tagged = sum(1 for _, d in picked
                      for g in (d.get('soma_groups') or []) if g)
-        if tagged == 0:
+        if tagged == 0 and not reviewed:
             # Nothing to count. Automatic export happens after every picking
             # session, most of which are not colocalisation runs, so this is
             # the normal case rather than a problem to report.
@@ -20303,6 +22129,22 @@ if __name__ == '__main__':
                                  'timepoint': r.get('timepoint', '')}
             by_image[img]['results'].append(r)
 
+        # Images the user reviewed in both passes without picking a cell have
+        # no rows in `results` at all, because results are per cell. They are
+        # still measured zeros, so give them their own row rather than letting
+        # a cell-free image vanish from the table.
+        for full_name, img_data in self.images.items():
+            if img_data.get('somas') or not self._coloc_fully_reviewed(img_data):
+                continue
+            base = os.path.splitext(full_name)[0]
+            if base in by_image:
+                continue
+            by_image[base] = {'results': [],
+                              'animal_id': img_data.get('animal_id', ''),
+                              'treatment': img_data.get('treatment', ''),
+                              'region': img_data.get('region', ''),
+                              'timepoint': img_data.get('timepoint', '')}
+
         summary_rows = []
         for img_name, data in sorted(by_image.items()):
             img_results = data['results']
@@ -20345,7 +22187,10 @@ if __name__ == '__main__':
                     else:
                         single_cells += 1
 
-            percent_coloc = round((coloc_cells / total_cells) * 100, 2) if total_cells > 0 else 0.0
+            # No cells means no proportion to report; a literal 0.0 here
+            # would read as "0% colocalized", which is not what was measured.
+            percent_coloc = (round((coloc_cells / total_cells) * 100, 2)
+                             if total_cells > 0 else '')
 
             summary_rows.append({
                 'image_name': img_name,
@@ -20378,9 +22223,11 @@ if __name__ == '__main__':
         self.log(f"{'Image':<30} {'Treatment':<15} {'Total':>6} {ch1_name + ' only':>10} {ch2_name + '+' + ch1_name:>12} {'% Coloc':>8}")
         self.log("-" * 85)
         for row in summary_rows:
+            pct = row['percent_coloc']
+            pct_txt = f"{pct:>7.1f}%" if pct != '' else f"{'n/a':>8}"
             self.log(f"{row['image_name']:<30} {row['treatment']:<15} "
                      f"{row['total_cells']:>6} {row[f'{ch1_name}_only']:>10} "
-                     f"{row[f'{ch2_name}+{ch1_name}']:>12} {row['percent_coloc']:>7.1f}%")
+                     f"{row[f'{ch2_name}+{ch1_name}']:>12} {pct_txt}")
         self.log("")
 
     # ----------------------------------------------------------------

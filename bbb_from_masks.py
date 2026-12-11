@@ -6,10 +6,14 @@ image it:
   * segments blood vessels from the CD31 channel (Otsu + close + despeckle),
   * quantifies tracer leakage per tracer (leakage index, perivascular rings),
   * for every mask, computes per-microglia exposure:
-        dist_to_vessel_um       (measured from the SOMA, parsed from the filename)
-        <tracer>_exposure_mean  (tracer the cell is bathed in, extravascular)
-        cd31_exposure_mean      (vessel-marker signal in the cell)
-        vessel_contact_fraction (fraction of the cell overlapping vessels)
+        bbb_dist_to_vessel_um   (measured from the SOMA, parsed from the filename)
+        bbb_juxtavascular       (1 when that distance is within 10 um)
+        bbb_vessel_contact_fraction / _area_um2
+        bbb_<tracer>_exposure_microglia / _10um / _20um / _30um
+                                (tracer the cell is bathed in, at each distance
+                                 out from the mask; vessels always excluded)
+        bbb_<tracer>_vessel_mean
+                                (tracer INSIDE the vessels near the cell)
 
 Writes two CSVs: one per-microglia, one per-image (vessel/leakage summary).
 
@@ -45,6 +49,7 @@ TRACERS = [                    # (name, channel number) — one per injected tra
     ("dextran", 1),
 ]
 SOMA_RADIUS_UM = 6.0           # disk radius around the soma for the distance basis
+JUXTAVASCULAR_MAX_UM = 10.0    # soma within this of a vessel counts as juxtavascular
 
 # Vessel segmentation: tubeness (Sato) enhances tube-like CD31 and suppresses
 # speckle before thresholding, giving cleaner vessels. Turn it on/off here.
@@ -127,11 +132,41 @@ def _vessel_binary(cd31, ps, use_tubeness=False, sigmas=TUBENESS_SIGMAS,
     return vessels, thr
 
 
+def skeleton_length_um(skel, ps):
+    """Skeleton length with a diagonal step counted as sqrt(2) pixels.
+    Counting pixels makes a 45-degree vessel measure 0.71 of its true length.
+    Mirrors _skeleton_length_um in MMPSv2.12.py."""
+    sk = np.asarray(skel) > 0
+    if not np.any(sk):
+        return 0.0
+    n_orth = (int(np.count_nonzero(sk[:, :-1] & sk[:, 1:]))
+              + int(np.count_nonzero(sk[:-1, :] & sk[1:, :])))
+    n_diag = (int(np.count_nonzero(sk[:-1, :-1] & sk[1:, 1:]))
+              + int(np.count_nonzero(sk[:-1, 1:] & sk[1:, :-1])))
+    return (n_orth + n_diag * float(np.sqrt(2.0))) * float(ps)
+
+
+def count_branch_points(skel):
+    """Junctions, each counted once. A junction spans several skeleton pixels,
+    so counting pixels reports one Y as three. Mirrors MMPSv2.12.py."""
+    sk = np.asarray(skel) > 0
+    if not np.any(sk):
+        return 0
+    u = sk.astype(np.uint8)
+    nbr = ndimage.convolve(u, np.ones((3, 3), np.uint8),
+                           mode='constant', cval=0) - u
+    junction = sk & (nbr >= 3)
+    if not np.any(junction):
+        return 0
+    _, n = ndimage.label(junction, structure=np.ones((3, 3), dtype=int))
+    return int(n)
+
+
 def segment_vessels(cd31, ps, min_object_um2=5.0, close_radius_px=2,
                     use_tubeness=USE_TUBENESS, sigmas=TUBENESS_SIGMAS):
     empty_metrics = {
         'vessel_area_fraction': 0.0, 'vessel_length_density_um_per_um2': 0.0,
-        'vessel_branchpoint_density_per_mm2': 0.0, 'vessel_mean_diameter_um': 0.0,
+        'vessel_branchpoint_density_per_mm2': 0.0, 'vessel_mean_diameter_um': '',
         'vessel_threshold': 0.0}
     vessels, thr = _vessel_binary(cd31, ps, use_tubeness, sigmas,
                                   min_object_um2, close_radius_px)
@@ -139,17 +174,19 @@ def segment_vessels(cd31, ps, min_object_um2=5.0, close_radius_px=2,
         return np.zeros(np.asarray(cd31).shape, dtype=bool), empty_metrics
     area_um2 = vessels.size * (ps ** 2)
     skel = skeletonize(vessels)
-    skel_len_um = int(skel.sum()) * ps
+    skel_len_um = skeleton_length_um(skel, ps)
     dt = ndimage.distance_transform_edt(vessels)
-    mean_diam_um = float(2 * dt[skel].mean() * ps) if skel.any() else 0.0
-    su = skel.astype(np.uint8)
-    nbr = ndimage.convolve(su, np.ones((3, 3), np.uint8), mode='constant', cval=0) - su
-    n_branch = int(np.count_nonzero(skel & (nbr >= 3)))
+    # NOTE about half a pixel high on a straight tube -- the transform measures
+    # to the nearest background pixel CENTRE, half a pixel outside the wall.
+    # Left as the conventional definition; see MMPSv2.12.py.
+    mean_diam_um = float(2 * dt[skel].mean() * ps) if skel.any() else None
+    n_branch = count_branch_points(skel)
     metrics = {
         'vessel_area_fraction': round(float(vessels.mean()), 4),
         'vessel_length_density_um_per_um2': round(skel_len_um / area_um2, 6),
         'vessel_branchpoint_density_per_mm2': round(n_branch / (area_um2 / 1e6), 2),
-        'vessel_mean_diameter_um': round(mean_diam_um, 3),
+        'vessel_mean_diameter_um': (round(mean_diam_um, 3)
+                                    if mean_diam_um is not None else ''),
         'vessel_threshold': round(thr, 2),
     }
     return vessels, metrics
@@ -185,22 +222,33 @@ def quantify_leakage(vessel_mask, tracer, ps, ring_edges_um=(0, 10, 20, 40)):
     vessel_mask = vessel_mask > 0
     intra = t[vessel_mask]
     extra = t[~vessel_mask]
-    intra_mean = float(intra.mean()) if intra.size else 0.0
-    extra_mean = float(extra.mean()) if extra.size else 0.0
-    leak_thr = float(np.median(intra)) if intra.size else 0.0
-    extra_frac = float((extra > leak_thr).mean()) if extra.size else 0.0
+    # Nothing here is defined when no vessel was found: 0.0 for the leakage
+    # index reads as a perfectly intact barrier, not as "unmeasurable".
+    # Mirrors MMPSv2.12.py.
+    has_vessel = bool(intra.size)
+    intra_mean = float(intra.mean()) if has_vessel else None
+    extra_mean = float(extra.mean()) if extra.size else None
+    if has_vessel and extra.size:
+        extra_frac = float((extra > float(np.median(intra))).mean())
+    else:
+        extra_frac = None
     m = {
-        'intravascular_mean': round(intra_mean, 3),
-        'extravascular_mean': round(extra_mean, 3),
-        'leakage_index': round(extra_mean / intra_mean, 4) if intra_mean > 0 else 0.0,
-        'extravascular_area_fraction': round(extra_frac, 4),
+        'intravascular_mean': round(intra_mean, 3) if has_vessel else '',
+        'extravascular_mean': (round(extra_mean, 3)
+                               if extra_mean is not None else ''),
+        'leakage_index': (round(extra_mean / intra_mean, 4)
+                          if (has_vessel and intra_mean > 0
+                              and extra_mean is not None) else ''),
+        'extravascular_area_fraction': (round(extra_frac, 4)
+                                        if extra_frac is not None else ''),
     }
     dist_um = ndimage.distance_transform_edt(~vessel_mask) * ps
     for i in range(len(ring_edges_um) - 1):
         lo, hi = ring_edges_um[i], ring_edges_um[i + 1]
-        ring = (dist_um > lo) & (dist_um <= hi)
+        ring = (dist_um > lo) & (dist_um <= hi) if has_vessel else None
         m['perivasc_%g_%gum_mean' % (lo, hi)] = (
-            round(float(t[ring].mean()), 3) if np.any(ring) else 0.0)
+            round(float(t[ring].mean()), 3)
+            if (ring is not None and np.any(ring)) else '')
     return m
 
 
@@ -213,21 +261,97 @@ def soma_disk(shape, cy, cx, ps, radius_um=SOMA_RADIUS_UM):
     return ((yy - cy) ** 2 + (xx - cx) ** 2 <= r * r)
 
 
-def microglia_exposure(cell_mask, vessel_mask, tracers, ps, dist_um, soma_mask, cd31):
+# Distances out from the footprint at which exposure is measured. 0 is the
+# mask itself. Add one more here if you want it (e.g. 50.0). Mirrors
+# _EXPOSURE_RADII_UM in MMPSv2.12.py.
+EXPOSURE_RADII_UM = (0.0, 10.0, 20.0, 30.0)
+
+
+def exposure_radius_tag(radius_um):
+    """Column suffix for a radius: 0 -> 'microglia', 10 -> '10um'. A fraction
+    becomes '12p5um', since a dot in a header is rewritten by R's read.csv."""
+    r = float(radius_um)
+    if r <= 0:
+        return 'microglia'
+    if abs(r - round(r)) < 1e-9:
+        return '%dum' % int(round(r))
+    return ('%.1fum' % r).replace('.', 'p')
+
+
+def exposure_regions(mask, ps, radii_um):
+    """{radius: region} for ``mask`` grown by each radius. One distance
+    transform on one crop, thresholded per radius. Mirrors MMPSv2.12.py."""
+    m = np.asarray(mask) > 0
+    radii = [float(r) for r in radii_um]
+    if not np.any(m) or not radii:
+        return {r: m for r in radii}
+    psv = max(float(ps), 1e-9)
+    r_px_max = int(round(max(radii) / psv))
+    if r_px_max <= 0:
+        return {r: m for r in radii}
+    h, w = m.shape
+    ys, xs = np.nonzero(m)
+    y0 = max(int(ys.min()) - r_px_max - 1, 0)
+    y1 = min(int(ys.max()) + r_px_max + 2, h)
+    x0 = max(int(xs.min()) - r_px_max - 1, 0)
+    x1 = min(int(xs.max()) + r_px_max + 2, w)
+    d = ndimage.distance_transform_edt(~m[y0:y1, x0:x1])
+    out = {}
+    for r in radii:
+        if r <= 0:
+            out[r] = m
+            continue
+        grown = np.zeros_like(m)
+        grown[y0:y1, x0:x1] = d <= (r / psv)
+        out[r] = grown
+    return out
+
+
+def microglia_exposure(cell_mask, vessel_mask, tracers, ps, dist_um, soma_mask,
+                       halo_radii_um=EXPOSURE_RADII_UM,
+                       juxta_max_um=JUXTAVASCULAR_MAX_UM):
+    """Per-cell BBB columns, all prefixed bbb_. Mirrors MMPSv2.12.py."""
     m = {}
     vessel_mask = vessel_mask > 0
     cm = cell_mask > 0
     if not np.any(cm):
         return m
     dist_region = soma_mask if (soma_mask is not None and np.any(soma_mask)) else cm
-    m['dist_to_vessel_um'] = round(float(dist_um[dist_region].min()), 3)
-    outside = cm & ~vessel_mask
-    reg = outside if np.any(outside) else cm
-    for name, ch in tracers.items():
-        m['%s_exposure_mean' % name] = round(float(ch[reg].mean()), 3)
     n_cell = int(cm.sum())
-    m['vessel_contact_fraction'] = round(float((cm & vessel_mask).sum()) / n_cell, 4)
-    m['cd31_exposure_mean'] = round(float(cd31[cm].mean()), 3)
+    # No vessel in the field means no vessel-relative measure. A distance to
+    # the frame corner and a juxtavascular 0 read as "not near a vessel" when
+    # the truth is "no vessel to be near". Mirrors MMPSv2.12.py.
+    if not vessel_mask.any():
+        m['bbb_dist_to_vessel_um'] = ''
+        m['bbb_juxtavascular'] = ''
+        m['bbb_vessel_contact_fraction'] = ''
+        m['bbb_vessel_contact_area_um2'] = ''
+    else:
+        d_soma = float(dist_um[dist_region].min())
+        m['bbb_dist_to_vessel_um'] = round(d_soma, 3)
+        m['bbb_juxtavascular'] = 1 if d_soma <= juxta_max_um else 0
+        overlap = cm & vessel_mask
+        m['bbb_vessel_contact_fraction'] = round(float(overlap.sum()) / n_cell, 4)
+        m['bbb_vessel_contact_area_um2'] = round(float(overlap.sum()) * (ps ** 2), 3)
+    # Vessels come out of every exposure region: tracer in the lumen is blood,
+    # not leak. A region with no extravascular pixel left has no value at all
+    # and is blank, never zero.
+    radii = [float(r) for r in (halo_radii_um or (0.0,))]
+    grown = exposure_regions(cm, ps, radii)
+    sampled = []
+    for r in radii:
+        reg = grown[r] & ~vessel_mask
+        sampled.append((exposure_radius_tag(r), reg, bool(reg.any())))
+    widest = grown[max(radii)] if radii else cm
+    near_vessel = widest & vessel_mask
+    has_vessel = bool(near_vessel.any())
+    for name, ch in tracers.items():
+        arr = np.asarray(ch, dtype=np.float64)
+        for tag, reg, ok in sampled:
+            m['bbb_%s_exposure_%s' % (name, tag)] = (
+                round(float(arr[reg].mean()), 3) if ok else '')
+        m['bbb_%s_vessel_mean' % name] = (
+            round(float(arr[near_vessel].mean()), 3) if has_vessel else '')
     return m
 
 
@@ -359,7 +483,7 @@ def main():
                 print(f"  ! {os.path.basename(mp)}: shape {mk.shape} != image {vessel_mask.shape} — skipped")
                 continue
             sm = soma_disk(vessel_mask.shape, int(mm.group('r')), int(mm.group('c')), PIXEL_SIZE_UM)
-            exp = microglia_exposure(mk, vessel_mask, tracers, PIXEL_SIZE_UM, dist_um, sm, cd31)
+            exp = microglia_exposure(mk, vessel_mask, tracers, PIXEL_SIZE_UM, dist_um, sm)
             crow = {'image_name': base, 'soma_id': mm.group('sid'),
                     'target_area_um2': int(mm.group('area'))}
             crow.update(exp)

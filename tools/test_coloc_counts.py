@@ -59,9 +59,14 @@ def run_summary(tmpdir):
     ns = {'os': os, 'csv': csv}
     exec(compile(code, TARGET, 'exec'), ns)
 
+    # The method also walks self.images to add a zero row for any image whose
+    # cells were all reviewed away; this test is about the counting, so give it
+    # the one image the rows belong to and nothing else.
     app = types.SimpleNamespace(
         coloc_channel_1=0, coloc_channel_2=1,
         channel_names={0: 'Iba1', 1: 'TREM2'},
+        images={'img.tif': {'somas': [1], 'selected': True}},
+        _coloc_fully_reviewed=lambda _d: True,
         output_dir=tmpdir, log=lambda *a, **k: None)
     ns['save_coloc_summary'](app, ROWS)
     path = os.path.join(tmpdir, 'colocalization_summary.csv')
