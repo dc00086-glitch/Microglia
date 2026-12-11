@@ -13580,25 +13580,8 @@ if __name__ == '__main__':
                             pixmap = self._array_to_pixmap(adjusted, skip_rescale=True)
                         self.original_label.set_image(pixmap)
                 elif current_tab == 1:  # Preview
-                    if 'preview' in img_data and img_data['preview'] is not None:
-                        if use_color and 'color_image' in img_data:
-                            # Build color composite with preview channel replacing original
-                            color_img = img_data['color_image']
-                            if color_img.ndim == 3:
-                                h, w = color_img.shape[:2]
-                                c = color_img.shape[2]
-                                composite = color_img.astype(np.float32).copy()
-                                if 0 <= self.grayscale_channel < c:
-                                    composite[:, :, self.grayscale_channel] = \
-                                        img_data['preview'].astype(np.float32)
-                                adjusted = self._apply_display_adjustments_color(composite)
-                                pixmap = self._array_to_pixmap_color(adjusted)
-                            else:
-                                adjusted = self._apply_display_adjustments(img_data['preview'])
-                                pixmap = self._array_to_pixmap(adjusted, skip_rescale=True)
-                        else:
-                            adjusted = self._apply_display_adjustments(img_data['preview'])
-                            pixmap = self._array_to_pixmap(adjusted, skip_rescale=True)
+                    pixmap = self._preview_pixmap(img_data)
+                    if pixmap is not None:
                         self.preview_label.set_image(pixmap)
                 elif current_tab == 2:  # Processed
                     # In outlining mode, use the queue's image, not current_image_name
@@ -13728,6 +13711,34 @@ if __name__ == '__main__':
             out = (out - 127.5) * factor + 127.5
 
         return np.clip(out, 0, 255).astype(np.uint8)
+
+    def _preview_pixmap(self, img_data, preview=None):
+        """The Preview tab's pixmap, in colour whenever the colour view is on.
+
+        Shared by the Preview button and by the tab's own redraw, because they
+        disagreed: the redraw already composited the previewed channel back
+        into the colour image, while the button always drew plain grayscale.
+        So the same preview was colour or not depending on how you arrived at
+        it, and pressing Preview on an image you were viewing in colour turned
+        it black and white.
+        """
+        prev = preview if preview is not None else img_data.get('preview')
+        if prev is None:
+            return None
+        prev = np.asarray(prev)
+        if self.show_color_view and 'color_image' in img_data:
+            color_img = np.asarray(img_data['color_image'])
+            if color_img.ndim == 3:
+                comp = color_img.astype(np.float32).copy()
+                # Only the previewed channel is replaced; the others stay as
+                # they are, so the preview is seen against its real neighbours.
+                if (0 <= self.grayscale_channel < comp.shape[2]
+                        and prev.shape == comp.shape[:2]):
+                    comp[:, :, self.grayscale_channel] = prev.astype(np.float32)
+                return self._array_to_pixmap_color(
+                    self._apply_display_adjustments_color(comp))
+        return self._array_to_pixmap(
+            self._apply_display_adjustments(prev), skip_rescale=True)
 
     def _build_processed_color_image(self, img_data):
         """Build a color composite with processed channels replacing the originals.
@@ -14166,9 +14177,9 @@ if __name__ == '__main__':
 
         # Store the preview (without adjustments)
         img_data['preview'] = result
-        adjusted = self._apply_display_adjustments(result)
-        pixmap = self._array_to_pixmap(adjusted, skip_rescale=True)
-        self.preview_label.set_image(pixmap)
+        pixmap = self._preview_pixmap(img_data, preview=result)
+        if pixmap is not None:
+            self.preview_label.set_image(pixmap)
         self.tabs.setCurrentIndex(1)
         steps = [f"Ch{self.grayscale_channel + 1}"]
         if rb_enabled:
@@ -14651,11 +14662,14 @@ if __name__ == '__main__':
                                           centroids=img_data.get('somas'))
         except Exception:
             pass
-        prev = img_data.get('preview')
-        if prev is not None:
+        if img_data.get('preview') is not None:
             try:
-                self.preview_label.set_image(self._array_to_pixmap(
-                    self._apply_display_adjustments(prev), skip_rescale=True))
+                # Same rule as the image above it, which already follows the
+                # colour view: a preview drawn grayscale beside a colour
+                # original looks like the preview lost the other channels.
+                pm = self._preview_pixmap(img_data)
+                if pm is not None:
+                    self.preview_label.set_image(pm)
             except Exception:
                 pass
 
