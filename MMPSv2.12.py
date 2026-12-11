@@ -5228,54 +5228,100 @@ class BBBAnalysisPanel(QWidget):
             return combo
 
         layout = QVBoxLayout()   # parented at the end by _fit_dialog_to_screen
-        layout.setSpacing(6)
+        layout.setSpacing(10)
+        layout.setContentsMargins(14, 14, 14, 14)
 
-        # --- Raw individual-channel folder ---------------------------------
-        layout.addWidget(QLabel(
-            "<b>Raw channel folder</b> (optional, strongly recommended):"))
+        # This panel is as wide as the whole right-hand side of the window, and
+        # a settings form stretched across it reads as broken: a one-word
+        # dropdown 750px long, its label stranded at the far left with nothing
+        # between them. Cap the form at a readable column and let the rest of
+        # the panel stay empty, which is what empty space is for.
+        FORM_W = 740
+        CTRL_W = 190
+        col = QWidget()
+        col.setMaximumWidth(FORM_W)
+        form = QVBoxLayout(col)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setSpacing(12)
+        layout.addWidget(col, 0, Qt.AlignLeft | Qt.AlignTop)
+
+        # --- 1. Raw individual-channel folder ------------------------------
+        raw_group = QGroupBox("1. Raw channel folder")
+        raw_v = QVBoxLayout()
+        raw_v.setSpacing(6)
         raw_row = QHBoxLayout()
+        raw_row.setSpacing(6)
         self.rawdir_edit = QLineEdit()
         self.rawdir_edit.setText(str(defaults.get('raw_dir') or ''))
         self.rawdir_edit.setPlaceholderText(
             "Folder of individual channel TIFFs — C1-image.tif, image_C2.tif, …")
-        raw_row.addWidget(self.rawdir_edit)
+        raw_row.addWidget(self.rawdir_edit, 1)
         self.rawdir_btn = QPushButton("Browse…")
+        self.rawdir_btn.setFixedWidth(90)
         raw_row.addWidget(self.rawdir_btn)
-        layout.addLayout(raw_row)
+        raw_v.addLayout(raw_row)
         self.rawdir_label = QLabel("")
         self.rawdir_label.setWordWrap(True)
         self.rawdir_label.setStyleSheet("color: gray;")
-        layout.addWidget(self.rawdir_label)
+        raw_v.addWidget(self.rawdir_label)
         why = QLabel(
-            "Measuring tracers off a merged composite conflates colours: a "
-            "white tracer is bright in red, green AND blue, so it is counted "
-            "as red as well. Point this at the split channel files and each "
-            "tracer is read from its own plane instead.")
+            "Optional but strongly recommended. Measuring tracers off a merged "
+            "composite conflates colours: a white tracer is bright in red, "
+            "green AND blue, so it is counted as red as well. Point this at "
+            "the split channel files and each tracer is read from its own "
+            "plane instead.")
         why.setWordWrap(True)
         why.setStyleSheet("color: gray;")
-        layout.addWidget(why)
+        raw_v.addWidget(why)
+        raw_group.setLayout(raw_v)
+        form.addWidget(raw_group)
 
-        layout.addWidget(QLabel(
-            "<b>Assign channels</b> (leak tracers must be intravascular):"))
-
-        cd31_row = QHBoxLayout()
-        cd31_row.addWidget(QLabel("CD31 (vessels):"))
+        # --- 2. Channel assignment -----------------------------------------
+        # A form, so the pickers line up in one column instead of each row
+        # indenting itself by the width of whatever label sits beside it.
+        ch_group = QGroupBox("2. Channels")
+        ch_form = QFormLayout()
+        ch_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        ch_form.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
+        ch_form.setHorizontalSpacing(10)
+        ch_form.setVerticalSpacing(8)
         self.cd31_combo = channel_combo(defaults.get('cd31', 0), allow_none=False)
-        cd31_row.addWidget(self.cd31_combo)
-        layout.addLayout(cd31_row)
-
-        iba1_row = QHBoxLayout()
-        iba1_row.addWidget(QLabel("IBA1 (microglia, optional):"))
+        self.cd31_combo.setFixedWidth(CTRL_W)
+        ch_form.addRow("CD31 (vessels):", self.cd31_combo)
         self.iba1_combo = channel_combo(defaults.get('iba1', -1), allow_none=True)
-        iba1_row.addWidget(self.iba1_combo)
-        layout.addLayout(iba1_row)
+        self.iba1_combo.setFixedWidth(CTRL_W)
+        ch_form.addRow("IBA1 (microglia):", self.iba1_combo)
+        ch_group.setLayout(ch_form)
+        form.addWidget(ch_group)
 
+        # --- 3. Tracers -----------------------------------------------------
+        tr_group = QGroupBox("3. Leak tracers")
+        tr_v = QVBoxLayout()
+        tr_v.setSpacing(8)
         nt_row = QHBoxLayout()
-        nt_row.addWidget(QLabel("Number of tracers:"))
+        nt_row.addWidget(QLabel("How many:"))
         self.ntracer_spin = QSpinBox()
         self.ntracer_spin.setRange(1, max(1, self.num_channels))
+        self.ntracer_spin.setFixedWidth(60)
         nt_row.addWidget(self.ntracer_spin)
-        layout.addLayout(nt_row)
+        nt_row.addWidget(QLabel(
+            "<span style='color:gray'>must be intravascular</span>"))
+        nt_row.addStretch()
+        tr_v.addLayout(nt_row)
+
+        NUM_W = 24
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+        hdr.setContentsMargins(0, 4, 0, 0)
+        _sp = QLabel("")
+        _sp.setFixedWidth(NUM_W)
+        hdr.addWidget(_sp)
+        hdr.addWidget(QLabel("Name  <span style='color:gray'>— becomes the "
+                             "column prefix</span>"), 1)
+        _hc = QLabel("Channel")
+        _hc.setFixedWidth(CTRL_W)
+        hdr.addWidget(_hc)
+        tr_v.addLayout(hdr)
 
         default_tracers = defaults.get('tracers') or [
             {'name': 'red_dextran', 'channel': 1 if self.num_channels > 1 else 0},
@@ -5285,18 +5331,23 @@ class BBBAnalysisPanel(QWidget):
             w = QWidget()
             rl = QHBoxLayout(w)
             rl.setContentsMargins(0, 0, 0, 0)
-            rl.addWidget(QLabel(f"Tracer {i + 1} name:"))
+            rl.setSpacing(10)
+            num = QLabel(f"{i + 1}.")
+            num.setFixedWidth(NUM_W)
+            rl.addWidget(num)
             name_edit = QLineEdit()
             dt = default_tracers[i] if i < len(default_tracers) else {}
             name_edit.setText(dt.get('name', f"tracer{i + 1}"))
             name_edit.setPlaceholderText("e.g. red_dextran")
-            rl.addWidget(name_edit)
-            rl.addWidget(QLabel("channel:"))
+            rl.addWidget(name_edit, 1)
             combo = channel_combo(dt.get('channel', min(i + 1, self.num_channels - 1)),
                                   allow_none=False)
+            combo.setFixedWidth(CTRL_W)
             rl.addWidget(combo)
-            layout.addWidget(w)
+            tr_v.addWidget(w)
             self.tracer_rows.append((w, name_edit, combo))
+        tr_group.setLayout(tr_v)
+        form.addWidget(tr_group)
 
         def _update_visible(nt):
             for j, (row_w, _, _) in enumerate(self.tracer_rows):
@@ -5305,9 +5356,14 @@ class BBBAnalysisPanel(QWidget):
         self.ntracer_spin.setValue(min(len(default_tracers), max(1, self.num_channels)) or 1)
         _update_visible(self.ntracer_spin.value())
 
-        # --- one extra exposure radius -------------------------------------
+        # --- 4. Options ------------------------------------------------------
+        opt_group = QGroupBox("4. Measurement")
+        opt_v = QVBoxLayout()
+        opt_v.setSpacing(8)
+
         from PyQt5.QtWidgets import QDoubleSpinBox
         rad_row = QHBoxLayout()
+        rad_row.setSpacing(8)
         rad_row.addWidget(QLabel("Extra exposure radius:"))
         self.radius_spin = QDoubleSpinBox()
         self.radius_spin.setRange(0.0, 500.0)
@@ -5315,6 +5371,7 @@ class BBBAnalysisPanel(QWidget):
         self.radius_spin.setDecimals(1)
         self.radius_spin.setSuffix(" µm")
         self.radius_spin.setSpecialValueText("none")
+        self.radius_spin.setFixedWidth(110)
         self.radius_spin.setValue(float(defaults.get('extra_radius_um') or 0.0))
         self.radius_spin.setToolTip(
             "Tracer exposure is always measured on the microglia mask itself "
@@ -5323,40 +5380,66 @@ class BBBAnalysisPanel(QWidget):
             "bbb_<tracer>_exposure_50um. Leave at none to add nothing.")
         rad_row.addWidget(self.radius_spin)
         rad_row.addWidget(QLabel(
-            "<span style='color:gray'>microglia, 10, 20 and 30 µm are always "
+            "<span style='color:gray'>10, 20 and 30 µm are always "
             "measured</span>"))
         rad_row.addStretch()
-        layout.addLayout(rad_row)
+        opt_v.addLayout(rad_row)
 
-        self.tubeness_check = QCheckBox(
-            "Enhance vessels with tubeness (Sato) — recommended for faint CD31")
+        self.tubeness_check = QCheckBox("Enhance faint vessels (tubeness)")
         # On by default: plain Otsu splits a hazy CD31 background into large
         # blobs instead of finding the thin vessel slits (measured ~39% "vessel"
         # area vs ~3% with tubeness). Untick only if your CD31 is high-contrast.
         self.tubeness_check.setChecked(True)
         self.tubeness_check.setToolTip(
-            "Runs a multi-scale ridge filter before thresholding so thin, faint "
-            "vessels are found instead of bright background patches.")
-        layout.addWidget(self.tubeness_check)
+            "Recommended for faint CD31. Runs a multi-scale ridge filter before "
+            "thresholding so thin, faint vessels are found instead of bright "
+            "background patches. Untick only if your CD31 is high-contrast.")
+        opt_v.addWidget(self.tubeness_check)
 
-        self.review_check = QCheckBox(
-            "Manually review the vessel mask for each image before measuring")
+        self.review_check = QCheckBox("Review each vessel mask before measuring")
         self.review_check.setChecked(True)
         self.review_check.setToolTip(
             "Shows the CD31 image with the vessel outline and a sensitivity "
-            "slider so you can confirm or adjust it. You can accept settings "
-            "for all remaining images from inside that dialog.")
-        layout.addWidget(self.review_check)
+            "slider so you can confirm or adjust it, one image at a time.")
+        opt_v.addWidget(self.review_check)
+        opt_group.setLayout(opt_v)
+        form.addWidget(opt_group)
 
-        note = QLabel("Runs on all loaded images with masks. Saves leak overlays\n"
-                      "(bbb_overlays/) — each raw tracer plane under the\n"
-                      "segmented vessels and microglia — an Otsu-vs-tubeness\n"
-                      "vessel comparison (bbb_vessel_previews/), and folds\n"
-                      "per-cell exposure into the morphology master CSV.\n"
-                      "bbb_vessel_leakage.csv records, per image, which files\n"
-                      "the channels were read from.")
+        note = QLabel(
+            "Runs on every loaded image that has masks. Writes leak overlays to "
+            "<b>bbb_overlays/</b> — each raw tracer plane under the segmented "
+            "vessels and microglia — an Otsu-vs-tubeness comparison to "
+            "<b>bbb_vessel_previews/</b>, and folds per-cell exposure into the "
+            "morphology master CSV. <b>bbb_vessel_leakage.csv</b> records, per "
+            "image, which files the channels were read from.")
+        note.setWordWrap(True)
         note.setStyleSheet("color: gray;")
-        layout.addWidget(note)
+        form.addWidget(note)
+
+        # A wrapped label's height depends on the width it is given, and a
+        # vertical box layout does not account for that: it takes a minimum
+        # from the labels at their shortest, the labels then wrap to more lines
+        # than that, and the difference is taken out of the group boxes. They
+        # came out clipped mid-sentence. Fixing their vertical policy makes
+        # them incompressible, so the panel scrolls instead of cutting text.
+        from PyQt5.QtWidgets import QSizePolicy
+        # A wrapped label only knows its height once it knows its width, and
+        # the layout asks for the height first. Left to guess, these reported
+        # one line, the groups were sized for that, and the text was clipped
+        # mid-sentence. Telling each one its real width settles the question
+        # before it is asked.
+        for _lb, _w in ((self.rawdir_label, FORM_W - 44), (why, FORM_W - 44),
+                        (note, FORM_W - 8)):
+            _lb.setFixedWidth(_w)
+            # An empty label answers -1, which Qt then rejects as a negative
+            # minimum size. The status line starts empty and is filled in by
+            # the folder probe, so this is the normal case, not an edge one.
+            _h = _lb.heightForWidth(_w)
+            if _h > 0:
+                _lb.setMinimumHeight(_h)
+        for _g in (raw_group, ch_group, tr_group, opt_group):
+            _g.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        col.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
 
         # Absorb the slack HERE. In a tab the scroll area is resizable, so the
         # inner widget grows to fill it and a QVBoxLayout hands the extra
@@ -5366,13 +5449,27 @@ class BBBAnalysisPanel(QWidget):
         layout.addStretch(1)
 
         btns = QHBoxLayout()
+        btns.setContentsMargins(14, 0, 14, 10)
+        # Held to the same column as the form. Left to itself the row spans the
+        # whole panel and the buttons end up a screen away from the settings
+        # they act on.
+        _bw = QWidget()
+        _bw.setMaximumWidth(FORM_W)
+        _bl = QHBoxLayout(_bw)
+        _bl.setContentsMargins(0, 0, 0, 0)
+        _bl.addStretch()
+        cancel_btn = QPushButton("Close")
+        cancel_btn.setFixedWidth(110)
+        cancel_btn.clicked.connect(self.closeRequested.emit)
+        _bl.addWidget(cancel_btn)
         run_btn = QPushButton("Run BBB Analysis")
         run_btn.setDefault(True)
+        run_btn.setFixedWidth(180)
+        run_btn.setStyleSheet("font-weight: bold; padding: 6px 14px;")
         run_btn.clicked.connect(self.runRequested.emit)
-        cancel_btn = QPushButton("Close")
-        cancel_btn.clicked.connect(self.closeRequested.emit)
-        btns.addWidget(run_btn)
-        btns.addWidget(cancel_btn)
+        _bl.addWidget(run_btn)
+        btns.addWidget(_bw, 0, Qt.AlignLeft)
+        btns.addStretch()
         layout.addLayout(btns)
 
         # A dialog with eight tracer rows showing runs past a laptop screen, so
