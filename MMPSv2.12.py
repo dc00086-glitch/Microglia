@@ -20,6 +20,11 @@ from PyQt5.QtWidgets import QShortcut
 from PIL import Image
 import tifffile
 from skimage import restoration, color, measure
+# Module level, not inside a function: the mask-QA feature code copied from
+# train_mask_qa.py calls skeletonize, and the only import of it was local to
+# the vessel segmenter -- so every call raised NameError and every cell failed
+# to score, with the run reporting nothing sized rather than an error.
+from skimage.morphology import skeletonize
 from scipy import ndimage, stats
 from matplotlib.path import Path as mplPath
 import cv2
@@ -6005,14 +6010,6 @@ class MicrogliaAnalysisGUI(QMainWindow):
             "resolution instead, to compare on one image.")
         exact_rb_action.toggled.connect(
             lambda v: setattr(self, 'exact_rolling_ball', bool(v)))
-        self.auto_pipeline_action = advanced_menu.addAction(
-            "Run Full Pipeline (ML)...")
-        self.auto_pipeline_action.setEnabled(False)
-        self.auto_pipeline_action.setToolTip(
-            "Outline, grow masks and size every picked cell in one run.\n"
-            "Asks everything up front, then runs unattended.\n"
-            "Whatever the models are unsure of goes to a review queue.")
-        self.auto_pipeline_action.triggered.connect(self.run_auto_pipeline)
         clear_outlines_action = advanced_menu.addAction("Clear Soma Outlines...")
         clear_outlines_action.setToolTip(
             "Delete the outlines for a range of somas so they can be redone")
@@ -12625,7 +12622,6 @@ if __name__ == '__main__':
             self.batch_pick_somas_btn.setEnabled(True)
         if has_somas:
             self.batch_outline_btn.setEnabled(True)
-            self.auto_pipeline_action.setEnabled(True)
         if has_outlines:
             self.batch_generate_masks_btn.setEnabled(True)
 
@@ -14974,7 +14970,6 @@ if __name__ == '__main__':
         self.done_btn.setEnabled(False)
         total_somas = sum(len(data['somas']) for data in self.images.values() if data['selected'])
         self.batch_outline_btn.setEnabled(True)
-        self.auto_pipeline_action.setEnabled(True)
 
         # Log group counts if coloc mode was used
         if self.colocalization_mode:
@@ -15383,27 +15378,58 @@ if __name__ == '__main__':
                                 "No trained model is available.")
             return
 
-        thr = ml.accept_threshold('top50')
+        from PyQt5.QtWidgets import QDoubleSpinBox
         cal = (ml.conf_cal or {}).get('top50') or {}
         box = QMessageBox(self)
         box.setWindowTitle("Machine-Learning Outlining")
-        if thr is None:
-            box.setText("This model carries no confidence calibration, so every "
-                        "outline will be queued for review.")
-            box.addButton("Review all outlines", QMessageBox.AcceptRole)
-        else:
-            box.setText(
-                f"Outline with the trained model?\n\n"
-                f"Each outline gets a confidence score. On held-out images "
-                f"{100 * cal.get('purity', 0):.0f}% of the outlines above the "
-                f"auto-accept threshold were good, and they were about "
-                f"{100 * cal.get('covers', 0):.0f}% of all cells.\n\n"
-                f"Reviewing everything takes longer but nothing is accepted "
-                f"unseen.")
-            box.addButton("Review all outlines", QMessageBox.AcceptRole)
-            box.addButton("Auto-accept confident, review the rest",
-                          QMessageBox.YesRole)
+        box.setText(
+            "Outline with the trained model?\n\n"
+            "Each outline gets a confidence score between 0 and 1 — how "
+            "little the boundary moves between a loose and a strict "
+            "threshold. Set the level above which an outline is kept without "
+            "being shown to you; everything below it is queued for review "
+            "with the model's outline already drawn.\n\n"
+            "Reviewing everything takes longer but nothing is accepted "
+            "unseen. Either way you can go back over any outline afterwards.")
+        box.addButton("Review all outlines", QMessageBox.AcceptRole)
+        box.addButton("Auto-accept confident, review the rest",
+                      QMessageBox.YesRole)
         box.addButton("Cancel", QMessageBox.RejectRole)
+
+        # The level to accept at, set here rather than taken from the model.
+        # The calibrated value is one defensible choice among several, and
+        # which one is right depends on how much reviewing is worth avoiding
+        # on a given run -- which is not something the training data knows.
+        conf_spin = QDoubleSpinBox()
+        conf_spin.setRange(0.0, 1.0)
+        conf_spin.setSingleStep(0.05)
+        conf_spin.setDecimals(2)
+        conf_spin.setValue(float(getattr(self, '_ml_accept_conf', 0.80)))
+        conf_spin.setPrefix("Auto-accept above  ")
+        conf_spin.setToolTip(
+            "Outlines scoring at or above this are kept unreviewed.\n"
+            "Higher accepts fewer and is safer; lower accepts more.\n"
+            "Only used by the auto-accept button.")
+        conf_note = QLabel("")
+
+        def _conf_note():
+            v = conf_spin.value()
+            bits = []
+            for key in sorted(k for k in (ml.conf_cal or {})
+                              if k.startswith('top')):
+                d = (ml.conf_cal or {}).get(key) or {}
+                t = d.get('threshold')
+                if t is None:
+                    continue
+                bits.append(f"{t:.2f} accepted {100 * d.get('covers', 0):.0f}% "
+                            f"of cells, {100 * d.get('purity', 0):.0f}% good")
+            conf_note.setText(
+                "<i>" + ("measured: " + "; ".join(bits) if bits
+                         else "this model carries no measured levels to "
+                              "compare against")
+                + "</i>")
+        conf_spin.valueChanged.connect(lambda _: _conf_note())
+        _conf_note()
 
         # Review order. Confidence order puts the model's worst work first,
         # which is efficient but jumps between images; going through the queue
@@ -15457,6 +15483,8 @@ if __name__ == '__main__':
         try:
             box.layout().addWidget(size_spin, 1, 2)
             box.layout().addWidget(size_note, 2, 2)
+            box.layout().addWidget(conf_spin, 4, 2)
+            box.layout().addWidget(conf_note, 5, 2)
         except Exception:
             pass
 
@@ -15466,11 +15494,13 @@ if __name__ == '__main__':
         if label == "Cancel":
             return
         self._ml_confidence_order = bool(order_box.isChecked())
+        self._ml_accept_conf = float(conf_spin.value())
         ml.size_bias = float(size_spin.value())
         if ml.size_bias:
             self.log(f"Outline size bias {ml.size_bias:+.2f} "
                      f"(effective cut {ml.prob_cut - ml.size_bias:.2f})")
-        ml_threshold = thr if label.startswith("Auto-accept") else None
+        ml_threshold = (float(conf_spin.value())
+                        if label.startswith("Auto-accept") else None)
 
         px = self._get_pixel_size(self.current_image_name)
         _ML_DIAG.clear()
@@ -19462,78 +19492,6 @@ if __name__ == '__main__':
             self.log(f"   ⚠ could not write ml_qa_decisions.csv: {e}")
             return None
 
-    def _ml_gate_dialog(self, ml, title, lead):
-        """Ask how much the OUTLINE model may decide alone.
-
-        The sizing step has been asking this since it was built, while the
-        outlining step silently used one calibrated threshold -- so a run that
-        let you weigh up the mask gate gave you no say at all over the stage
-        that comes first and feeds it.
-
-        Offered the same way: each level with the share of cells it accepts
-        and how often those were good, both measured on held-out images at
-        training time. Returns the confidence threshold to accept at, None to
-        review everything, or False if cancelled.
-        """
-        from PyQt5.QtWidgets import QDialog, QVBoxLayout, QRadioButton, \
-            QButtonGroup
-        dlg = QDialog(self)
-        dlg.setWindowTitle(title)
-        lay = QVBoxLayout()
-        lay.addWidget(QLabel(lead))
-
-        group = QButtonGroup(dlg)
-        buttons = []
-        cal = ml.conf_cal or {}
-        for key in sorted(k for k in cal if k.startswith('top')):
-            d = cal.get(key) or {}
-            thr = d.get('threshold')
-            if thr is None:
-                continue
-            rb = QRadioButton(
-                f"Top {100 * d.get('covers', 0):.0f}% most confident   —   "
-                f"{100 * d.get('purity', 0):.0f}% of those were good")
-            rb.setProperty('gate', float(thr))
-            group.addButton(rb)
-            lay.addWidget(rb)
-            buttons.append(rb)
-        if buttons:
-            buttons[-1].setChecked(True)
-
-        rb_all = QRadioButton(
-            "Accept none unseen   —   review every outline")
-        group.addButton(rb_all)
-        lay.addWidget(rb_all)
-        if not buttons:
-            rb_all.setChecked(True)
-            lay.addWidget(QLabel(
-                "<i>This model carries no confidence calibration, so there is "
-                "nothing to accept on. Retrain with the current "
-                "train_soma_model.py to add it.</i>"))
-
-        lay.addWidget(QLabel(
-            "<span style='color:gray'>Whatever is not accepted is queued for "
-            "review with the model's outline already drawn, so it is a "
-            "confirm rather than a redraw.</span>"))
-
-        row = QHBoxLayout()
-        go = QPushButton("Continue")
-        go.setStyleSheet("font-weight: bold; padding: 6px;")
-        go.clicked.connect(lambda: dlg.done(1))
-        row.addWidget(go)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(lambda: dlg.done(0))
-        row.addWidget(cancel)
-        lay.addLayout(row)
-        dlg.setLayout(lay)
-        dlg.setMinimumWidth(520)
-        if dlg.exec_() != 1:
-            return False
-        checked = group.checkedButton()
-        if checked is rb_all or checked is None:
-            return None
-        return float(checked.property('gate'))
-
     def _mq_gate_dialog(self, mq, title, lead, extra_widgets=None):
         """Ask how much the mask model may decide alone.
 
@@ -19612,171 +19570,6 @@ if __name__ == '__main__':
         if checked is rb_none or checked is None:
             return float('inf'), False
         return float(checked.property('gate')), True
-
-    def run_auto_pipeline(self):
-        """Outline, grow, size and approve in one unattended run.
-
-        Everything that needs a decision is asked before it starts, so the run
-        itself does not stop to ask how big the masks should be an hour in.
-        What the models are not confident about is not guessed at -- it is
-        collected into two review queues and handed back at the end.
-        """
-        ml = get_ml_outliner()
-        mq = get_mask_qa_model()
-        for _m in drain_ml_messages():
-            self.log(_m)
-        missing = []
-        if ml is None:
-            missing.append("soma_model.joblib — outlining")
-        if mq is None:
-            missing.append("mask_qa_model.joblib — sizing")
-        if missing:
-            QMessageBox.warning(
-                self, "Auto Pipeline",
-                "The pipeline needs both trained models:\n\n  "
-                + "\n  ".join(missing)
-                + "\n\nPut them beside MMPS or in your Downloads folder.")
-            return
-
-        queue = []
-        for img_name, img_data in self.images.items():
-            if not img_data.get('selected'):
-                continue
-            for soma_idx in range(len(img_data.get('somas', []))):
-                queue.append((img_name, soma_idx))
-        if not queue:
-            QMessageBox.warning(self, "Auto Pipeline",
-                                "No somas have been picked yet.")
-            return
-        self.outlining_queue = queue
-
-        # Asked stage by stage, in the order they run. Outlining used to be
-        # decided silently at one calibrated threshold while only the sizing
-        # step was put to the user -- so the stage that feeds everything else
-        # was the one with no say over it.
-        got_thr = self._ml_gate_dialog(
-            ml, "Auto Pipeline — 1 of 2: outlining",
-            f"<b>Run the whole thing on {len(queue)} picked cells.</b><br><br>"
-            f"1. Outline every cell with the model.<br>"
-            f"2. Grow every mask size for the outlines that are kept.<br>"
-            f"3. Size each cell with the mask model.<br><br>"
-            f"<b>How much should the outlining model decide on its own?</b>")
-        if got_thr is False:
-            return
-        thr = got_thr
-
-        got = self._mq_gate_dialog(
-            mq, "Auto Pipeline — 2 of 2: sizing",
-            "<b>How much should the sizing model decide on its own?</b><br>"
-            "This applies to the cells whose outlines came through step 1.")
-        if got is None:
-            return
-        gate, apply_decisions = got
-
-        # Mask sizes, asked now rather than in the middle of the run.
-        if self._generate_masks(configure_only=True) is not True:
-            return
-
-        self.log("=" * 50)
-        self.log("⚡ AUTO PIPELINE")
-        self.log(f"  {len(queue)} cells | outline gate "
-                 + ("review all" if thr is None else f"{thr:.3f}")
-                 + " | sizing gate "
-                 + ("review all" if gate == float('inf') else f"{gate:.3f}"))
-        self.log("=" * 50)
-        t0 = time.time()
-
-        # --- 1. outline -------------------------------------------------
-        from PyQt5.QtWidgets import QProgressDialog
-        todo = [(i, k) for i, k in enumerate(queue)
-                if not self._soma_has_outline(*k)]
-        progress = QProgressDialog("Outlining with the trained model…",
-                                   "Stop", 0, max(len(todo), 1), self)
-        progress.setWindowTitle("Auto Pipeline — 1 of 3: outlining")
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)
-        self.auto_outlined_points = {}
-        self.failed_auto_outlines = []
-        px = self._get_pixel_size()
-        done, auto_ok, needs_review = self._ml_outline_pass(
-            ml, todo, thr, px, progress)
-        progress.close()
-        for _m in drain_ml_messages():
-            self.log(_m)
-        self._update_outline_progress()
-        self.log(f"  outlined {done}, accepted {auto_ok}, "
-                 f"{len(needs_review)} held for review, "
-                 f"{len(self.failed_auto_outlines)} failed")
-
-        if auto_ok == 0:
-            self._ml_review_order = None
-            if thr is None:
-                msg = (f"{len(needs_review)} outlines are ready for review, "
-                       f"as asked.\n\nMasks are grown from accepted outlines, "
-                       f"so work through these and then run the pipeline "
-                       f"again — the cells you accept will go straight on to "
-                       f"sizing.")
-            else:
-                msg = (f"No outline was confident enough to accept unseen, so "
-                       f"there is nothing to grow masks from.\n\n"
-                       f"{len(needs_review)} are waiting for review.")
-            QMessageBox.information(self, "Auto Pipeline", msg)
-            if needs_review:
-                self._start_review_mode()
-            return
-
-        # --- 2. grow ----------------------------------------------------
-        self.log("  growing masks…")
-        self._generate_masks(ask=False)
-
-        # --- 3. size ----------------------------------------------------
-        stats = self._run_ml_mask_qa(gate, apply_decisions=apply_decisions)
-        if stats is None:
-            QMessageBox.warning(self, "Auto Pipeline",
-                                "Masks were grown but none could be sized.")
-            return
-        path = self._write_mq_decisions(gate, apply_decisions)
-
-        mins = (time.time() - t0) / 60.0
-        self.log(f"  sized {stats['scored']} cells, "
-                 f"{stats['auto']} approved automatically, "
-                 f"{stats['review']} for review")
-        self.log(f"⚡ pipeline finished in {mins:.0f} min")
-        if path:
-            self.log(f"  decisions written to {os.path.basename(path)}")
-        self.log("=" * 50)
-        self._auto_save()
-
-        lines = [f"Ran {len(queue)} cells in {mins:.0f} minutes.", "",
-                 f"{auto_ok} outlines accepted, {stats['auto']} of those "
-                 f"sized and approved automatically.", ""]
-        if needs_review:
-            lines.append(f"{len(needs_review)} cells need their outline "
-                         f"reviewed.")
-        if stats['review']:
-            lines.append(f"{stats['review']} cells need their size checked — "
-                         f"each opens on the model's answer.")
-        if self.failed_auto_outlines:
-            lines.append(f"{len(self.failed_auto_outlines)} could not be "
-                         f"outlined at all.")
-        lines += ["", "Nothing uncertain was guessed at — it is all in the "
-                  "review queues."]
-
-        box = QMessageBox(self)
-        box.setWindowTitle("Auto Pipeline")
-        box.setText("\n".join(lines))
-        b_soma = (box.addButton("Review outlines", QMessageBox.AcceptRole)
-                  if needs_review else None)
-        b_mask = (box.addButton("Review mask sizes", QMessageBox.AcceptRole)
-                  if stats['review'] else None)
-        box.addButton("Later", QMessageBox.RejectRole)
-        box.exec_()
-        if b_soma is not None and box.clickedButton() is b_soma:
-            self._ml_review_order = None
-            self._start_review_mode()
-        elif b_mask is not None and box.clickedButton() is b_mask:
-            # The pipeline already ran the model over these cells.
-            self._begin_mask_qa()
 
     def _ml_mask_qa_dialog(self):
         """Offer the accuracy/coverage trade the model measured, then run it.

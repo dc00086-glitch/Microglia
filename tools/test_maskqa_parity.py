@@ -157,8 +157,65 @@ def check_score_soma(tr, mod, rng):
     return fails
 
 
+def check_real_module():
+    """Call the mirrored code through MMPS's OWN namespace.
+
+    Everything else here loads the functions into a namespace this test
+    builds, injecting numpy, cv2 and skeletonize by hand. That compares the
+    maths correctly and is blind to the thing that actually broke: MMPS called
+    skeletonize while its only import of it was local to another function, so
+    every cell raised NameError, every ML QA run scored nothing, and the test
+    sailed through because it had supplied the name itself.
+
+    Importing the module for real is the only way to see what it can reach.
+    """
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "mmps_real", os.path.join(ROOT, 'MMPSv2.12.py'))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules['mmps_real'] = mod
+    argv = sys.argv
+    sys.argv = ['mmps']
+    try:
+        spec.loader.exec_module(mod)
+    except Exception as e:
+        print(f"  MMPS does not import: {type(e).__name__}: {e}")
+        return False
+    finally:
+        sys.argv = argv
+
+    H = W = 120
+    yy, xx = np.ogrid[:H, :W]
+    cy, cx = 60, 60
+    d2 = (yy - cy) ** 2 + (xx - cx) ** 2
+    mask = d2 < 28 ** 2
+    soma = d2 < 9 ** 2
+    sig = np.exp(-d2 / (2 * 18.0 ** 2)) * 160 + 28
+    dapi = np.exp(-d2 / (2 * 7.0 ** 2)) * 120 + 16
+    try:
+        stats = mod._mq_image_stats(sig, dapi)
+        v = mod._mq_mask_features(mask, soma, sig, dapi, 200, 0.104,
+                                  grad=stats[0], bg=stats[1], dapi_thr=stats[2],
+                                  centre=(cy, cx), neighbours=[(cy, cx)])
+    except Exception as e:
+        print(f"  the feature code cannot run inside MMPS: "
+              f"{type(e).__name__}: {e}")
+        return False
+    if v is None or len(v) != len(mod._MQ_FEATURE_NAMES):
+        print(f"  returned {None if v is None else len(v)} features, "
+              f"expected {len(mod._MQ_FEATURE_NAMES)}")
+        return False
+    print(f"  the feature code runs inside MMPS itself "
+          f"({len(v)} features from a real import)")
+    return True
+
+
 def main():
     check_structure()
+    if not check_real_module():
+        sys.exit("\nFAIL: the mask-QA feature code cannot run inside MMPS. "
+                 "Every cell would fail to score, and the run would report "
+                 "nothing sized rather than an error.")
     fns = ['image_stats', 'mask_features', 'pick', 'soma_confidence']
     tr = load(os.path.join(ROOT, 'train_mask_qa.py'), fns)
     ap = load(os.path.join(ROOT, 'MMPSv2.12.py'), fns, prefix='_mq_')
