@@ -95,6 +95,61 @@ def load_channel(path, channel):
     return a[:, :, channel - 1].astype(np.float64)
 
 
+def propose_blobness(img, pixel_size_um, min_um, max_um, threshold,
+                     n_scales=5):
+    """Candidate somas by SHAPE rather than brightness.
+
+    A difference-of-Gaussians filter answers "is this a bright spot", which a
+    process crossing and a patch of bright texture both are. The Hessian
+    answers "is this blob-shaped": for its two eigenvalues, a bright blob has
+    both strongly negative and similar in magnitude, while a tube -- which is
+    what a process is -- has one of them near zero.
+
+    So the response is the structure strength times how equal the two
+    magnitudes are, kept only where both are negative, taken over a range of
+    scales and normalised per image. The vessel code in MMPS uses the opposite
+    end of the same machinery: Sato keeps tubes and discards blobs.
+    """
+    from skimage.feature import (hessian_matrix, hessian_matrix_eigvals,
+                                 peak_local_max)
+    mx = float(np.percentile(img, 99.9))
+    if mx <= 0:
+        return np.empty((0, 2))
+    work = (np.clip(img, 0, mx) / mx).astype(np.float64)
+
+    r_min = (min_um / 2.0) / pixel_size_um
+    r_max = (max_um / 2.0) / pixel_size_um
+    # the scale that responds to a blob of radius r is about r / sqrt(2)
+    sigmas = np.geomspace(max(r_min / 1.414, 1.0), max(r_max / 1.414, 2.0),
+                          max(int(n_scales), 1))
+
+    best = np.zeros(work.shape, dtype=np.float32)
+    for sg in sigmas:
+        try:
+            H = hessian_matrix(work, sigma=sg, order='rc',
+                               use_gaussian_derivatives=True)
+        except TypeError:          # older skimage has no such argument
+            H = hessian_matrix(work, sigma=sg, order='rc')
+        l1, l2 = hessian_matrix_eigvals(H)
+        a1, a2 = np.abs(l1), np.abs(l2)
+        lo, hi = np.minimum(a1, a2), np.maximum(a1, a2)
+        blobness = lo / (hi + 1e-12)            # 1 round, 0 elongated
+        strength = np.sqrt(l1 * l1 + l2 * l2)   # how much structure at all
+        # sigma^2 normalises across scales, so a big soma and a small one
+        # compete on equal terms instead of the larger scale always winning.
+        resp = (sg ** 2) * strength * blobness
+        resp[(l1 > 0) | (l2 > 0)] = 0.0         # dark blob, or a saddle
+        np.maximum(best, resp.astype(np.float32), out=best)
+
+    peak = float(best.max())
+    if peak <= 0:
+        return np.empty((0, 2))
+    best /= peak                                # per image, so one threshold
+    coords = peak_local_max(best, min_distance=max(int(round(r_min)), 2),
+                            threshold_abs=float(threshold))
+    return coords.astype(float) if len(coords) else np.empty((0, 2))
+
+
 def merge_near(cands, img, pixel_size_um, nms_um):
     """Collapse candidates that sit on the same cell.
 
@@ -239,10 +294,14 @@ def main():
                     help='try a grid of --threshold and --nms-um values and '
                          'report recall against candidates per pick for each, '
                          'instead of measuring one setting')
-    ap.add_argument('--method', default='dog', choices=('dog', 'dapi'),
+    ap.add_argument('--method', default='dog',
+                    choices=('dog', 'dapi', 'blobness'),
                     help="dog = difference-of-Gaussians on the stain alone. "
-                         "dapi = a nucleus sitting on enough stain, which "
-                         "rejects debris and keeps touching cells apart.")
+                         "dapi = a nucleus sitting on enough stain. "
+                         "blobness = Hessian shape, which answers whether "
+                         "something is blob-shaped rather than merely bright, "
+                         "and so passes over the process crossings a "
+                         "brightness filter fires on.")
     ap.add_argument('--dapi-channel', type=int, default=3,
                     help='1-based nuclear channel (dapi method)')
     ap.add_argument('--min-area-um2', type=float, default=20.0,
@@ -271,7 +330,9 @@ def main():
 
     tol_px = a.tolerance_um / a.pixel_size
     if a.sweep:
-        grid_t = (0.01, 0.02, 0.04, 0.08, 0.15)
+        grid_t = ((0.02, 0.05, 0.10, 0.20, 0.35) if a.method == 'blobness'
+                  else (0.01, 0.02, 0.04, 0.08, 0.15))
+        _prop = (propose_blobness if a.method == 'blobness' else propose)
         grid_n = (0.0, 3.0, 4.4, 6.0)
         acc = {(t, nn): [0, 0, 0] for t in grid_t for nn in grid_n}
         tol_px = a.tolerance_um / a.pixel_size
@@ -293,8 +354,8 @@ def main():
                 n_img += 1
                 pa = np.asarray(pts, dtype=float)
                 for t in grid_t:
-                    base_c = propose(img, a.pixel_size, a.min_soma_um,
-                                     a.max_soma_um, t)
+                    base_c = _prop(img, a.pixel_size, a.min_soma_um,
+                                   a.max_soma_um, t)
                     for nn in grid_n:
                         cc = merge_near(base_c, img, a.pixel_size, nn)
                         found = 0
@@ -312,8 +373,8 @@ def main():
         if not n_img:
             sys.exit("No images swept — check --root and the folder names.")
         print(f"\n{'=' * 64}")
-        print(f"Detector sweep over {n_img} images, matching within "
-              f"{a.tolerance_um:g} µm")
+        print(f"Detector sweep ({a.method}) over {n_img} images, matching "
+              f"within {a.tolerance_um:g} µm")
         print(f"  {'threshold':>10} {'merge µm':>9} {'recall':>8} "
               f"{'cands/pick':>11} {'cands/image':>12}")
         for t in grid_t:
@@ -365,6 +426,10 @@ def main():
                                      a.sig_scale, a.dapi_scale, explain=ex)
                 if a.explain and len(explained) < a.explain:
                     explained.append((base, len(pts), len(cands), ex))
+            elif a.method == 'blobness':
+                cands = propose_blobness(img, a.pixel_size, a.min_soma_um,
+                                         a.max_soma_um, a.threshold)
+                cands = merge_near(cands, img, a.pixel_size, a.nms_um)
             else:
                 cands = propose(img, a.pixel_size, a.min_soma_um,
                                 a.max_soma_um, a.threshold)
