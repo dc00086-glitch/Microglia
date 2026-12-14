@@ -263,6 +263,12 @@ def main():
     ap.add_argument('--min-soma-um', type=float, default=5.0)
     ap.add_argument('--max-soma-um', type=float, default=14.0)
     ap.add_argument('--threshold', type=float, default=0.02)
+    ap.add_argument('--recall-target', type=float, default=0.95,
+                    help="the share of your cells the model must find. The "
+                         "operating point is the strictest threshold that "
+                         "still reaches it, so it proposes as little as "
+                         "possible while meeting the requirement. Set 0 to "
+                         "choose by --miss-cost instead.")
     ap.add_argument('--miss-cost', type=float, default=4.0,
                     help='how much worse missing one of your cells is than '
                          'proposing a spurious one. A spurious candidate is '
@@ -363,7 +369,7 @@ def main():
         print(f"  {'cut':>5} {'recall':>8} {'precision':>10} "
               f"{'kept/image':>11} {'cost':>7}")
         n_img = max(len(set(groups[te])), 1)
-        best = None
+        best, rows = None, []
         for cut in (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8):
             pred = p >= cut
             tp_ = int((pred & (y[te] == 1)).sum())
@@ -372,18 +378,41 @@ def main():
             rec = tp_ / max(tp_ + fn_, 1)
             prec = tp_ / max(tp_ + fp_, 1)
             cost = (a.miss_cost * fn_ + fp_) / max(len(te), 1)
+            row = dict(cut=cut, cost=cost, recall=rec, precision=prec,
+                       kept=(tp_ + fp_) / n_img)
+            rows.append(row)
             mark = ''
-            if best is None or cost < best['cost']:
-                best = dict(cut=cut, cost=cost, recall=rec, precision=prec,
-                            kept=(tp_ + fp_) / n_img)
+            if a.recall_target > 0:
+                # The strictest cut that still finds enough. Choosing by a
+                # cost instead let an arbitrary weight pick the end of a flat
+                # curve -- on real data it took the LOWEST recall available,
+                # which is the opposite of what the weight was meant to buy.
+                if rec >= a.recall_target and (
+                        best is None or cut > best['cut']):
+                    best = row
+                    mark = '  <-'
+            elif best is None or cost < best['cost']:
+                best = row
                 mark = '  <-'
             print(f"  {cut:>5} {100 * rec:7.1f}% {100 * prec:9.1f}% "
                   f"{(tp_ + fp_) / n_img:10.1f} {cost:7.4f}{mark}")
-        return dict(kind=kind, clf=clf, p=p, best=best)
+        if best is None:
+            # Nothing reached the target. Say so, and fall back to the best
+            # recall available rather than silently picking something else.
+            best = max(rows, key=lambda r: r['recall'])
+            print(f"  no threshold reaches {100 * a.recall_target:.0f}% "
+                  f"recall; the best available is "
+                  f"{100 * best['recall']:.1f}% at cut {best['cut']}")
+        return dict(kind=kind, clf=clf, p=p, best=best, rows=rows)
 
     kinds = ('rf', 'hgb') if a.model == 'both' else (a.model,)
     runs = [_fit(k) for k in kinds]
-    runs.sort(key=lambda r: r['best']['cost'])
+    # Among models reaching the target, prefer the one proposing least.
+    if a.recall_target > 0:
+        runs.sort(key=lambda r: (-(r['best']['recall'] >= a.recall_target),
+                                 r['best']['kept']))
+    else:
+        runs.sort(key=lambda r: r['best']['cost'])
     won = runs[0]
     clf, p, best = won['clf'], won['p'], won['best']
     if len(runs) > 1:
@@ -396,7 +425,9 @@ def main():
         print(f"\n  Keeping {_MODEL_NAMES[won['kind']]}.")
         print("=" * 60)
 
-    print(f"\nChosen: cut {best['cut']}")
+    print(f"\nChosen: cut {best['cut']}"
+          + (f" — the strictest reaching {100 * a.recall_target:.0f}% recall"
+             if a.recall_target > 0 else " — lowest weighted error"))
     print(f"  finds {100 * best['recall']:.1f}% of the cells you picked")
     print(f"  {100 * best['precision']:.1f}% of what it proposes is one you took")
     print(f"  proposes {best['kept']:.1f} per image")
