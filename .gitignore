@@ -1,7 +1,17 @@
 __pycache__/
 *.pyc
 
-# Trained soma models. These are hundreds of MB, and MMPSv2.spec bundles any
-# soma_model.joblib sitting beside the script -- committing one would ship it
-# into every build. Train locally with train_soma_model.py instead.
+# Trained models are excluded by default -- a random forest over this data
+# comes out at 500+ MB, and git keeps every version of it forever.
 *.joblib
+
+# These two are the exception. Gradient boosting reaches the same accuracy as
+# a forest in about a thousandth of the size (1 MB against 571 MB on the soma
+# model), which makes them small enough to live in the repo. MMPSv2.spec
+# bundles whichever of them sits beside the script, so keeping them here means
+# a clone and a build produce a working app with nothing else to download.
+#
+# Check the size before committing a new one. If a retrain keeps a forest
+# instead, it does not belong here -- publish that as a release asset.
+!soma_model.joblib
+!mask_qa_model.joblib
