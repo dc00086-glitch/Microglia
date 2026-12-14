@@ -417,11 +417,24 @@ def main():
     clf, p, best = won['clf'], won['p'], won['best']
     if len(runs) > 1:
         print("\n" + "=" * 60)
-        print("Model comparison — weighted error (lower is better)")
-        for r in runs:
-            print(f"  {_MODEL_NAMES[r['kind']]:<18} {r['best']['cost']:.4f}  "
-                  f"recall {100 * r['best']['recall']:5.1f}%  "
-                  f"precision {100 * r['best']['precision']:5.1f}%")
+        if a.recall_target > 0:
+            print(f"Model comparison — at {100 * a.recall_target:.0f}% recall, "
+                  f"fewest proposals wins")
+            for r in runs:
+                b = r['best']
+                ok = '' if b['recall'] >= a.recall_target else '  (short of '\
+                     'the target)'
+                print(f"  {_MODEL_NAMES[r['kind']]:<18} "
+                      f"{b['kept']:5.1f} per image   "
+                      f"recall {100 * b['recall']:5.1f}%   "
+                      f"precision {100 * b['precision']:5.1f}%{ok}")
+        else:
+            print("Model comparison — weighted error (lower is better)")
+            for r in runs:
+                print(f"  {_MODEL_NAMES[r['kind']]:<18} "
+                      f"{r['best']['cost']:.4f}  "
+                      f"recall {100 * r['best']['recall']:5.1f}%  "
+                      f"precision {100 * r['best']['precision']:5.1f}%")
         print(f"\n  Keeping {_MODEL_NAMES[won['kind']]}.")
         print("=" * 60)
 
