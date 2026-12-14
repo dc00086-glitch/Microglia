@@ -379,16 +379,32 @@ def main():
         for t in (2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0):
             note = ''
             if med_d:
-                if abs(t - med_d / 2) < 0.75:
-                    note = '   <- about one soma radius'
-                elif abs(t - med_d) < 0.75:
-                    note = '   <- about one soma diameter; beyond this a '\
-                           'match may be the neighbour'
+                grid = (2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0)
+                if t == min(grid, key=lambda g: abs(g - med_d / 2)):
+                    note = f'   <- one soma radius ({med_d / 2:.1f} µm)'
+                elif t == min(grid, key=lambda g: abs(g - med_d)):
+                    note = (f'   <- one soma diameter ({med_d:.1f} µm); '
+                            f'beyond this a match may be the neighbour')
             print(f"    within {t:4.1f} µm: "
                   f"{100 * float((arr <= t).mean()):5.1f}%{note}")
 
     print(f"\n{'=' * 60}")
-    r = total_found / total_picks
+    # Judge at a distance scaled to the cells, not at whatever was passed in.
+    # A click does not land on the centroid of what it marks, so the question
+    # is whether a candidate fell on the same CELL -- about two thirds of a
+    # diameter. Fixed at 4 µm this tool called a 98% detector unusable.
+    if nearest and diam:
+        match_um = 0.6 * float(np.median(diam))
+        r = float((np.asarray(nearest) <= match_um).mean())
+        print(f"Judged at {match_um:.1f} µm — about two thirds of your median "
+              f"soma, so a candidate\n  that close is on the same cell. "
+              f"Recall {100 * r:.1f}%.")
+    else:
+        match_um = a.tolerance_um
+        r = total_found / total_picks
+        print(f"Judged at the {match_um:g} µm passed in. Add --diagnose to "
+              f"measure your somas and\n  judge against their real size "
+              f"instead.")
     if r >= 0.95:
         print("  The proposal step is not the limit. A classifier trained on")
         print("  these candidates could reach most of your picks.")
