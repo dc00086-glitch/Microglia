@@ -113,11 +113,19 @@ def main():
                          'a pick')
     ap.add_argument('--limit', type=int, default=0,
                     help='stop after N images, for a quick look')
+    ap.add_argument('--diagnose', action='store_true',
+                    help='measure the somas you actually outlined, and how '
+                         'far each pick fell from the nearest candidate. Run '
+                         'this when recall is low: it says whether the size '
+                         'range is wrong, the tolerance is too tight, or the '
+                         'detector is simply not finding cells.')
     a = ap.parse_args()
 
     tol_px = a.tolerance_um / a.pixel_size
     total_picks = total_found = total_cands = 0
     per_image = []
+    nearest = []      # µm from each pick to the closest candidate
+    diam = []         # equal-area diameter of each outlined soma, µm
     for tp in a.timepoints:
         somas_dir = os.path.join(a.root, tp, 'Output', 'somas')
         img_idx = index_images(os.path.join(a.root, tp, a.image_subdir))
@@ -146,6 +154,28 @@ def main():
                     d = np.hypot(cands[:, 0] - r, cands[:, 1] - c)
                     if d.min() <= tol_px:
                         found += 1
+            if a.diagnose:
+                for (r, c) in pts:
+                    if len(cands):
+                        d = np.hypot(cands[:, 0] - r, cands[:, 1] - c)
+                        nearest.append(float(d.min()) * a.pixel_size)
+                for (r, c) in pts:
+                    for ext in ('tif', 'tiff'):
+                        q = os.path.join(somas_dir,
+                                         f"{base}_soma_{r}_{c}_soma.{ext}")
+                        if os.path.exists(q):
+                            try:
+                                mk = np.squeeze(
+                                    np.asarray(tifffile.imread(q))) > 0
+                                n = int(mk.sum())
+                                if n:
+                                    # diameter of the circle of equal area
+                                    diam.append(
+                                        2.0 * np.sqrt(n / np.pi)
+                                        * a.pixel_size)
+                            except Exception:
+                                pass
+                            break
             total_picks += len(pts)
             total_found += found
             total_cands += len(cands)
@@ -175,6 +205,37 @@ def main():
     for base, n, c, f in worst:
         print(f"    {100 * f / max(n, 1):5.1f}%  {f}/{n} of your picks, "
               f"{c} candidates   {base[:46]}")
+
+    if a.diagnose:
+        print(f"\n{'=' * 60}")
+        if diam:
+            q = np.percentile(diam, [5, 25, 50, 75, 95])
+            print(f"Somas you actually outlined ({len(diam)} of them), "
+                  f"equal-area diameter in µm:")
+            print(f"  5th {q[0]:.1f}   25th {q[1]:.1f}   median {q[2]:.1f}   "
+                  f"75th {q[3]:.1f}   95th {q[4]:.1f}")
+            print(f"  -> --min-soma-um {max(q[0] - 1, 1):.0f} "
+                  f"--max-soma-um {q[4] + 2:.0f} covers 90% of them; "
+                  f"you searched {a.min_soma_um:g}–{a.max_soma_um:g}")
+            if q[2] < a.min_soma_um or q[2] > a.max_soma_um:
+                print("  The size range MISSES the median soma entirely. "
+                      "That alone would explain the recall.")
+        if nearest:
+            q = np.percentile(nearest, [25, 50, 75, 90])
+            print(f"\nDistance from each pick to the nearest candidate, µm:")
+            print(f"  25th {q[0]:.1f}   median {q[1]:.1f}   75th {q[2]:.1f}   "
+                  f"90th {q[3]:.1f}      (tolerance was {a.tolerance_um:g})")
+            near = 100 * np.mean(np.asarray(nearest) <= a.tolerance_um * 2)
+            print(f"  within twice the tolerance: {near:.0f}%")
+            if q[1] > a.tolerance_um and q[1] <= a.tolerance_um * 2.5:
+                print("  Most picks have a candidate just outside the "
+                      "tolerance. A click sits off-centre\n  from the soma it "
+                      "marks, so this is probably the tolerance, not the "
+                      "detector.")
+            elif q[1] > a.tolerance_um * 2.5:
+                print("  Candidates are nowhere near the picks. That is a "
+                      "detection problem, or the\n  picks are being matched "
+                      "against the wrong image.")
 
     print(f"\n{'=' * 60}")
     r = total_found / total_picks
