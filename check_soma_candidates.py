@@ -77,6 +77,38 @@ def load_channel(path, channel):
     return a[:, :, channel - 1].astype(np.float64)
 
 
+def merge_near(cands, img, pixel_size_um, nms_um):
+    """Collapse candidates that sit on the same cell.
+
+    The detector runs at several scales, so one soma can answer at more than
+    one of them and arrive as two or three candidates a pixel or two apart.
+    Those are not alternatives to choose between -- they are the same cell --
+    and leaving them in inflates the count a classifier must sort through
+    without adding anything for it to find.
+
+    Keeps the brightest of each cluster, since a soma is bright where a
+    stray response usually is not.
+    """
+    if nms_um <= 0 or len(cands) < 2:
+        return cands
+    r_px = max(int(round((nms_um / 2.0) / pixel_size_um)), 1)
+    H, W = img.shape
+    score = []
+    for (r, c) in cands:
+        r0, r1 = max(int(r) - r_px, 0), min(int(r) + r_px + 1, H)
+        c0, c1 = max(int(c) - r_px, 0), min(int(c) + r_px + 1, W)
+        patch = img[r0:r1, c0:c1]
+        score.append(float(patch.mean()) if patch.size else 0.0)
+    order = np.argsort(score)[::-1]
+    min_d = nms_um / pixel_size_um
+    kept = []
+    for i in order:
+        r, c = cands[i]
+        if all(np.hypot(r - kr, c - kc) >= min_d for kr, kc in kept):
+            kept.append((r, c))
+    return np.asarray(kept) if kept else np.empty((0, 2))
+
+
 def propose(img, pixel_size_um, min_um, max_um, threshold):
     """Candidate soma centres, as (row, col).
 
@@ -180,6 +212,15 @@ def main():
     ap.add_argument('--max-soma-um', type=float, default=14.0)
     ap.add_argument('--threshold', type=float, default=0.02,
                     help='blob response floor; lower proposes more (dog only)')
+    ap.add_argument('--nms-um', type=float, default=0.0,
+                    help='merge candidates closer together than this, keeping '
+                         'the brightest. The detector runs at several scales, '
+                         'so one soma can arrive as two or three candidates; '
+                         'about one soma radius is a sensible value')
+    ap.add_argument('--sweep', action='store_true',
+                    help='try a grid of --threshold and --nms-um values and '
+                         'report recall against candidates per pick for each, '
+                         'instead of measuring one setting')
     ap.add_argument('--method', default='dog', choices=('dog', 'dapi'),
                     help="dog = difference-of-Gaussians on the stain alone. "
                          "dapi = a nucleus sitting on enough stain, which "
@@ -211,6 +252,65 @@ def main():
     a = ap.parse_args()
 
     tol_px = a.tolerance_um / a.pixel_size
+    if a.sweep:
+        grid_t = (0.01, 0.02, 0.04, 0.08, 0.15)
+        grid_n = (0.0, 3.0, 4.4, 6.0)
+        acc = {(t, nn): [0, 0, 0] for t in grid_t for nn in grid_n}
+        tol_px = a.tolerance_um / a.pixel_size
+        n_img = 0
+        for tp in a.timepoints:
+            somas_dir = os.path.join(a.root, tp, 'Output', 'somas')
+            img_idx = index_images(os.path.join(a.root, tp, a.image_subdir))
+            picks = picks_by_image(somas_dir)
+            for i, (base, pts) in enumerate(sorted(picks.items())):
+                if a.limit and i >= a.limit:
+                    break
+                path = img_idx.get(_norm(base))
+                if path is None:
+                    continue
+                try:
+                    img = load_channel(path, a.channel)
+                except Exception:
+                    continue
+                n_img += 1
+                pa = np.asarray(pts, dtype=float)
+                for t in grid_t:
+                    base_c = propose(img, a.pixel_size, a.min_soma_um,
+                                     a.max_soma_um, t)
+                    for nn in grid_n:
+                        cc = merge_near(base_c, img, a.pixel_size, nn)
+                        found = 0
+                        for (r, c) in pts:
+                            if len(cc):
+                                d = np.hypot(cc[:, 0] - r, cc[:, 1] - c)
+                                if d.min() <= tol_px:
+                                    found += 1
+                        rec = acc[(t, nn)]
+                        rec[0] += len(pts)
+                        rec[1] += found
+                        rec[2] += len(cc)
+                if n_img % 5 == 0:
+                    print(f"    {n_img} images swept")
+        if not n_img:
+            sys.exit("No images swept — check --root and the folder names.")
+        print(f"\n{'=' * 64}")
+        print(f"Detector sweep over {n_img} images, matching within "
+              f"{a.tolerance_um:g} µm")
+        print(f"  {'threshold':>10} {'merge µm':>9} {'recall':>8} "
+              f"{'cands/pick':>11} {'cands/image':>12}")
+        for t in grid_t:
+            for nn in grid_n:
+                p_, f_, c_ = acc[(t, nn)]
+                if not p_:
+                    continue
+                print(f"  {t:>10.3f} {nn:>9.1f} {100 * f_ / p_:7.1f}% "
+                      f"{c_ / p_:10.1f} {c_ / n_img:11.1f}")
+        print(f"\n  What to look for: the row with the fewest candidates per")
+        print(f"  pick at the recall you need. Merging should cut the count")
+        print(f"  with little loss -- where it costs recall, it is collapsing")
+        print(f"  cells that genuinely sit that close together.")
+        return
+
     total_picks = total_found = total_cands = 0
     per_image = []
     explained = []    # per-image workings of the dapi method
@@ -250,6 +350,7 @@ def main():
             else:
                 cands = propose(img, a.pixel_size, a.min_soma_um,
                                 a.max_soma_um, a.threshold)
+                cands = merge_near(cands, img, a.pixel_size, a.nms_um)
             found = 0
             for (r, c) in pts:
                 if len(cands):
