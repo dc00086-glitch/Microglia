@@ -235,11 +235,13 @@ def main():
                     d = np.hypot(cands[:, 0] - r, cands[:, 1] - c)
                     if d.min() <= tol_px:
                         found += 1
+            for (r, c) in pts:
+                if len(cands):
+                    d = np.hypot(cands[:, 0] - r, cands[:, 1] - c)
+                    nearest.append(float(d.min()) * a.pixel_size)
+                else:
+                    nearest.append(float('inf'))
             if a.diagnose:
-                for (r, c) in pts:
-                    if len(cands):
-                        d = np.hypot(cands[:, 0] - r, cands[:, 1] - c)
-                        nearest.append(float(d.min()) * a.pixel_size)
                 for (r, c) in pts:
                     for ext in ('tif', 'tiff'):
                         q = os.path.join(somas_dir,
@@ -319,6 +321,25 @@ def main():
                 print("  Candidates are nowhere near the picks. That is a "
                       "detection problem, or the\n  picks are being matched "
                       "against the wrong image.")
+
+    # Recall depends entirely on how close a candidate has to land, and that
+    # number was a guess. Show the curve instead of one point on it: a match
+    # within about a soma radius is the same cell, and beyond a diameter it
+    # may well be the neighbour.
+    if nearest:
+        arr = np.asarray(nearest)
+        med_d = float(np.median(diam)) if diam else None
+        print(f"\n  Recall against how close a candidate must land:")
+        for t in (2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0):
+            note = ''
+            if med_d:
+                if abs(t - med_d / 2) < 0.75:
+                    note = '   <- about one soma radius'
+                elif abs(t - med_d) < 0.75:
+                    note = '   <- about one soma diameter; beyond this a '\
+                           'match may be the neighbour'
+            print(f"    within {t:4.1f} µm: "
+                  f"{100 * float((arr <= t).mean()):5.1f}%{note}")
 
     print(f"\n{'=' * 60}")
     r = total_found / total_picks
