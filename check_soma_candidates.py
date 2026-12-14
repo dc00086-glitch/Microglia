@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Can a blob detector find the somas you picked?
+
+Automating soma selection means two steps: propose candidate locations, then
+judge each one against your criteria. The second step cannot recover a cell
+the first one never proposed, so the recall of the proposal step is the
+ceiling on the whole idea -- and it is cheap to measure, because every soma
+you ever picked has its coordinates in its filename.
+
+This proposes candidates on each image and asks what fraction of your actual
+picks land on one. It trains nothing and writes nothing.
+
+    python3 check_soma_candidates.py --root "<study folder>" --timepoints . \
+        --image-subdir "Image Storage Directory" --channel 1
+
+Read the result as: recall is what a classifier could reach at best, and
+candidates-per-pick is how much work it would have to do to get there. Recall
+of 95% with 8 candidates per pick is a good starting point. Recall of 70% is
+not -- the detector would need fixing before any model is worth training.
+"""
+import argparse
+import glob
+import os
+import re
+import sys
+
+import numpy as np
+
+try:
+    import tifffile
+    from skimage.feature import blob_dog
+except ImportError:
+    sys.exit("Missing packages.  pip install tifffile scikit-image")
+
+SOMA_RE = re.compile(r'^(?P<base>.+)_soma_(?P<r>\d+)_(?P<c>\d+)_soma\.tiff?$')
+
+
+def _norm(s):
+    return re.sub(r'[^a-z0-9]+', '', s.lower())
+
+
+def index_images(d):
+    """Every image in a folder, by normalised basename."""
+    out = {}
+    if not os.path.isdir(d):
+        return out
+    for p in glob.glob(os.path.join(d, '*.tif*')):
+        if os.path.basename(p).startswith('._'):
+            continue
+        out.setdefault(_norm(os.path.splitext(os.path.basename(p))[0]), p)
+    return out
+
+
+def picks_by_image(somas_dir):
+    """{image base: [(row, col), ...]} from the soma filenames."""
+    out = {}
+    for p in sorted(glob.glob(os.path.join(somas_dir, '*_soma.tif*'))):
+        m = SOMA_RE.match(os.path.basename(p))
+        if m:
+            out.setdefault(m.group('base'), []).append(
+                (int(m.group('r')), int(m.group('c'))))
+    return out
+
+
+def load_channel(path, channel):
+    a = np.squeeze(np.asarray(tifffile.imread(path)))
+    if a.ndim == 2:
+        return a.astype(np.float64)
+    ax = int(np.argmin(a.shape))
+    if a.shape[ax] <= 8:
+        a = np.moveaxis(a, ax, -1)
+    else:
+        return a.max(axis=0).astype(np.float64)
+    n = a.shape[2]
+    if not 1 <= channel <= n:
+        raise ValueError(f"--channel {channel} but this image has {n}")
+    return a[:, :, channel - 1].astype(np.float64)
+
+
+def propose(img, pixel_size_um, min_um, max_um, threshold):
+    """Candidate soma centres, as (row, col).
+
+    Difference-of-Gaussians rather than Laplacian: it answers the same
+    question several times faster, and at this stage being approximately
+    right about where to look is all that is needed.
+    """
+    mx = float(np.percentile(img, 99.9))
+    if mx <= 0:
+        return np.empty((0, 2))
+    work = np.clip(img, 0, mx) / mx
+    # sigma that responds to a blob of radius r is about r / sqrt(2)
+    smin = (min_um / 2.0) / pixel_size_um / 1.414
+    smax = (max_um / 2.0) / pixel_size_um / 1.414
+    blobs = blob_dog(work, min_sigma=max(smin, 1.0), max_sigma=max(smax, 2.0),
+                     sigma_ratio=1.6, threshold=threshold, overlap=0.5)
+    return blobs[:, :2] if len(blobs) else np.empty((0, 2))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--root', required=True)
+    ap.add_argument('--timepoints', nargs='*', default=['.'])
+    ap.add_argument('--image-subdir', default='Image Storage Directory')
+    ap.add_argument('--channel', type=int, default=1,
+                    help='1-based channel holding the microglia stain')
+    ap.add_argument('--pixel-size', type=float, default=0.1046)
+    ap.add_argument('--min-soma-um', type=float, default=5.0)
+    ap.add_argument('--max-soma-um', type=float, default=14.0)
+    ap.add_argument('--threshold', type=float, default=0.02,
+                    help='blob response floor; lower proposes more')
+    ap.add_argument('--tolerance-um', type=float, default=4.0,
+                    help='how close a candidate must land to count as finding '
+                         'a pick')
+    ap.add_argument('--limit', type=int, default=0,
+                    help='stop after N images, for a quick look')
+    a = ap.parse_args()
+
+    tol_px = a.tolerance_um / a.pixel_size
+    total_picks = total_found = total_cands = 0
+    per_image = []
+    for tp in a.timepoints:
+        somas_dir = os.path.join(a.root, tp, 'Output', 'somas')
+        img_idx = index_images(os.path.join(a.root, tp, a.image_subdir))
+        picks = picks_by_image(somas_dir)
+        if not picks:
+            print(f"  [{tp}] no somas folder at {somas_dir}")
+            continue
+        print(f"  [{tp}] {sum(len(v) for v in picks.values())} picks across "
+              f"{len(picks)} images")
+        for i, (base, pts) in enumerate(sorted(picks.items())):
+            if a.limit and i >= a.limit:
+                break
+            path = img_idx.get(_norm(base))
+            if path is None:
+                continue
+            try:
+                img = load_channel(path, a.channel)
+            except Exception as e:
+                print(f"    {base}: {e}")
+                continue
+            cands = propose(img, a.pixel_size, a.min_soma_um, a.max_soma_um,
+                            a.threshold)
+            found = 0
+            for (r, c) in pts:
+                if len(cands):
+                    d = np.hypot(cands[:, 0] - r, cands[:, 1] - c)
+                    if d.min() <= tol_px:
+                        found += 1
+            total_picks += len(pts)
+            total_found += found
+            total_cands += len(cands)
+            per_image.append((base, len(pts), len(cands), found))
+            if (i + 1) % 10 == 0:
+                print(f"    {i + 1} images: recall so far "
+                      f"{100 * total_found / max(total_picks, 1):.1f}%")
+
+    if not total_picks:
+        sys.exit("No picks found — check --root and the folder names.")
+
+    print(f"\n{'=' * 60}")
+    print(f"Proposal recall over {total_picks} picks in {len(per_image)} images")
+    print(f"  found by a candidate within {a.tolerance_um:g} µm: "
+          f"{total_found}  ({100 * total_found / total_picks:.1f}%)")
+    print(f"  candidates proposed: {total_cands}  "
+          f"({total_cands / max(total_picks, 1):.1f} per pick)")
+    print(f"  your picks per image: median "
+          f"{np.median([p for _, p, _, _ in per_image]):.0f}, range "
+          f"{min(p for _, p, _, _ in per_image)}–"
+          f"{max(p for _, p, _, _ in per_image)}")
+    print(f"  candidates per image: median "
+          f"{np.median([c for _, _, c, _ in per_image]):.0f}")
+
+    worst = sorted(per_image, key=lambda t: (t[3] / max(t[1], 1)))[:5]
+    print(f"\n  Images where the fewest picks were proposed:")
+    for base, n, c, f in worst:
+        print(f"    {100 * f / max(n, 1):5.1f}%  {f}/{n} of your picks, "
+              f"{c} candidates   {base[:46]}")
+
+    print(f"\n{'=' * 60}")
+    r = total_found / total_picks
+    if r >= 0.95:
+        print("  The proposal step is not the limit. A classifier trained on")
+        print("  these candidates could reach most of your picks.")
+    elif r >= 0.85:
+        print("  Usable, but a tenth of your cells are already out of reach.")
+        print("  Try --threshold lower, or widen --min-soma-um/--max-soma-um,")
+        print("  before training anything on top of this.")
+    else:
+        print("  Too low to build on: the detector is missing cells you took,")
+        print("  and no classifier can get them back. Worth checking the size")
+        print("  range against a real soma before changing anything else.")
+    print(f"  Per-pick candidate count matters too: at "
+          f"{total_cands / max(total_picks, 1):.1f} per pick the classifier")
+    print(f"  must reject {100 * (1 - total_picks / max(total_cands, 1)):.0f}% "
+          f"of what it sees.")
+
+
+if __name__ == '__main__':
+    main()
