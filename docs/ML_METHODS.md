@@ -340,6 +340,70 @@ real but no rule tried so far recovers any of it.
 
 ---
 
+## 9a. Automatic soma SELECTION — attempted, not adopted
+
+Outlining and sizing both pay for themselves. Choosing *which* cells to
+analyse does not, and the attempt is recorded here so the next person can
+decide whether to start from it or leave it alone.
+
+**The shape of it.** Propose candidate locations, then classify each as one
+the user would have picked. Labels come free: every soma ever picked has its
+coordinates in its filename, 2767 of them across 184 images.
+
+**Proposing is solved.** A difference-of-Gaussians detector puts a candidate
+within two thirds of a soma of 91-94% of real picks. Three things were tried
+to make it propose *less* junk, and none worked:
+
+- *A nucleus sitting on stain*, instead of bright blobs. Biologically the
+  right question -- a soma has a nucleus, a process crossing does not -- and
+  it proposed 3.1 candidates per pick against 13.9. But recall was 36.5%.
+  Otsu is unstable across these images: on one, 0.0% of pixels cleared the
+  stain threshold and nothing was proposed at all; on another, 37% cleared the
+  nuclear threshold and 339 "nuclei" were found in the background. Adaptive
+  thresholding might rescue it; a global one cannot.
+- *Merging nearby candidates*, on the theory that one soma answers at several
+  scales. 16.0 candidates per pick became 15.2. `blob_dog` already
+  deduplicates across scales; there was nothing to collapse.
+- *Processed images rather than raw*, since the picking was done against the
+  processed view. 91.3% at 10.5 per pick against 92.3% at 11.0 -- no
+  difference, slightly worse. The same result as section 9 records for
+  outlining, for the same reason, found again by not reading section 9.
+
+Raising the detector threshold does cut the count -- 0.04 gives 6.5 candidates
+per pick against 11.0 at 0.02, for one point of recall. But it removes the
+EASY negatives, so prevalence rose from 12.7% to 17.0% while AUC fell from
+0.913 to 0.893, and precision at fixed recall moved 26.1% to 27.8%. The two
+effects very nearly cancel.
+
+**Classifying is the limit.** 21 features built to encode the stated criteria
+-- distance to the frame edge, saturated pixels in the core and the
+surrounding ring, how many pieces the stain breaks into nearby, nuclear stain
+underneath, distance to the next candidate. Held out by image, AUC 0.89-0.91.
+Per-image counts correlate 0.82-0.85 with the user's, so it is not skewing
+towards easy tissue -- it simply cannot draw the line sharply enough.
+
+**Why that is not good enough.** At 95% recall it proposes about 35 marks an
+image where the user picks 10. Clearing 25 wrong marks is not plainly faster
+than placing 10 right ones, and system recall is still only 91% x 97% = 89%,
+so one cell in nine is missed. Tightening the threshold trades that for worse
+recall: precision never passes 51%, so the proposal count never approaches the
+pick count.
+
+**What would have to change.** Not tuning -- a better proposal step. A
+purpose-built cell detector (Cellpose, StarDist) would likely propose about
+two candidates per cell at high recall rather than six, which is the regime
+where a classifier of this quality starts to pay. That is a dependency and a
+different project, not an adjustment to this one.
+
+**The other possibility is a ceiling.** The unpicked candidates are not
+labelled rejections; they are cells that were not picked, which may include
+ones that would be accepted on a second look. If so, no feature set learns a
+line that is not there. Exporting the highest-scoring unpicked candidates as
+crops and looking at them would settle it, and would be the first thing to do
+before investing further.
+
+---
+
 ## 10. Inference in MMPS
 
 1. Load the model; it records its own channel, extra channels, scales, cut,
