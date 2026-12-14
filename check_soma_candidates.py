@@ -96,6 +96,65 @@ def propose(img, pixel_size_um, min_um, max_um, threshold):
     return blobs[:, :2] if len(blobs) else np.empty((0, 2))
 
 
+def propose_dapi(sig, dapi, pixel_size_um, min_area_um2, sig_scale=1.0,
+                 dapi_scale=1.0):
+    """Candidate soma centres from DAPI nuclei sitting on enough IBA1.
+
+    A microglial soma has a nucleus, so a blob of stain with nothing under it
+    is debris, a process crossing or an artefact -- which is a distinction the
+    intensity structure alone cannot make.
+
+    Labels the NUCLEI rather than the stain: processes connect neighbouring
+    cells, so one IBA1 component is often several cells, and taking its
+    centroid would propose a single point somewhere between them. One
+    candidate per nucleus keeps them separate.
+
+    Both thresholds are Otsu per image, because the channels here vary enough
+    between images that one fixed level cannot serve.
+    """
+    from scipy import ndimage as _ndi
+    from skimage.filters import threshold_otsu
+
+    def _mask(ch, scale):
+        pos = ch[ch > 0]
+        if pos.size == 0 or pos.min() == pos.max():
+            return np.zeros(ch.shape, bool), 0.0
+        t = float(threshold_otsu(pos)) * float(scale)
+        return ch > t, t
+
+    sm, _ = _mask(sig, sig_scale)
+    dm, _ = _mask(dapi, dapi_scale)
+    if not sm.any() or not dm.any():
+        return np.empty((0, 2))
+
+    lab_s, n_s = _ndi.label(sm)
+    if n_s == 0:
+        return np.empty((0, 2))
+    sizes = np.bincount(lab_s.ravel())
+    min_px = max(int(min_area_um2 / (pixel_size_um ** 2)), 1)
+
+    lab_d, n_d = _ndi.label(dm)
+    if n_d == 0:
+        return np.empty((0, 2))
+    # The IBA1 component each nucleus sits on, by majority of its pixels.
+    out = []
+    objs = _ndi.find_objects(lab_d)
+    for i, sl in enumerate(objs, start=1):
+        if sl is None:
+            continue
+        sub_d = lab_d[sl] == i
+        under = lab_s[sl][sub_d]
+        under = under[under > 0]
+        if under.size == 0:
+            continue                      # nucleus with no stain on it
+        comp = np.bincount(under).argmax()
+        if sizes[comp] < min_px:
+            continue                      # the stain there is too small
+        ys, xs = np.nonzero(sub_d)
+        out.append((ys.mean() + sl[0].start, xs.mean() + sl[1].start))
+    return np.asarray(out) if out else np.empty((0, 2))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--root', required=True)
@@ -107,7 +166,20 @@ def main():
     ap.add_argument('--min-soma-um', type=float, default=5.0)
     ap.add_argument('--max-soma-um', type=float, default=14.0)
     ap.add_argument('--threshold', type=float, default=0.02,
-                    help='blob response floor; lower proposes more')
+                    help='blob response floor; lower proposes more (dog only)')
+    ap.add_argument('--method', default='dog', choices=('dog', 'dapi'),
+                    help="dog = difference-of-Gaussians on the stain alone. "
+                         "dapi = a nucleus sitting on enough stain, which "
+                         "rejects debris and keeps touching cells apart.")
+    ap.add_argument('--dapi-channel', type=int, default=3,
+                    help='1-based nuclear channel (dapi method)')
+    ap.add_argument('--min-area-um2', type=float, default=20.0,
+                    help='smallest patch of stain under a nucleus to accept '
+                         '(dapi method)')
+    ap.add_argument('--sig-scale', type=float, default=1.0,
+                    help='multiplies the stain threshold; below 1 keeps more')
+    ap.add_argument('--dapi-scale', type=float, default=1.0,
+                    help='multiplies the nuclear threshold')
     ap.add_argument('--tolerance-um', type=float, default=4.0,
                     help='how close a candidate must land to count as finding '
                          'a pick')
@@ -146,8 +218,17 @@ def main():
             except Exception as e:
                 print(f"    {base}: {e}")
                 continue
-            cands = propose(img, a.pixel_size, a.min_soma_um, a.max_soma_um,
-                            a.threshold)
+            if a.method == 'dapi':
+                try:
+                    dap = load_channel(path, a.dapi_channel)
+                except Exception as e:
+                    print(f"    {base}: nuclear channel — {e}")
+                    continue
+                cands = propose_dapi(img, dap, a.pixel_size, a.min_area_um2,
+                                     a.sig_scale, a.dapi_scale)
+            else:
+                cands = propose(img, a.pixel_size, a.min_soma_um,
+                                a.max_soma_um, a.threshold)
             found = 0
             for (r, c) in pts:
                 if len(cands):
@@ -188,6 +269,8 @@ def main():
         sys.exit("No picks found — check --root and the folder names.")
 
     print(f"\n{'=' * 60}")
+    print(f"Method: {a.method}" + (f", nucleus on >= {a.min_area_um2:g} µm² "
+                                   f"of stain" if a.method == 'dapi' else ""))
     print(f"Proposal recall over {total_picks} picks in {len(per_image)} images")
     print(f"  found by a candidate within {a.tolerance_um:g} µm: "
           f"{total_found}  ({100 * total_found / total_picks:.1f}%)")
