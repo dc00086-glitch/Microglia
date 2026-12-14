@@ -68,6 +68,14 @@ SOMA_RE = re.compile(r'^(?P<base>.+)_soma_(?P<r>\d+)_(?P<c>\d+)_soma\.tiff?$',
 CH_SUFFIX_RE = re.compile(r'_ch\d+$', re.I)
 
 
+def _sk_version():
+    try:
+        import sklearn
+        return sklearn.__version__
+    except Exception:
+        return None
+
+
 def _norm(stem):
     return re.sub(r'[^a-z0-9]+', '_', stem.lower()).strip('_')
 
@@ -964,6 +972,10 @@ def main():
         prob_cut=best['cut'], select_rule=best['rule'],
         oversize_cost=a.oversize_cost,
         confidence='mean_below_minus_mean_above',
+        # Which scikit-learn wrote this. A forest pickled by one version
+        # often cannot be read by another, and the error when that
+        # happens names no version, so record it here while it is known.
+        sklearn_version=_sk_version(),
         model_kind=won['kind'],
         conf_cal=conf_cal)}, a.out, compress=3)
     print(f"\nSaved -> {a.out} ({os.path.getsize(a.out) / 1e6:.1f} MB)")

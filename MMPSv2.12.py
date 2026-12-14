@@ -2712,6 +2712,34 @@ def drain_ml_messages():
     return out
 
 
+def _model_load_hint(exc):
+    """Say what a failed model load most likely means.
+
+    A random forest pickled by one scikit-learn version often cannot be read
+    by another: the tree object is Cython, its layout changed, and the error
+    that surfaces is "__cinit__() takes exactly 4 positional arguments" from
+    deep inside the unpickler, which says nothing about versions at all. The
+    packaged app is unaffected -- it carries its own scikit-learn -- so this
+    only reaches someone running the script directly, and they have no reason
+    to suspect a version at all.
+    """
+    txt = f"{type(exc).__name__}: {exc}"
+    hint = ""
+    if ('__cinit__' in txt or 'positional argument' in txt
+            or 'incompatible' in txt.lower() or 'Tree' in txt):
+        try:
+            import sklearn
+            have = sklearn.__version__
+        except Exception:
+            have = "unknown"
+        hint = (f"\n  This looks like a scikit-learn version mismatch. This "
+                f"copy is {have};\n  the model was saved by a different one, "
+                f"and forests do not read across versions.\n  Either install "
+                f"the version it was trained with, or retrain with\n  "
+                f"--model hgb, which does read across versions.")
+    return txt + hint
+
+
 def ml_model_paths():
     """Where a trained model may live, nearest first."""
     here = os.path.dirname(os.path.abspath(__file__))
@@ -2759,7 +2787,8 @@ def get_ml_outliner(path=None):
             _ml_note("  Retrain with the current train_soma_model.py to add it.")
         return _ML_OUTLINER
     except Exception as e:
-        _ml_note(f"Could not load ML soma model from {path}: {e}")
+        _ml_note(f"Could not load ML soma model from {path}: "
+                 f"{_model_load_hint(e)}")
         return None
 
 
@@ -3144,7 +3173,8 @@ def get_mask_qa_model(path=None):
                      "--cache, it reuses the features) to add it.")
         return mq
     except Exception as e:
-        _ml_note(f"Could not load mask-QA model from {path}: {e}")
+        _ml_note(f"Could not load mask-QA model from {path}: "
+                 f"{_model_load_hint(e)}")
         return None
 
 

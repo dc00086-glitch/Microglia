@@ -67,6 +67,14 @@ IMG_EXTS = ('.tif', '.tiff', '.TIF', '.TIFF')
 # ----------------------------------------------------------------------
 # data pairing
 # ----------------------------------------------------------------------
+def _sk_version():
+    try:
+        import sklearn
+        return sklearn.__version__
+    except Exception:
+        return None
+
+
 def _norm(stem):
     """Collapse case and punctuation so 'YR 13-0 1d NL-1' == 'Yr_13-0_1d_Nl-1'."""
     return re.sub(r'[^a-z0-9]+', '_', stem.lower()).strip('_')
@@ -1096,6 +1104,10 @@ def main():
                 conf_cal=conf_cal,
                 soma_radius_um=a.soma_radius_um, half=half,
                 scales=FEATURE_SCALES, prob_cut=overall['cut'],
+                # Which scikit-learn wrote this. A forest pickled by one version
+                # often cannot be read by another, and the error when that
+                # happens names no version, so record it here while it is known.
+                sklearn_version=_sk_version(),
                 model_kind=overall['kind'],
                 open_r=overall['open_r'], mode=overall['mode'])
     if a.load_model:
