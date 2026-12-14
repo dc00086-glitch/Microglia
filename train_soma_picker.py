@@ -46,7 +46,8 @@ except ImportError:
 
 try:
     from check_soma_candidates import (SOMA_RE, _norm, index_images,
-                                       picks_by_image, load_channel, propose)
+                                       lookup_image, picks_by_image,
+                                       load_channel, propose)
 except ImportError:
     sys.exit("check_soma_candidates.py must sit beside this script -- the "
              "detector lives there, and two copies would drift apart.")
@@ -209,7 +210,7 @@ def build(root, timepoints, image_subdir, channel, dapi_channel, pixel_size,
         for i, (base, pts) in enumerate(sorted(picks.items())):
             if limit and i >= limit:
                 break
-            path = img_idx.get(_norm(base))
+            path = lookup_image(base, img_idx)
             if path is None:
                 continue
             try:

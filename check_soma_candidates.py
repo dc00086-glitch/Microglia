@@ -51,6 +51,24 @@ def index_images(d):
     return out
 
 
+def lookup_image(base, img_idx):
+    """The image a soma belongs to, tolerating MMPS's _processed suffix.
+
+    Soma files are named for the image they came from, but MMPS writes the
+    cleaned copy as <image>_processed.tif -- so matching on the stem alone
+    finds nothing in the processed folder, which is the folder the picking was
+    actually done in. Falls back to a unique prefix match, since some exports
+    append more than that.
+    """
+    for cand in (base, base + '_processed'):
+        hit = img_idx.get(_norm(cand))
+        if hit:
+            return hit
+    k = _norm(base)
+    hits = [v for kk, v in img_idx.items() if kk.startswith(k)]
+    return hits[0] if len(hits) == 1 else None
+
+
 def picks_by_image(somas_dir):
     """{image base: [(row, col), ...]} from the soma filenames."""
     out = {}
@@ -265,7 +283,7 @@ def main():
             for i, (base, pts) in enumerate(sorted(picks.items())):
                 if a.limit and i >= a.limit:
                     break
-                path = img_idx.get(_norm(base))
+                path = lookup_image(base, img_idx)
                 if path is None:
                     continue
                 try:
@@ -328,7 +346,7 @@ def main():
         for i, (base, pts) in enumerate(sorted(picks.items())):
             if a.limit and i >= a.limit:
                 break
-            path = img_idx.get(_norm(base))
+            path = lookup_image(base, img_idx)
             if path is None:
                 continue
             try:
