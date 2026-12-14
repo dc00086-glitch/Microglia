@@ -105,6 +105,9 @@ def _lookup(base, index, norm_index):
     return _prefix_match(norm_index, _norm(base))
 
 
+_MODEL_NAMES = {'rf': 'random forest', 'hgb': 'gradient boosting'}
+
+
 def find_pairs(root, timepoints, limit=None, image_subdir='Image Directory'):
     """Yield (mask_path, image_path, row, col, timepoint)."""
     pairs = []
@@ -757,6 +760,10 @@ def main():
     ap.add_argument('--load-model',
                     help='score an existing .joblib instead of training, so a '
                          'threshold rule can be tried without a full retrain')
+    ap.add_argument('--model', default='rf', choices=('rf', 'hgb', 'both'),
+                    help="which learner to fit: rf = random forest, "
+                         "hgb = gradient boosting, both = fit each and keep "
+                         "whichever outlines better on the held-out images")
     ap.add_argument('--out', default='soma_model.joblib')
     a = ap.parse_args()
 
@@ -877,10 +884,15 @@ def main():
     # several leaf sizes and report accuracy against size, so the trade is
     # visible instead of assumed.
     overall = None
-    for leaf in ([None] if a.load_model else a.min_leaf):
+    _kinds = ('rf', 'hgb') if a.model == 'both' else (a.model,)
+    _combos_to_try = ([(None, None)] if a.load_model
+                      else [(k, lf) for k in _kinds for lf in a.min_leaf])
+    tried = []
+    for kind, leaf in _combos_to_try:
         if a.load_model:
             clf = _b['model']
-        else:
+            kind = _b.get('meta', {}).get('model_kind', 'rf')
+        elif kind == 'rf':
             print(f"Training random forest ({a.trees} trees, leaf {leaf}"
                   + (f", {max_samples:,} rows/tree" if max_samples else "") + ")…")
             clf = RandomForestClassifier(n_estimators=a.trees,
@@ -889,10 +901,29 @@ def main():
                                          n_jobs=-1, random_state=0,
                                          class_weight='balanced')
             clf.fit(X, y)
-        # Measure the forest rather than predicting it -- node counts depend on
-        # how separable the data turns out to be.
-        nodes = sum(t.tree_.node_count for t in clf.estimators_)
-        print(f"  {nodes:,} nodes, about {nodes * 80 / 1e6:.0f} MB uncompressed")
+        else:
+            from sklearn.ensemble import HistGradientBoostingClassifier
+            print(f"Training gradient boosting (max {a.trees} rounds, "
+                  f"leaf {leaf})…")
+            # sample_weight, not class_weight: it means the same thing here
+            # and works on sklearn versions too old to accept class_weight on
+            # this estimator, so the script still runs on an older install.
+            _n1 = max(int((y == 1).sum()), 1)
+            _n0 = max(int((y == 0).sum()), 1)
+            _sw = np.where(y == 1, len(y) / (2.0 * _n1), len(y) / (2.0 * _n0))
+            clf = HistGradientBoostingClassifier(
+                max_iter=a.trees, min_samples_leaf=leaf,
+                early_stopping=True, validation_fraction=0.1, random_state=0)
+            clf.fit(X, y, sample_weight=_sw.astype(float))
+        # How big the file will actually be, measured rather than estimated
+        # from node counts -- the model ships inside the app, and boosting has
+        # no node count to estimate from in the first place.
+        import pickle as _pickle
+        size_b = len(_pickle.dumps(clf, protocol=4))
+        nodes = (sum(t.tree_.node_count for t in clf.estimators_)
+                 if hasattr(clf, 'estimators_') else 0)
+        print(f"  {size_b / 1e6:.0f} MB"
+              + (f", {nodes:,} nodes" if nodes else ""))
 
         res = sweep_eval(clf, test_pairs, half, combos, use_click=a.use_click,
                          channel=a.channel,
@@ -921,29 +952,55 @@ def main():
                         verbose_every=0, channel=a.channel,
                         extra_channels=a.extra_channels)[key][0]
         tr_med = float(np.median(tr)) if len(tr) else float('nan')
-        print(f"  leaf {leaf}: held-out {best[1]:.3f}  train {tr_med:.3f}  "
-              f"gap {tr_med - best[1]:+.3f}  IoU>0.7 {100 * best[4]:.0f}%  "
-              f"{nodes * 80 / 1e6:.0f} MB\n")
-        cand = dict(clf=clf, leaf=leaf, iou=best[1], train=tr_med,
+        print(f"  {_MODEL_NAMES[kind]} leaf {leaf}: held-out {best[1]:.3f}  "
+              f"train {tr_med:.3f}  gap {tr_med - best[1]:+.3f}  "
+              f"IoU>0.7 {100 * best[4]:.0f}%  {size_b / 1e6:.0f} MB\n")
+        cand = dict(clf=clf, leaf=leaf, kind=kind, iou=best[1], train=tr_med,
                     cut=best[0], open_r=best[2], mode=best[3],
-                    hit=best[4], nodes=nodes)
-        # Prefer the SMALLER forest when the larger one is not meaningfully
-        # better: the model ships inside the app, and a few thousandths of IoU
-        # is not worth several hundred MB.
+                    hit=best[4], nodes=nodes, size_b=size_b)
+        tried.append(cand)
+        # Prefer the SMALLER model when the larger one is not meaningfully
+        # better: it ships inside the app, and a few thousandths of IoU is not
+        # worth several hundred MB.
         if overall is None:
             overall = cand
         elif cand['iou'] > overall['iou'] + a.size_tolerance:
             overall = cand
         elif (cand['iou'] > overall['iou'] - a.size_tolerance
-              and cand['nodes'] < overall['nodes']):
-            print(f"  keeping leaf {leaf}: within {a.size_tolerance} IoU of the "
-                  f"best and {overall['nodes'] / max(cand['nodes'], 1):.1f}x smaller")
+              and cand['size_b'] < overall['size_b']):
+            print(f"  keeping {_MODEL_NAMES[kind]} leaf {leaf}: within "
+                  f"{a.size_tolerance} IoU of the best and "
+                  f"{overall['size_b'] / max(cand['size_b'], 1):.1f}x smaller")
             overall = cand
 
     if overall is None:
         sys.exit("Nothing evaluated successfully.")
 
-    print(f"Best: leaf {overall['leaf']}, prob cut {overall['cut']}, "
+    if len({c['kind'] for c in tried}) > 1:
+        print("\n" + "=" * 60)
+        print("Learner comparison — best held-out median IoU for each")
+        for k in ('rf', 'hgb'):
+            rows = [c for c in tried if c['kind'] == k]
+            if not rows:
+                continue
+            b = max(rows, key=lambda c: c['iou'])
+            print(f"  {_MODEL_NAMES[k]:<18} {b['iou']:.3f}   "
+                  f"IoU>0.7 {100 * b['hit']:3.0f}%   leaf {b['leaf']}   "
+                  f"{b['size_b'] / 1e6:.0f} MB")
+        _bk = {k: max((c for c in tried if c['kind'] == k),
+                      key=lambda c: c['iou'], default=None)
+               for k in ('rf', 'hgb')}
+        if _bk['rf'] and _bk['hgb']:
+            _d = abs(_bk['rf']['iou'] - _bk['hgb']['iou'])
+            print(f"\n  Keeping {_MODEL_NAMES[overall['kind']]}.")
+            if _d < 0.01:
+                print("  The two are within 0.01 IoU, which is the particular "
+                      "images that landed\n  in the held-out set rather than a "
+                      "real difference between the learners.")
+        print("=" * 60)
+
+    print(f"Best: {_MODEL_NAMES[overall['kind']]} leaf {overall['leaf']}, "
+          f"prob cut {overall['cut']}, "
           + ("radial contour" if overall['mode'] == 'radial'
              else f"opening {overall['open_r']}px")
           + f"  (median IoU {overall['iou']:.3f}, "
@@ -1039,6 +1096,7 @@ def main():
                 conf_cal=conf_cal,
                 soma_radius_um=a.soma_radius_um, half=half,
                 scales=FEATURE_SCALES, prob_cut=overall['cut'],
+                model_kind=overall['kind'],
                 open_r=overall['open_r'], mode=overall['mode'])
     if a.load_model:
         print("\n(--load-model: nothing re-saved)")

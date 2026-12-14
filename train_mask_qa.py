@@ -625,6 +625,9 @@ def triage_report(keys, y_true, p, cut, rule, quiet=False):
     return rows
 
 
+_MODEL_NAMES = {'rf': 'random forest', 'hgb': 'gradient boosting'}
+
+
 def calibration_table(rows):
     """Turn the triage into numbers the app can act on.
 
@@ -700,6 +703,10 @@ def main():
     ap.add_argument('--boot', type=int, default=2000,
                     help='bootstrap draws for the confidence intervals; 0 to '
                          'skip')
+    ap.add_argument('--model', default='rf', choices=('rf', 'hgb', 'both'),
+                    help="which learner to fit: rf = random forest, "
+                         "hgb = gradient boosting, both = fit each and keep "
+                         "whichever sizes masks better on the held-out images")
     ap.add_argument('--cache', default=None,
                     help='save extracted features here, and reuse them next '
                          'time. Feature extraction is the slow part; the '
@@ -817,54 +824,104 @@ def main():
          0: len(tr) / (2.0 * max(n_neg_tr, 1)) * a.reject_weight}
     print(f"class weights: keep {w[1]:.2f}, reject {w[0]:.2f} "
           f"(reject-weight {a.reject_weight})")
-    clf = RandomForestClassifier(n_estimators=a.trees,
-                                 min_samples_leaf=a.min_leaf,
-                                 n_jobs=-1, random_state=0,
-                                 class_weight=w)
-    clf.fit(X[tr], y[tr])
-    p = clf.predict_proba(X[te])[:, 1]
-
-    print("Per-mask accept/reject on held-out images")
-    try:
-        print(f"  ROC AUC {roc_auc_score(y[te], p):.3f}   "
-              f"(0.5 = coin flip, 1.0 = perfect)")
-    except ValueError:
-        pass
-    for cut in (0.3, 0.4, 0.5, 0.6, 0.7):
-        pred = p >= cut
-        tp_ = int((pred & (y[te] == 1)).sum())
-        fp_ = int((pred & (y[te] == 0)).sum())
-        fn_ = int((~pred & (y[te] == 1)).sum())
-        prec = tp_ / max(tp_ + fp_, 1)
-        rec = tp_ / max(tp_ + fn_, 1)
-        print(f"  cut {cut}: precision {prec:.3f} recall {rec:.3f}")
-
-    print("\nSize choice — the actual task")
     te_keys = [keys[i] for i in te]
     cuts = (0.3, 0.4, 0.5, 0.6, 0.7, 0.8)
-    print("  exact/within1/too big/too small are of somas that HAVE an "
-          "acceptable mask;")
-    print("  'none ok' is of somas where you rejected every size.")
-    print(f"\n  {'rule':>8} {'cut':>5} {'exact':>7} {'within1':>8} "
-          f"{'too big':>8} {'too small':>10} {'none ok':>8} {'steps':>7}")
-    best = None
-    for rule in ('largest', 'band', 'edge'):
-        for cut in cuts:
-            r = size_choice_report(te_keys, y[te], p, cut, rule, quiet=True,
-                                   over_w=a.oversize_cost)
-            # Mean distance from your choice, in ladder steps, overshoots
-            # weighted heavier. Counting only the DIRECTION of the error let a
-            # threshold that is almost always far too small score best, since
-            # never overshooting is trivially achieved by never reaching.
-            cost = r['steps']
-            mark = ''
-            if best is None or cost < best['cost']:
-                best = dict(rule=rule, cut=cut, cost=cost, **r)
-                mark = '  <-'
-            print(f"  {rule:>8} {cut:>5} {100 * r['exact']:6.1f}% "
-                  f"{100 * r['within']:7.1f}% {100 * r['over']:7.1f}% "
-                  f"{100 * r['under']:9.1f}% {100 * r['none_ok']:7.1f}% "
-                  f"{cost:7.3f}{mark}")
+
+    def _fit_one(kind):
+        """Train one kind of model and find the (rule, cut) that suits it.
+
+        Each kind gets its own threshold sweep rather than being judged at the
+        other's settings: boosting and a forest produce differently shaped
+        probabilities, and holding the cut fixed would compare the thresholds
+        rather than the models.
+        """
+        if kind == 'rf':
+            print(f"\nRandom forest ({a.trees} trees, leaf {a.min_leaf})…")
+            clf = RandomForestClassifier(n_estimators=a.trees,
+                                         min_samples_leaf=a.min_leaf,
+                                         n_jobs=-1, random_state=0,
+                                         class_weight=w)
+            clf.fit(X[tr], y[tr])
+        else:
+            from sklearn.ensemble import HistGradientBoostingClassifier
+            print(f"\nGradient boosting (max {a.trees} rounds, "
+                  f"leaf {a.min_leaf})…")
+            # sample_weight, not class_weight: it means the same thing here and
+            # works on sklearn versions too old to accept class_weight on this
+            # estimator, so the script still runs on an older install.
+            sw = np.where(y[tr] == 1, w[1], w[0]).astype(float)
+            clf = HistGradientBoostingClassifier(
+                max_iter=a.trees, min_samples_leaf=a.min_leaf,
+                early_stopping=True, validation_fraction=0.1,
+                random_state=0)
+            clf.fit(X[tr], y[tr], sample_weight=sw)
+        p = clf.predict_proba(X[te])[:, 1]
+
+        print("  Per-mask accept/reject on held-out images")
+        try:
+            print(f"    ROC AUC {roc_auc_score(y[te], p):.3f}   "
+                  f"(0.5 = coin flip, 1.0 = perfect)")
+        except ValueError:
+            pass
+        for cut in (0.3, 0.4, 0.5, 0.6, 0.7):
+            pred = p >= cut
+            tp_ = int((pred & (y[te] == 1)).sum())
+            fp_ = int((pred & (y[te] == 0)).sum())
+            fn_ = int((~pred & (y[te] == 1)).sum())
+            prec = tp_ / max(tp_ + fp_, 1)
+            rec = tp_ / max(tp_ + fn_, 1)
+            print(f"    cut {cut}: precision {prec:.3f} recall {rec:.3f}")
+
+        print("\n  Size choice — the actual task")
+        print("  exact/within1/too big/too small are of somas that HAVE an "
+              "acceptable mask;")
+        print("  'none ok' is of somas where you rejected every size.")
+        print(f"\n  {'rule':>8} {'cut':>5} {'exact':>7} {'within1':>8} "
+              f"{'too big':>8} {'too small':>10} {'none ok':>8} {'steps':>7}")
+        best = None
+        for rule in ('largest', 'band', 'edge'):
+            for cut in cuts:
+                r = size_choice_report(te_keys, y[te], p, cut, rule, quiet=True,
+                                       over_w=a.oversize_cost)
+                # Mean distance from your choice, in ladder steps, overshoots
+                # weighted heavier. Counting only the DIRECTION of the error
+                # let a threshold that is almost always far too small score
+                # best, since never overshooting is trivially achieved by
+                # never reaching.
+                cost = r['steps']
+                mark = ''
+                if best is None or cost < best['cost']:
+                    best = dict(rule=rule, cut=cut, cost=cost, **r)
+                    mark = '  <-'
+                print(f"  {rule:>8} {cut:>5} {100 * r['exact']:6.1f}% "
+                      f"{100 * r['within']:7.1f}% {100 * r['over']:7.1f}% "
+                      f"{100 * r['under']:9.1f}% {100 * r['none_ok']:7.1f}% "
+                      f"{cost:7.3f}{mark}")
+        return dict(kind=kind, clf=clf, p=p, best=best)
+
+    kinds = ('rf', 'hgb') if a.model == 'both' else (a.model,)
+    runs = [_fit_one(k) for k in kinds]
+    # Same criterion the rule sweep uses, so the model and its threshold are
+    # chosen by one measure rather than two.
+    runs.sort(key=lambda r: r['best']['cost'])
+    won = runs[0]
+    clf, p, best = won['clf'], won['p'], won['best']
+    if len(runs) > 1:
+        print("\n" + "=" * 60)
+        print("Model comparison — mean size error (lower is better)")
+        for r in runs:
+            print(f"  {_MODEL_NAMES[r['kind']]:<18} {r['best']['cost']:6.3f}  "
+                  f"exact {100 * r['best']['exact']:5.1f}%  "
+                  f"within1 {100 * r['best']['within']:5.1f}%  "
+                  f"({r['best']['rule']} @ {r['best']['cut']})")
+        margin = runs[1]['best']['cost'] - runs[0]['best']['cost']
+        print(f"\n  Keeping {_MODEL_NAMES[won['kind']]}, ahead by "
+              f"{margin:.3f} steps.")
+        if margin < 0.05:
+            print("  That margin is small enough to be the particular images "
+                  "that landed in\n  the held-out set rather than a real "
+                  "difference between the two.")
+        print("=" * 60)
 
     print(f"\nChosen: {best['rule']} rule at cut {best['cut']}")
     size_choice_report(te_keys, y[te], p, best['cut'], best['rule'],
@@ -886,11 +943,20 @@ def main():
     print(f"\n  (chosen by the smallest mean size error, counting a step too "
           f"large as {a.oversize_cost} steps too small)")
 
-    imp = sorted(zip(FEATURE_NAMES, clf.feature_importances_),
-                 key=lambda z: -z[1])[:10]
-    print("\nMost useful features")
-    for n, v in imp:
-        print(f"  {v:.3f}  {n}")
+    # A forest reports impurity importances directly; boosting does not, and
+    # computing them by permutation would cost another full pass over the
+    # held-out set for a diagnostic, so say it is absent rather than print
+    # nothing and leave the reader wondering.
+    if hasattr(clf, 'feature_importances_'):
+        imp = sorted(zip(FEATURE_NAMES, clf.feature_importances_),
+                     key=lambda z: -z[1])[:10]
+        print("\nMost useful features")
+        for n, v in imp:
+            print(f"  {v:.3f}  {n}")
+    else:
+        print(f"\n(no feature importances: "
+              f"{_MODEL_NAMES.get(won['kind'], won['kind'])} does not expose "
+              f"them)")
 
     joblib.dump({'model': clf, 'meta': dict(
         features=FEATURE_NAMES, pixel_size_um=a.pixel_size,
@@ -898,6 +964,7 @@ def main():
         prob_cut=best['cut'], select_rule=best['rule'],
         oversize_cost=a.oversize_cost,
         confidence='mean_below_minus_mean_above',
+        model_kind=won['kind'],
         conf_cal=conf_cal)}, a.out, compress=3)
     print(f"\nSaved -> {a.out} ({os.path.getsize(a.out) / 1e6:.1f} MB)")
     print("\nHow to read this:")
