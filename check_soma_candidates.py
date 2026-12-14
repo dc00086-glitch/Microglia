@@ -97,7 +97,7 @@ def propose(img, pixel_size_um, min_um, max_um, threshold):
 
 
 def propose_dapi(sig, dapi, pixel_size_um, min_area_um2, sig_scale=1.0,
-                 dapi_scale=1.0):
+                 dapi_scale=1.0, explain=None):
     """Candidate soma centres from DAPI nuclei sitting on enough IBA1.
 
     A microglial soma has a nucleus, so a blob of stain with nothing under it
@@ -122,19 +122,30 @@ def propose_dapi(sig, dapi, pixel_size_um, min_area_um2, sig_scale=1.0,
         t = float(threshold_otsu(pos)) * float(scale)
         return ch > t, t
 
-    sm, _ = _mask(sig, sig_scale)
-    dm, _ = _mask(dapi, dapi_scale)
+    sm, t_s = _mask(sig, sig_scale)
+    dm, t_d = _mask(dapi, dapi_scale)
+    E = explain if explain is not None else {}
+    E.update(stain_thr=t_s, stain_frac=float(sm.mean()),
+             dapi_thr=t_d, dapi_frac=float(dm.mean()))
     if not sm.any() or not dm.any():
+        E['stopped'] = 'nothing passed one of the thresholds'
         return np.empty((0, 2))
 
     lab_s, n_s = _ndi.label(sm)
     if n_s == 0:
+        E['stopped'] = 'no stained component at all'
         return np.empty((0, 2))
     sizes = np.bincount(lab_s.ravel())
     min_px = max(int(min_area_um2 / (pixel_size_um ** 2)), 1)
+    E.update(stain_components=int(n_s),
+             big_enough=int((sizes[1:] >= min_px).sum()),
+             biggest_um2=float(sizes[1:].max() * pixel_size_um ** 2)
+             if n_s else 0.0, need_px=min_px)
 
     lab_d, n_d = _ndi.label(dm)
+    E['nuclei'] = int(n_d)
     if n_d == 0:
+        E['stopped'] = 'no nuclei'
         return np.empty((0, 2))
     # The IBA1 component each nucleus sits on, by majority of its pixels.
     out = []
@@ -146,9 +157,11 @@ def propose_dapi(sig, dapi, pixel_size_um, min_area_um2, sig_scale=1.0,
         under = lab_s[sl][sub_d]
         under = under[under > 0]
         if under.size == 0:
+            E['no_stain_under'] = E.get('no_stain_under', 0) + 1
             continue                      # nucleus with no stain on it
         comp = np.bincount(under).argmax()
         if sizes[comp] < min_px:
+            E['stain_too_small'] = E.get('stain_too_small', 0) + 1
             continue                      # the stain there is too small
         ys, xs = np.nonzero(sub_d)
         out.append((ys.mean() + sl[0].start, xs.mean() + sl[1].start))
@@ -185,6 +198,10 @@ def main():
                          'a pick')
     ap.add_argument('--limit', type=int, default=0,
                     help='stop after N images, for a quick look')
+    ap.add_argument('--explain', type=int, default=0, metavar='N',
+                    help='for the first N images, print why the dapi method '
+                         'proposed what it did: the thresholds it chose, how '
+                         'much passed them, and what rejected each nucleus')
     ap.add_argument('--diagnose', action='store_true',
                     help='measure the somas you actually outlined, and how '
                          'far each pick fell from the nearest candidate. Run '
@@ -196,6 +213,7 @@ def main():
     tol_px = a.tolerance_um / a.pixel_size
     total_picks = total_found = total_cands = 0
     per_image = []
+    explained = []    # per-image workings of the dapi method
     nearest = []      # µm from each pick to the closest candidate
     diam = []         # equal-area diameter of each outlined soma, µm
     for tp in a.timepoints:
@@ -224,8 +242,11 @@ def main():
                 except Exception as e:
                     print(f"    {base}: nuclear channel — {e}")
                     continue
+                ex = {}
                 cands = propose_dapi(img, dap, a.pixel_size, a.min_area_um2,
-                                     a.sig_scale, a.dapi_scale)
+                                     a.sig_scale, a.dapi_scale, explain=ex)
+                if a.explain and len(explained) < a.explain:
+                    explained.append((base, len(pts), len(cands), ex))
             else:
                 cands = propose(img, a.pixel_size, a.min_soma_um,
                                 a.max_soma_um, a.threshold)
@@ -290,6 +311,31 @@ def main():
     for base, n, c, f in worst:
         print(f"    {100 * f / max(n, 1):5.1f}%  {f}/{n} of your picks, "
               f"{c} candidates   {base[:46]}")
+
+    if explained:
+        print(f"\n{'=' * 60}")
+        print("How the dapi method reached its answer, per image:")
+        for base, n_picks, n_cands, e in explained:
+            print(f"\n  {base[:54]}")
+            print(f"    you picked {n_picks}, it proposed {n_cands}")
+            print(f"    stain  threshold {e.get('stain_thr', 0):7.1f}  "
+                  f"{100 * e.get('stain_frac', 0):5.1f}% of pixels pass")
+            print(f"    nuclei threshold {e.get('dapi_thr', 0):7.1f}  "
+                  f"{100 * e.get('dapi_frac', 0):5.1f}% of pixels pass, "
+                  f"{e.get('nuclei', 0)} nuclei found")
+            if 'stain_components' in e:
+                print(f"    stained pieces {e['stain_components']}, of which "
+                      f"{e['big_enough']} reach {a.min_area_um2:g} µm² "
+                      f"({e['need_px']} px); biggest is "
+                      f"{e.get('biggest_um2', 0):.0f} µm²")
+            if e.get('no_stain_under'):
+                print(f"    rejected {e['no_stain_under']} nuclei with no "
+                      f"stain under them")
+            if e.get('stain_too_small'):
+                print(f"    rejected {e['stain_too_small']} nuclei whose "
+                      f"stain was under {a.min_area_um2:g} µm²")
+            if e.get('stopped'):
+                print(f"    stopped: {e['stopped']}")
 
     if a.diagnose:
         print(f"\n{'=' * 60}")
