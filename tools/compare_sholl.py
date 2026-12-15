@@ -34,6 +34,7 @@ except ImportError:
 import sholl_port
 
 PROFILE_COLS = [
+    'primary_branches', 'ramification_index_sampled',
     'sum_of_intersections', 'mean_of_intersections',
     'median_of_intersections', 'max_intersections',
     'max_intersection_radius', 'intersecting_radii', 'enclosing_radius',
@@ -47,6 +48,10 @@ PROFILE_COLS = [
     'regression_intercept_semi_log_p10_p90',
     'regression_coeff_log_log_p10_p90',
     'regression_intercept_log_log_p10_p90',
+    # The polynomial fit. Its degree is chosen by a search, so these can
+    # differ for a reason none of the others can: a different degree won.
+    'polynomial_degree', 'mean_value', 'kurtosis_fit',
+    'ramification_index_fit', 'critical_value', 'critical_radius',
 ]
 
 # A Sholl run writes one file per image, Sholl_Results_<image>.csv; the
@@ -371,6 +376,7 @@ def main():
             stats = sholl_port.linear_stats(radii, counts)
             stats.update(sholl_port.normalized_stats(radii, counts))
             stats.update(sholl_port.normalized_stats(radii, counts, (10, 90)))
+            stats.update(sholl_port.polynomial_stats(radii, counts))
             for col in PROFILE_COLS:
                 want = as_float(row.get(col))
                 mine = stats.get(col)

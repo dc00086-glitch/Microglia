@@ -297,7 +297,14 @@ def linear_stats(radii, counts):
 
     total = float(c.sum())
     mean = float(c.mean())
+    # The count at the first radius of the trimmed profile. SNT allows this
+    # to be set explicitly and otherwise infers it this way; the Fiji script
+    # never sets it.
+    primary = float(c[0])
     out = {
+        'primary_branches': primary,
+        'ramification_index_sampled': (float(c.max()) / primary
+                                       if primary else float('nan')),
         'sum_of_intersections': total,
         'mean_of_intersections': mean,
         'median_of_intersections': float(np.median(c)),
@@ -445,4 +452,161 @@ def normalized_stats(radii, counts, percentile=None):
         suffix = '_p10_p90' if percentile is not None else ''
         out['regression_coeff_' + name + suffix] = slope
         out['regression_intercept_' + name + suffix] = intercept
+    return out
+
+
+def _ks_sum(t, tolerance=1e-20, max_iter=1000000):
+    """Apache's ksSum, the Kolmogorov distribution it uses for large samples."""
+    if t == 0.0:
+        return 0.0
+    x = -2.0 * t * t
+    sign = -1
+    i = 1
+    partial = 0.5
+    delta = 1.0
+    while delta > tolerance and i < max_iter:
+        delta = math.exp(x * i * i)
+        partial += sign * delta
+        sign *= -1
+        i += 1
+    return partial * 2.0
+
+
+def _ks_two_sample_p(a, b):
+    """Two-sample K-S p-value, the way Apache computes it here.
+
+    With profiles of a hundred radii or more the product of the two sample
+    sizes is far above Apache's exact-test cutoff, so it takes the
+    asymptotic route: the statistic scaled by sqrt(nm / (n + m)), through
+    the Kolmogorov distribution.
+    """
+    x = np.sort(np.asarray(a, dtype=np.float64))
+    y = np.sort(np.asarray(b, dtype=np.float64))
+    n, m = len(x), len(y)
+    if n == 0 or m == 0:
+        return float('nan')
+    allv = np.concatenate([x, y])
+    cdf_x = np.searchsorted(x, allv, side='right') / float(n)
+    cdf_y = np.searchsorted(y, allv, side='right') / float(m)
+    d = float(np.max(np.abs(cdf_x - cdf_y)))
+    t = d * math.sqrt((n * m) / float(n + m))
+    return 1.0 - _ks_sum(t)
+
+
+def _polyfit(radii, counts, degree):
+    """Least squares polynomial, with degree 0 meaning the mean.
+
+    SNT special-cases degree 0 to the mean rather than fitting it, which
+    is the same answer but avoids asking the fitter for a constant.
+    """
+    if degree == 0:
+        m = float(np.mean(counts))
+        return np.array([m]), np.full(len(radii), m)
+    import warnings
+    with warnings.catch_warnings():
+        # A high-degree fit over a short radius range is poorly conditioned
+        # and says so, once per degree per cell. The search is meant to try
+        # degrees that do not work and discard them.
+        warnings.simplefilter('ignore')
+        coef = np.polyfit(radii, counts, degree)
+    return coef, np.polyval(coef, radii)
+
+
+def _r_squared(counts, fitted):
+    ss_res = float(np.sum((counts - fitted) ** 2))
+    ss_tot = float(np.sum((counts - np.mean(counts)) ** 2))
+    if ss_tot == 0:
+        return float('nan')
+    return 1.0 - ss_res / ss_tot
+
+
+def polynomial_stats(radii, counts, from_degree=1, to_degree=30,
+                     min_r_squared=0.7, pvalue=0.05,
+                     lower=0.0, upper=100.0, step=None):
+    """The polynomial fit SNT settles on, and what it reports from it.
+
+    findBestFit walks the degrees in order, fitting each and discarding it
+    unless the ADJUSTED R squared clears the threshold -- adjusted with
+    p = degree - 1, which is SNT's choice and not the usual p = degree --
+    and unless a two-sample K-S test between the sampled and fitted counts
+    gives at least the p-value asked for. Among what survives it keeps the
+    highest adjusted R squared.
+
+    The critical value and radius come from the maxima of the fitted
+    polynomial: roots of its derivative inside the bounds, kept only where
+    the function is higher than one step either side, then averaged.
+    """
+    radii = np.asarray(radii, dtype=np.float64)
+    counts = np.asarray(counts, dtype=np.float64)
+    nz = np.nonzero(counts)[0]
+    if len(nz) == 0:
+        return {}
+    lo, hi = nz[0], nz[-1] + 1
+    r, c = radii[lo:hi], counts[lo:hi]
+    n = len(r)
+    if n < 3:
+        return {}
+    if step is None:
+        step = float(r[1] - r[0]) if n > 1 else 0.0
+
+    best_deg, best_r2, best_coef, best_fit = -1, 0.0, None, None
+    first = min(from_degree, n - 1)
+    last = min(to_degree, n - 1)
+    for deg in range(first, last + 1):
+        try:
+            coef, fitted = _polyfit(r, c, deg)
+        except Exception:
+            continue
+        if not np.all(np.isfinite(fitted)):
+            continue
+        p = deg - 1
+        rsq = _r_squared(c, fitted)
+        if n - p - 1 != 0:
+            rsq = rsq - (1 - rsq) * (p / float(n - p - 1))
+        else:
+            rsq = float('nan')
+        if not (rsq == rsq) or rsq < min_r_squared:
+            continue
+        if pvalue > 0 and _ks_two_sample_p(c, fitted) < pvalue:
+            continue
+        if rsq > min_r_squared and rsq > best_r2:
+            best_r2, best_deg, best_coef, best_fit = rsq, deg, coef, fitted
+
+    if best_deg == -1:
+        return {'polynomial_degree': -1}
+
+    out = {'polynomial_degree': best_deg,
+           'mean_value': float(np.mean(best_fit))}
+    primary = float(best_fit[0])
+    out['ramification_index_fit'] = (float(np.max(best_fit)) / primary
+                                     if primary else float('nan'))
+    nn = len(best_fit)
+    mean = float(np.mean(best_fit))
+    sd = float(np.std(best_fit, ddof=1)) if nn > 1 else 0.0
+    if sd > 0 and nn > 3:
+        d4 = float(np.sum((best_fit - mean) ** 4))
+        out['kurtosis_fit'] = (
+            nn * (nn + 1.0) / ((nn - 1.0) * (nn - 2.0) * (nn - 3.0))
+            * d4 / sd ** 4
+            - 3.0 * (nn - 1.0) ** 2 / ((nn - 2.0) * (nn - 3.0)))
+
+    # Maxima of the fit: roots of the derivative inside the bounds that are
+    # higher than one step either side.
+    deriv = np.polyder(best_coef)
+    try:
+        roots = np.roots(deriv)
+    except Exception:
+        roots = np.array([])
+    xs, ys = [], []
+    for root in roots:
+        x = float(np.real(root))
+        if x < lower or x > upper:
+            continue
+        y = float(np.polyval(best_coef, x))
+        if (y > float(np.polyval(best_coef, x - step))
+                and y > float(np.polyval(best_coef, x + step))):
+            xs.append(x)
+            ys.append(y)
+    out['critical_value'] = float(np.mean(ys)) if ys else float('nan')
+    out['critical_radius'] = float(np.mean(xs)) if xs else float('nan')
     return out
