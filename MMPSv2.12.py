@@ -6495,10 +6495,7 @@ class MicrogliaAnalysisGUI(QMainWindow):
         log_group.setLayout(log_layout)
         layout.addWidget(log_group)
 
-        # Legend button
-        legend_btn = QPushButton("Legend")
-        legend_btn.clicked.connect(self.show_legend)
-        layout.addWidget(legend_btn)
+
 
         layout.addStretch()
         scroll.setWidget(panel)
@@ -6581,12 +6578,14 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.pixel_picker_btn.setCheckable(True)
         display_btn_layout.addWidget(self.pixel_picker_btn)
 
-        # Help button
-        help_btn = QPushButton("?")
-        help_btn.setFixedWidth(35)
-        help_btn.clicked.connect(self.show_shortcut_help)
-        help_btn.setToolTip("Show keyboard shortcuts for current mode")
-        display_btn_layout.addWidget(help_btn)
+        # Legend sits with the view controls rather than under the log,
+        # which is where you look when you want it. It replaces the separate
+        # "?" button: that held the shortcuts for the current mode only.
+        self.legend_btn = QPushButton("Legend (?)")
+        self.legend_btn.clicked.connect(self.show_legend)
+        self.legend_btn.setToolTip(
+            "Status colours and every keyboard shortcut")
+        display_btn_layout.addWidget(self.legend_btn)
 
         layout.addLayout(display_btn_layout)
 
@@ -9331,89 +9330,6 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
 
     def log(self, message):
         self.log_text.append(str(message))
-
-    # ========================================================================
-    # KEYBOARD SHORTCUT HELP
-    # ========================================================================
-
-    def show_shortcut_help(self):
-        """Show context-sensitive keyboard shortcuts overlay"""
-        mode = "General"
-        if self.mask_qa_active:
-            mode = "Mask QA"
-        elif hasattr(self, 'processed_label') and self.processed_label.polygon_mode:
-            mode = "Soma Outlining"
-        elif hasattr(self, 'processed_label') and self.processed_label.soma_mode:
-            mode = "Soma Picking"
-
-        html = "<h3>Keyboard Shortcuts</h3>"
-        html += f"<p><b>Current mode: {mode}</b></p>"
-        html += "<table cellpadding='4' style='border-collapse: collapse;'>"
-
-        # Always-available shortcuts
-        html += "<tr><td colspan='2' style='border-bottom: 1px solid #ccc;'><b>Always Available</b></td></tr>"
-        always = [
-            ("?", "Show this help"),
-            ("C", "Toggle color / grayscale"),
-            ("O", "Show the Original tab"),
-            ("U", "Reset zoom"),
-            ("Z + Left-click", "Zoom in"),
-            ("Z + Right-click", "Zoom out"),
-            ("M", "Toggle measure tool"),
-            ("I", "Toggle pixel intensity picker"),
-        ]
-        for key, desc in always:
-            html += f"<tr><td><code>{key}</code></td><td>{desc}</td></tr>"
-
-        if mode == "Soma Picking":
-            html += "<tr><td colspan='2' style='border-bottom: 1px solid #ccc;'><b>Soma Picking</b></td></tr>"
-            shortcuts = [
-                ("Left-click", "Place soma / drag existing centroid"),
-                ("Backspace", "Remove last soma"),
-                ("Enter", "Done with current image"),
-                ("Escape", "Cancel soma picking"),
-            ]
-            for key, desc in shortcuts:
-                html += f"<tr><td><code>{key}</code></td><td>{desc}</td></tr>"
-
-        elif mode == "Soma Outlining":
-            html += "<tr><td colspan='2' style='border-bottom: 1px solid #ccc;'><b>Soma Outlining</b></td></tr>"
-            shortcuts = [
-                ("Left-click", "Place outline point"),
-                ("Shift+Left-click", "Drag existing point"),
-                ("Right-click", "Finish outline"),
-                ("Double-click", "Finish outline"),
-                ("Backspace", "Remove last point"),
-                ("Escape", "Restart current outline"),
-                ("Enter", "Accept outline"),
-            ]
-            for key, desc in shortcuts:
-                html += f"<tr><td><code>{key}</code></td><td>{desc}</td></tr>"
-
-        elif mode == "Mask QA":
-            html += "<tr><td colspan='2' style='border-bottom: 1px solid #ccc;'><b>Mask QA Review</b></td></tr>"
-            shortcuts = [
-                ("A", "Approve current mask"),
-                ("R", "Reject current mask"),
-                ("B", "Undo last QA decision"),
-                ("Left arrow", "Previous mask"),
-                ("Right arrow", "Next mask"),
-            ]
-            for key, desc in shortcuts:
-                html += f"<tr><td><code>{key}</code></td><td>{desc}</td></tr>"
-
-        html += "</table>"
-
-        dialog = QMessageBox(self)
-        dialog.setWindowTitle("Keyboard Shortcuts")
-        dialog.setIcon(QMessageBox.Information)
-        dialog.setText(html)
-        dialog.setTextFormat(Qt.RichText)
-        dialog.exec_()
-
-    # ========================================================================
-    # MEASUREMENT TOOL
-    # ========================================================================
 
     def _on_opacity_changed(self, value):
         """Update mask overlay opacity on all labels"""
@@ -12535,8 +12451,10 @@ if __name__ == '__main__':
                     'analyzed': ('#00B400', '✅'),
                 }
                 color_hex, icon = status_colors.get(status, ('#808080', '⚪'))
-                check_icon = "☑" if img_session.get('selected') else "☐"
-                item = QListWidgetItem(f"{check_icon} {icon} {img_name} [{status}]")
+                # No tick glyph in the text: the row already has a real
+                # checkbox, and two ticks side by side read as two separate
+                # settings when only one of them can be clicked.
+                item = QListWidgetItem(f"{icon} {img_name} [{status}]")
                 item.setData(Qt.UserRole, img_name)
                 item.setCheckState(Qt.Checked if img_session.get('selected') else Qt.Unchecked)
                 item.setForeground(QBrush(QColor(color_hex)))
@@ -13119,28 +13037,126 @@ if __name__ == '__main__':
 
         QMessageBox.information(self, "Import Complete", summary)
 
+    # Every shortcut in MMPS, in one table. Kept as data rather than built
+    # into a string so the legend and anything else that needs them stay in
+    # step; they used to live only inside the help dialog's HTML.
+    SHORTCUTS = (
+        ("Anywhere", (
+            ("C", "Colour / greyscale"),
+            ("O", "Show the Original tab"),
+            ("Z + Left-click", "Zoom in"),
+            ("Z + Right-click", "Zoom out"),
+            ("U", "Reset zoom"),
+            ("M", "Measure tool"),
+            ("I", "Pixel intensity picker"),
+        )),
+        ("Picking somas", (
+            ("Left-click", "Place a soma, or drag an existing one"),
+            ("Backspace", "Remove the last soma"),
+            ("Enter", "Done with this image"),
+            ("Escape", "Cancel picking"),
+        )),
+        ("Outlining somas", (
+            ("Left-click", "Place an outline point"),
+            ("Shift + Left-click", "Drag an existing point"),
+            ("Right-click", "Finish the outline"),
+            ("Double-click", "Finish the outline"),
+            ("Backspace", "Remove the last point"),
+            ("Escape", "Start this outline again"),
+            ("Enter", "Accept the outline"),
+        )),
+        ("Reviewing masks", (
+            ("A", "Approve this mask"),
+            ("R", "Reject this mask"),
+            ("B", "Undo the last decision"),
+            ("Left / Right arrow", "Previous / next mask"),
+            ("Double-click", "Accept this size (grid view)"),
+            ("Right-click", "Reject this size and larger (grid view)"),
+        )),
+    )
+
+    STATUS_LEGEND = (
+        ("#808080", "\u26aa", "Loaded", "Images are open"),
+        ("#009600", "\U0001f7e2", "Processed", "Background removed"),
+        ("#0064C8", "\U0001f535", "Somas picked", "Cell centres marked"),
+        ("#C89600", "\U0001f7e1", "Somas outlined", "Cell bodies outlined"),
+        ("#FF8C00", "\U0001f7e0", "Masks generated", "Masks made at each size"),
+        ("#800080", "\U0001f7e3", "Masks reviewed", "Sizes approved or rejected"),
+        ("#00B400", "\u2705", "Analysed", "Measurements written"),
+    )
+
     def show_legend(self):
-        """Display a popup dialog with the workflow status legend"""
-        dialog = QMessageBox(self)
-        dialog.setWindowTitle("Workflow Status Legend")
-        dialog.setIcon(QMessageBox.Information)
+        """Colour code and every keyboard shortcut, in one window.
 
-        legend_text = """
-<h3>Workflow Status Colors:</h3>
-<p style='line-height: 1.8;'>
-<span style='color: #808080;'><b>⚪ Image(s) Loaded</b></span> - Images have been loaded into the application<br>
-<span style='color: #009600;'><b>🟢 Image(s) Processed</b></span> - Background removal completed<br>
-<span style='color: #0064C8;'><b>🔵 Somas Selected</b></span> - Soma centers have been marked<br>
-<span style='color: #C89600;'><b>🟡 Somas Outlined</b></span> - Soma boundaries have been outlined<br>
-<span style='color: #FF8C00;'><b>🟠 Masks Generated</b></span> - Cell masks have been generated<br>
-<span style='color: #800080;'><b>🟣 Masks QA'ed</b></span> - Quality assurance review completed<br>
-<span style='color: #00B400;'><b>✅ Mask Characteristics Processed</b></span> - Morphological analysis complete
-</p>
+        These were two separate buttons, a Legend holding the colours and a
+        "?" holding the shortcuts for whichever mode happened to be active.
+        Splitting them meant the shortcut you wanted was usually the one for
+        a mode you were not in yet.
+
+        Laid out in two columns inside a scroll area rather than as a message
+        box: everything in one column came to 1500 pixels tall, which is more
+        than most screens have.
         """
+        from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout,
+                                     QScrollArea, QWidget, QLabel,
+                                     QDialogButtonBox)
 
-        dialog.setText(legend_text)
-        dialog.setTextFormat(Qt.RichText)
-        dialog.exec_()
+        def _table(rows):
+            out = ["<table cellpadding='3' style='border-collapse:collapse;'>"]
+            out += rows
+            out.append("</table>")
+            return "".join(out)
+
+        colours = _table([
+            f"<tr><td style='color:{c};white-space:nowrap;'><b>{i} {n}</b>"
+            f"</td><td>&nbsp;{meaning}</td></tr>"
+            for c, i, n, meaning in self.STATUS_LEGEND])
+
+        def _keys(sections):
+            rows = []
+            for section, keys in sections:
+                rows.append("<tr><td colspan='2' style='padding-top:8px;'>"
+                            f"<b>{section}</b></td></tr>")
+                rows += [f"<tr><td style='white-space:nowrap;'><code>{k}</code>"
+                         f"</td><td>&nbsp;{d}</td></tr>" for k, d in keys]
+            return _table(rows)
+
+        half = (len(self.SHORTCUTS) + 1) // 2
+        left = ("<h3>Status colours</h3>" + colours
+                + "<h3>Keyboard shortcuts</h3>" + _keys(self.SHORTCUTS[:half]))
+        right = "<h3>&nbsp;</h3>" + _keys(self.SHORTCUTS[half:])
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Legend and shortcuts")
+        outer = QVBoxLayout(dlg)
+
+        body = QWidget()
+        cols = QHBoxLayout(body)
+        cols.setSpacing(24)
+        for html in (left, right):
+            lab = QLabel(html)
+            lab.setTextFormat(Qt.RichText)
+            lab.setAlignment(Qt.AlignTop)
+            lab.setWordWrap(True)
+            cols.addWidget(lab, 1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(body)
+        outer.addWidget(scroll)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dlg.reject)
+        buttons.accepted.connect(dlg.accept)
+        outer.addWidget(buttons)
+
+        dlg.resize(820, 600)
+        _fit_dialog_to_screen(dlg, outer)
+        dlg.exec_()
+
+    def show_shortcut_help(self):
+        """Kept so the ? key still works; the legend holds the shortcuts."""
+        self.show_legend()
 
     def _detect_channel_count(self, default=3):
         """Best guess at how many channels the loaded images have.
@@ -14528,7 +14544,6 @@ if __name__ == '__main__':
         for i in range(self.file_list.count()):
             item = self.file_list.item(i)
             if item.data(Qt.UserRole) == img_name:
-                check_mark = "☑" if self.images[img_name]['selected'] else "☐"
                 status = self.images[img_name]['status']
 
                 status_icons = {
@@ -14542,7 +14557,7 @@ if __name__ == '__main__':
                 }
 
                 status_icon = status_icons.get(status, '⚪')
-                item.setText(f"{check_mark} {status_icon} {img_name} [{status}]")
+                item.setText(f"{status_icon} {img_name} [{status}]")
 
                 # Color code the item based on status
                 from PyQt5.QtGui import QColor, QBrush
