@@ -142,6 +142,32 @@ def dump_cell(cell, soma, row, pixel_size, step, combos):
              _fmt(row.get('max_intersections')),
              _fmt(row.get('intersecting_radii')),
              _fmt(row.get('enclosing_radius'))))
+    # Where the two profiles part company, if they part at the end.
+    snt_enc = as_float(row.get('enclosing_radius'))
+    radii, counts, _s, _a = sholl_port.profile(
+        cell, soma, pixel_size, step, how='midpoint', group='8')
+    st = sholl_port.linear_stats(radii, counts)
+    if st and snt_enc is not None and snt_enc == snt_enc:
+        nz = np.nonzero(counts)[0]
+        if len(nz):
+            print("\n  tail of the profile (midpoint/8):")
+            tol = (step if step > 0 else pixel_size) * 0.5
+            for i in nz[-8:]:
+                flag = "" if radii[i] <= snt_enc + tol else "   <-- past SNT"
+                print("      r %8.4f   count %3d%s"
+                      % (radii[i], counts[i], flag))
+            keep = radii <= snt_enc + tol
+            tr = sholl_port.linear_stats(radii[keep], counts[keep])
+            print("\n  if the profile stopped at SNT's enclosing radius:")
+            print("      sum %.0f   radii>0 %d   enclosing %.4f"
+                  % (tr.get('sum_of_intersections', 0),
+                     tr.get('intersecting_radii', 0),
+                     tr.get('enclosing_radius', 0)))
+            print("      SNT: sum %s   radii>0 %s   enclosing %s"
+                  % (_fmt(row.get('sum_of_intersections')),
+                     _fmt(row.get('intersecting_radii')),
+                     _fmt(row.get('enclosing_radius'))))
+
     print()
     print("  Read it this way: if SNT's enclosing radius is close to ours "
           "but its\n  radii>0 is far smaller, its circles are spaced wider "
@@ -207,6 +233,7 @@ def main():
     # combo -> [cells, exact, worst relative difference]
     score = {c: [0, 0, 0.0] for c in combos}
     per_col = {c: {} for c in combos}
+    overshoot = []
     loaded = 0
 
     for row in rows:
@@ -231,6 +258,16 @@ def main():
 
         if a.cell:
             dump_cell(cell, soma, row, a.pixel_size, a.step, combos)
+
+        snt_enc = as_float(row.get('enclosing_radius'))
+        if snt_enc is not None and snt_enc == snt_enc:
+            r0, c0, _x, _y = sholl_port.profile(
+                cell, soma, a.pixel_size, a.step, how='midpoint', group='8')
+            s0 = sholl_port.linear_stats(r0, c0)
+            if s0:
+                eff = a.step if a.step > 0 else a.pixel_size
+                overshoot.append(int(round(
+                    (s0['enclosing_radius'] - snt_enc) / eff)))
 
         for combo in combos:
             how, grp = combo
@@ -277,6 +314,20 @@ def main():
 
     best = ranked[0]
     print("\nBest combination: circle=%s, grouping=%s" % best)
+
+    if overshoot:
+        import collections
+        tally = collections.Counter(overshoot)
+        print("\nHow much further our profile runs than SNT's, in steps:")
+        for k in sorted(tally):
+            print("    %+d steps : %d cell(s)%s"
+                  % (k, tally[k], "" if k else "   (same)"))
+        if len(tally) == 1:
+            print("  The same every time, which is a rule rather than a "
+                  "coincidence.")
+        else:
+            print("  Not constant, so it is not a fixed number of extra "
+                  "circles.")
     print("\nEvery profile column under that combination:")
     print("%-28s %>8s %>10s %>14s".replace('>', '')
           % ('column', 'cells', 'exact', 'worst rel'))
