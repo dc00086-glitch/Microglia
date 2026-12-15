@@ -71,7 +71,7 @@ def end_radius(cell_mask, centre, pixel_size):
     return max(math.hypot(bx - cx, by - cy) for bx, by in corners) * pixel_size
 
 
-def snt_circumference(cx, cy, radius, h, w):
+def snt_circumference(cx, cy, radius, h, w, bounds=None):
     """The ring SNT walks, in SNT's order.
 
     Ported from ImageParser.getCircumferencePoints. It is not Bresenham:
@@ -113,9 +113,19 @@ def snt_circumference(cx, cy, radius, h, w):
         pts[r * 6 + i] = [-y + cx, x + cy]
         pts[r * 6 - i - 1] = [-y + cx, -x + cy]
 
+    # SNT does not test the image, it tests a box: minX/maxX/minY/maxY, set
+    # once from the LAST radius as xc +/- round(r_last / voxelSize), clipped
+    # to the image. The per-circle radius is round(r / voxelSize + 0.5), so
+    # the outermost circle can reach one pixel past that box, and the points
+    # that do are dropped. Testing the image instead keeps them, which is
+    # why this profile ran a step long on some cells.
+    if bounds is None:
+        min_x, max_x, min_y, max_y = 0, w - 1, 0, h - 1
+    else:
+        min_x, max_x, min_y, max_y = bounds
     out = []
     for i, (px, py) in enumerate(pts):
-        if (i + 1) % r != 0 and 0 <= px < w and 0 <= py < h:
+        if (i + 1) % r != 0 and min_x <= px <= max_x and min_y <= py <= max_y:
             out.append((px, py))
     return out
 
@@ -154,7 +164,7 @@ def is_stair(fg, x, y):
 
 
 def count_intersections(fg, cx, cy, r_px, how='snt', group='8',
-                        spike_suppression=True):
+                        spike_suppression=True, bounds=None):
     """How many separate times the cell crosses one circle.
 
     SNT groups the lit ring pixels by Chebyshev distance of one -- that is,
@@ -166,7 +176,7 @@ def count_intersections(fg, cx, cy, r_px, how='snt', group='8',
     radius = int(r_px) if isinstance(r_px, int) else int(round(r_px))
     if radius < 1:
         return 0
-    pts = snt_circumference(cx, cy, radius, h, w)
+    pts = snt_circumference(cx, cy, radius, h, w, bounds)
     lit = [(px, py) for px, py in pts if fg[py, px]]
     if not lit:
         return 0
@@ -236,9 +246,15 @@ def profile(cell_mask, soma_mask, pixel_size, step_um=0.0,
     # clamped to at least 1, so a half pixel is added before rounding even
     # when no span was asked for. Rounding the plain ratio, as this did,
     # lands a pixel short on about half the radii.
+    # The box SNT samples within, fixed by the last radius before any
+    # circle is drawn.
+    h_, w_ = fg.shape
+    max_radius = int(round(radii[-1] / pixel_size))
+    bounds = (max(cx - max_radius, 0), min(cx + max_radius, w_ - 1),
+              max(cy - max_radius, 0), min(cy + max_radius, h_ - 1))
     counts = np.array([
         count_intersections(fg, cx, cy, int(round(r / pixel_size + 0.5)),
-                            how, group, spike)
+                            how, group, spike, bounds)
         for r in radii], dtype=np.int64)
     return radii, counts, start_rad, soma_area
 
