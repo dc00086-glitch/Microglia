@@ -9662,11 +9662,49 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
 
     # --- Checklist CSV helpers for tracking progress ---
 
-    def _get_checklist_path(self, name):
-        """Get path for a checklist CSV in the output directory."""
+    TEMP_SUBDIR = "TEMP FILES"
+
+    def _temp_dir(self, create=True):
+        """The folder for files MMPS keeps for itself between steps.
+
+        Checklists, the autosave and the per-run logs are how MMPS picks up
+        where it left off; none of them is a result. Written beside the
+        results they bury the handful of CSVs that are.
+        """
         if not self.output_dir:
             return None
-        return os.path.join(self.output_dir, name)
+        d = os.path.join(self.output_dir, self.TEMP_SUBDIR)
+        if create:
+            try:
+                os.makedirs(d, exist_ok=True)
+            except OSError:
+                # A read-only or otherwise awkward output folder should not
+                # stop a run: fall back to where these used to live.
+                return self.output_dir
+        return d
+
+    def _temp_path(self, name):
+        """Where a working file lives, moving one left by an older run."""
+        d = self._temp_dir()
+        if d is None:
+            return None
+        new = os.path.join(d, name)
+        if d != self.output_dir and not os.path.exists(new):
+            # Runs before this change wrote these beside the results. Move
+            # one across the first time it is asked for, so reopening an
+            # older output folder keeps its QA progress instead of starting
+            # the review again.
+            old = os.path.join(self.output_dir, name)
+            if os.path.exists(old):
+                try:
+                    os.replace(old, new)
+                except OSError:
+                    return old
+        return new
+
+    def _get_checklist_path(self, name):
+        """Get path for a checklist CSV in the working-files folder."""
+        return self._temp_path(name)
 
     def _write_checklist(self, path, rows, header):
         """Write a checklist CSV with the given header and rows."""
@@ -12012,7 +12050,7 @@ if __name__ == '__main__':
         if not self.output_dir or not self.images:
             return
         try:
-            path = os.path.join(self.output_dir, "autosave.mmps_session")
+            path = self._temp_path("autosave.mmps_session")
             session = self._build_session_dict(session_file_path=path)
             with open(path, 'w') as f:
                 json.dump(session, f, separators=(',', ':'))
@@ -13092,39 +13130,42 @@ if __name__ == '__main__':
         "?" holding the shortcuts for whichever mode happened to be active.
         Splitting them meant the shortcut you wanted was usually the one for
         a mode you were not in yet.
-
-        Laid out in two columns inside a scroll area rather than as a message
-        box: everything in one column came to 1500 pixels tall, which is more
-        than most screens have.
         """
         from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout,
                                      QScrollArea, QWidget, QLabel,
                                      QDialogButtonBox)
 
         def _table(rows):
-            out = ["<table cellpadding='3' style='border-collapse:collapse;'>"]
-            out += rows
-            out.append("</table>")
-            return "".join(out)
+            return ("<table cellpadding='3' style='border-collapse:collapse;'>"
+                    + "".join(rows) + "</table>")
 
-        colours = _table([
-            f"<tr><td style='color:{c};white-space:nowrap;'><b>{i} {n}</b>"
-            f"</td><td>&nbsp;{meaning}</td></tr>"
-            for c, i, n, meaning in self.STATUS_LEGEND])
+        # Each block carries how many lines it occupies, so the two columns
+        # can be balanced by what is actually in them. Splitting the sections
+        # evenly by COUNT left one column half as long as the other, because
+        # the sections are not the same size and one of them also had the
+        # colour table above it.
+        blocks = [(len(self.STATUS_LEGEND) + 2,
+                   "<h3 style='margin-top:0;'>Status colours</h3>" + _table([
+                       f"<tr><td style='color:{c};white-space:nowrap;'>"
+                       f"<b>{i} {n}</b></td><td>&nbsp;{meaning}</td></tr>"
+                       for c, i, n, meaning in self.STATUS_LEGEND]))]
+        for section, keys in self.SHORTCUTS:
+            blocks.append((len(keys) + 2,
+                           f"<h3 style='margin-top:0;'>{section}</h3>" + _table(
+                               [f"<tr><td style='white-space:nowrap;'>"
+                                f"<code>{k}</code></td><td>&nbsp;{d}</td></tr>"
+                                for k, d in keys])))
 
-        def _keys(sections):
-            rows = []
-            for section, keys in sections:
-                rows.append("<tr><td colspan='2' style='padding-top:8px;'>"
-                            f"<b>{section}</b></td></tr>")
-                rows += [f"<tr><td style='white-space:nowrap;'><code>{k}</code>"
-                         f"</td><td>&nbsp;{d}</td></tr>" for k, d in keys]
-            return _table(rows)
-
-        half = (len(self.SHORTCUTS) + 1) // 2
-        left = ("<h3>Status colours</h3>" + colours
-                + "<h3>Keyboard shortcuts</h3>" + _keys(self.SHORTCUTS[:half]))
-        right = "<h3>&nbsp;</h3>" + _keys(self.SHORTCUTS[half:])
+        total = sum(w for w, _ in blocks)
+        left, right, run = [], [], 0
+        for w, html in blocks:
+            # Put the block wherever it leaves the two columns closest in
+            # length, rather than filling the first one to a fixed share.
+            if left and abs((run + w) - (total - run - w)) > abs(run - (total - run)):
+                right.append(html)
+            else:
+                left.append(html)
+                run += w
 
         dlg = QDialog(self)
         dlg.setWindowTitle("Legend and shortcuts")
@@ -13132,16 +13173,19 @@ if __name__ == '__main__':
 
         body = QWidget()
         cols = QHBoxLayout(body)
-        cols.setSpacing(24)
-        for html in (left, right):
-            lab = QLabel(html)
+        cols.setContentsMargins(4, 4, 4, 4)
+        cols.setSpacing(28)
+        for column in (left, right):
+            lab = QLabel("".join(column))
             lab.setTextFormat(Qt.RichText)
             lab.setAlignment(Qt.AlignTop)
             lab.setWordWrap(True)
             cols.addWidget(lab, 1)
+        cols.addStretch(0)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
         scroll.setWidget(body)
         outer.addWidget(scroll)
 
@@ -13150,7 +13194,11 @@ if __name__ == '__main__':
         buttons.accepted.connect(dlg.accept)
         outer.addWidget(buttons)
 
-        dlg.resize(820, 600)
+        # Size to the content rather than to a guess, so there is no empty
+        # band under the shorter column.
+        body.adjustSize()
+        dlg.resize(min(body.sizeHint().width() + 60, 900),
+                   min(body.sizeHint().height() + 70, 760))
         _fit_dialog_to_screen(dlg, outer)
         dlg.exec_()
 
@@ -17972,7 +18020,8 @@ if __name__ == '__main__':
 
             temp_cl_dir = None
             if self.output_dir:
-                temp_cl_dir = os.path.join(self.output_dir, 'TEMPMASKCHECKLIST')
+                temp_cl_dir = os.path.join(self._temp_dir(),
+                                           'TEMPMASKCHECKLIST')
                 os.makedirs(temp_cl_dir, exist_ok=True)
 
             seg_method = self.mask_segmentation_method
@@ -19503,7 +19552,7 @@ if __name__ == '__main__':
             for o in img_data.get('soma_outlines') or []:
                 soma_info[(img_name, o.get('soma_id'))] = (
                     o.get('source', ''), o.get('ml_confidence'))
-        path = os.path.join(self.output_dir, 'ml_qa_decisions.csv')
+        path = self._temp_path('ml_qa_decisions.csv')
         try:
             with open(path, 'w', newline='') as fh:
                 w = csv.writer(fh)
@@ -19580,8 +19629,9 @@ if __name__ == '__main__':
         lay.addWidget(QLabel(
             "<span style='color:gray'>These rates are for sizing only, on "
             "images the model was not trained on. They do not include the "
-            "outlining step. Each run writes ml_qa_decisions.csv if you want "
-            "to check them against your own data.</span>"))
+            "outlining step. Each run writes ml_qa_decisions.csv into the "
+            "TEMP FILES folder if you want to check them against your own "
+            "data.</span>"))
 
         for w in (extra_widgets or []):
             lay.addWidget(w)
