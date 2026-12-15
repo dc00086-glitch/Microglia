@@ -15303,52 +15303,6 @@ if __name__ == '__main__':
         layout.addLayout(settings_layout)
 
         # DAPI settings
-        layout.addWidget(QLabel("<b>DAPI-Seeded settings:</b>"))
-        dapi_settings = QFormLayout()
-
-        # Detect available channels
-        n_ch = 3
-        sample_img = None
-        for iname, idata in self.images.items():
-            if 'color_image' in idata and idata['color_image'] is not None:
-                n_ch = min(idata['color_image'].shape[2], 3) if idata['color_image'].ndim == 3 else 1
-                break
-
-        dapi_ch_combo = QComboBox()
-        for i in range(n_ch):
-            ch_name = self.channel_names.get(i, '')
-            label_str = f"Channel {i + 1}"
-            if ch_name:
-                label_str += f" ({ch_name})"
-            dapi_ch_combo.addItem(label_str, i)
-        dapi_ch_combo.setCurrentIndex(min(2, n_ch - 1))
-        dapi_settings.addRow("DAPI channel:", dapi_ch_combo)
-
-        signal_ch_combo = QComboBox()
-        for i in range(n_ch):
-            ch_name = self.channel_names.get(i, '')
-            label_str = f"Channel {i + 1}"
-            if ch_name:
-                label_str += f" ({ch_name})"
-            signal_ch_combo.addItem(label_str, i)
-        signal_ch_combo.setCurrentIndex(0)
-        dapi_settings.addRow("Signal channel (Iba1):", signal_ch_combo)
-
-        dapi_intensity_spin = QSpinBox()
-        dapi_intensity_spin.setRange(5, 80)
-        dapi_intensity_spin.setValue(30)
-        dapi_intensity_spin.setSuffix("%")
-        dapi_intensity_spin.setToolTip("Stop growing when signal drops below this % of soma peak intensity")
-        dapi_settings.addRow("Growth intensity floor:", dapi_intensity_spin)
-
-        dapi_max_area_spin = QSpinBox()
-        dapi_max_area_spin.setRange(50, 2000)
-        dapi_max_area_spin.setValue(400)
-        dapi_max_area_spin.setSuffix(" µm²")
-        dapi_max_area_spin.setToolTip("Maximum soma area to prevent growth into processes")
-        dapi_settings.addRow("Max soma area:", dapi_max_area_spin)
-
-        layout.addLayout(dapi_settings)
 
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(lambda: dialog.done(0))
@@ -15372,10 +15326,6 @@ if __name__ == '__main__':
             self.auto_outline_method.setCurrentIndex(0)
         self._auto_outline_sensitivity_value = sens_spin.value()
         self.soma_max_radius_um = radius_spin.value()
-        self._dapi_channel = dapi_ch_combo.currentData()
-        self._signal_channel = signal_ch_combo.currentData()
-        self._dapi_intensity_floor = dapi_intensity_spin.value()
-        self._dapi_max_soma_area = dapi_max_area_spin.value()
 
         self.batch_mode = True
         self.polygon_points = []
@@ -15423,6 +15373,8 @@ if __name__ == '__main__':
             self._start_manual_outlining()
         elif result == 3:
             # DAPI-seeded mode — generate outlines, then review
+            if not self._dapi_settings_dialog():
+                return
             self._run_dapi_seeded_outlining()
         elif result == 4:
             # Trained model — same batch path, with the confidence policy
@@ -15512,6 +15464,235 @@ if __name__ == '__main__':
                 needs_review.append((qi, c))
         return done, auto_ok, needs_review
 
+    # The two sliders are percentages because that is what they mean to the
+    # person moving them. The model works in a probability cut and a
+    # confidence score; neither is a thing anyone has an intuition for, and
+    # the old dialog put both on screen as bare decimals with a paragraph
+    # explaining each.
+    SIZE_STEPS = (-0.15, -0.10, -0.05, 0.0, 0.05, 0.10, 0.15)
+
+    def _dapi_settings_dialog(self):
+        """Settings for DAPI-seeded outlining, asked when that mode is picked.
+
+        These used to sit in the method-choosing dialog, visible whichever
+        method you were about to choose, so most of what was on screen did
+        not apply to what you were doing.
+        """
+        from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QFormLayout,
+                                     QComboBox, QSpinBox, QDialogButtonBox,
+                                     QGroupBox, QLabel)
+
+        n_ch = 3
+        for _iname, idata in self.images.items():
+            ci = idata.get('color_image')
+            if ci is not None:
+                n_ch = min(ci.shape[2], 3) if ci.ndim == 3 else 1
+                break
+
+        def _channel_box(default):
+            cb = QComboBox()
+            for i in range(n_ch):
+                nm = self.channel_names.get(i, '')
+                cb.addItem("Channel %d%s" % (i + 1, " (%s)" % nm if nm else ''),
+                           i)
+            cb.setCurrentIndex(min(default, n_ch - 1))
+            return cb
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Advanced Settings")
+        outer = QVBoxLayout(dlg)
+        outer.addWidget(QLabel(
+            "<b>Grow each soma outward from its nucleus.</b>"))
+
+        g1 = QGroupBox("Stains")
+        f1 = QFormLayout(g1)
+        dapi_cb = _channel_box(2)
+        dapi_cb.setAccessibleName("Nuclear channel")
+        dapi_cb.setToolTip("The channel your nuclear stain is in.")
+        f1.addRow("Nucleus:", dapi_cb)
+        sig_cb = _channel_box(0)
+        sig_cb.setAccessibleName("Cell channel")
+        sig_cb.setToolTip("The channel your cells are stained in.")
+        f1.addRow("Cell body:", sig_cb)
+        outer.addWidget(g1)
+
+        g2 = QGroupBox("Growth")
+        f2 = QFormLayout(g2)
+        floor = QSpinBox()
+        floor.setRange(5, 80)
+        floor.setValue(int(getattr(self, '_dapi_intensity_floor', 30)))
+        floor.setSuffix("%")
+        floor.setAccessibleName("Growth stops below")
+        floor.setToolTip("Growth stops where the stain falls below this "
+                         "share of the soma's brightest point.\n"
+                         "Lower takes in more; too low runs into processes.")
+        f2.addRow("Stop growing below:", floor)
+        cap = QSpinBox()
+        cap.setRange(50, 2000)
+        cap.setSingleStep(25)
+        cap.setValue(int(getattr(self, '_dapi_max_soma_area', 400)))
+        cap.setSuffix(" µm²")
+        cap.setAccessibleName("Largest soma")
+        cap.setToolTip("No soma is grown past this area, which stops one "
+                       "running out along a process.")
+        f2.addRow("Largest soma:", cap)
+        outer.addWidget(g2)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok
+                                   | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        outer.addWidget(buttons)
+        dlg.setMinimumWidth(400)
+        _fit_dialog_to_screen(dlg, outer)
+        if dlg.exec_() != QDialog.Accepted:
+            return False
+        self._dapi_channel = dapi_cb.currentData()
+        self._signal_channel = sig_cb.currentData()
+        self._dapi_intensity_floor = floor.value()
+        self._dapi_max_soma_area = cap.value()
+        return True
+
+    def _automatic_settings_dialog(self, ml):
+        """Settings for automatic outlining.
+
+        Returns None if cancelled, else (True, threshold) where the
+        threshold is the confidence to accept above, or None to review
+        every outline.
+        """
+        from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout,
+                                     QFormLayout, QSlider, QCheckBox,
+                                     QDialogButtonBox, QGroupBox, QLabel,
+                                     QPushButton)
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Advanced Settings")
+        outer = QVBoxLayout(dlg)
+
+        head = QLabel("<b>Outline the remaining somas automatically.</b>")
+        outer.addWidget(head)
+
+        # --- soma size ---------------------------------------------------
+        g1 = QGroupBox("Soma size adjustment")
+        f1 = QVBoxLayout(g1)
+        size_slider = QSlider(Qt.Horizontal)
+        size_slider.setRange(0, len(self.SIZE_STEPS) - 1)
+        cur = float(getattr(ml, 'size_bias', 0.0))
+        size_slider.setValue(min(range(len(self.SIZE_STEPS)),
+                                 key=lambda i: abs(self.SIZE_STEPS[i] - cur)))
+        size_slider.setTickPosition(QSlider.TicksBelow)
+        size_slider.setTickInterval(1)
+        size_slider.setAccessibleName("Soma size adjustment")
+        size_slider.setToolTip(
+            "Makes every outline tighter or looser around the soma.")
+        f1.addWidget(size_slider)
+        ends = QHBoxLayout()
+        _lo = QLabel("Tighter")
+        _hi = QLabel("Looser")
+        _mid = QLabel("")
+        _mid.setAlignment(Qt.AlignCenter)
+        for w in (_lo, _mid, _hi):
+            w.setStyleSheet("color: gray;")
+        ends.addWidget(_lo)
+        ends.addWidget(_mid, 1)
+        ends.addWidget(_hi)
+        f1.addLayout(ends)
+        outer.addWidget(g1)
+
+        def _size_note():
+            b = self.SIZE_STEPS[size_slider.value()]
+            if abs(b) < 1e-9:
+                _mid.setText("standard")
+            else:
+                _mid.setText("%+d%% area" % round(b / 0.05 * 7))
+        size_slider.valueChanged.connect(lambda _: _size_note())
+        _size_note()
+
+        # --- how much to accept unreviewed --------------------------------
+        g2 = QGroupBox("Accept without review")
+        f2 = QVBoxLayout(g2)
+        conf_slider = QSlider(Qt.Horizontal)
+        conf_slider.setRange(50, 99)
+        conf_slider.setValue(int(round(
+            float(getattr(self, '_ml_accept_conf', 0.80)) * 100)))
+        conf_slider.setAccessibleName("Accept without review above")
+        conf_slider.setToolTip(
+            "Outlines the model is at least this sure of are kept without "
+            "being shown to you.")
+        f2.addWidget(conf_slider)
+        conf_note = QLabel("")
+        conf_note.setStyleSheet("color: gray;")
+        f2.addWidget(conf_note)
+        outer.addWidget(g2)
+
+        def _conf_note():
+            v = conf_slider.value() / 100.0
+            # Say what this setting will do here, in cells, rather than
+            # listing every level the model was measured at.
+            best = None
+            for key, d in sorted((ml.conf_cal or {}).items()):
+                t = (d or {}).get('threshold')
+                if t is None:
+                    continue
+                if best is None or abs(t - v) < abs(best[0] - v):
+                    best = (t, d)
+            if best:
+                _t, d = best
+                conf_note.setText(
+                    "at least %d%% sure  ·  around %d%% of cells accepted, "
+                    "%d%% of those good"
+                    % (conf_slider.value(),
+                       round(100 * d.get('covers', 0)),
+                       round(100 * d.get('purity', 0))))
+            else:
+                conf_note.setText("at least %d%% sure" % conf_slider.value())
+        conf_slider.valueChanged.connect(lambda _: _conf_note())
+        _conf_note()
+
+        order_box = QCheckBox("Show the least certain outlines first")
+        order_box.setChecked(bool(getattr(self, '_ml_confidence_order', False)))
+        order_box.setToolTip(
+            "Off: review image by image, in the usual order.")
+        outer.addWidget(order_box)
+
+        outer.addWidget(QLabel(
+            "<span style='color:gray'>You can revisit any outline "
+            "afterwards.</span>"))
+
+        buttons = QDialogButtonBox()
+        b_auto = QPushButton("Accept confident, review the rest")
+        b_all = QPushButton("Review every outline")
+        b_cancel = QPushButton("Cancel")
+        buttons.addButton(b_auto, QDialogButtonBox.AcceptRole)
+        buttons.addButton(b_all, QDialogButtonBox.ActionRole)
+        buttons.addButton(b_cancel, QDialogButtonBox.RejectRole)
+        b_auto.clicked.connect(lambda: dlg.done(1))
+        b_all.clicked.connect(lambda: dlg.done(2))
+        b_cancel.clicked.connect(lambda: dlg.done(0))
+        outer.addWidget(buttons)
+
+        def _sync(on):
+            g2.setEnabled(on)
+            order_box.setEnabled(True)
+        _sync(True)
+
+        dlg.setMinimumWidth(430)
+        _fit_dialog_to_screen(dlg, outer)
+        res = dlg.exec_()
+        if res == 0:
+            return None
+
+        self._ml_confidence_order = bool(order_box.isChecked())
+        self._ml_accept_conf = conf_slider.value() / 100.0
+        ml.size_bias = float(self.SIZE_STEPS[size_slider.value()])
+        if ml.size_bias:
+            self.log("Soma size adjustment %+d%%"
+                     % round(ml.size_bias / 0.05 * 7))
+        # A tuple, not a bare value: "review every outline" and "cancel"
+        # both have to be expressible, and the threshold for the first of
+        # them is None, which is also what cancel would have returned.
+        return (True, self._ml_accept_conf) if res == 1 else (True, None)
+
     def _run_ml_outline_all(self):
         """Outline every queued soma with the trained model, then review.
 
@@ -15529,125 +15710,10 @@ if __name__ == '__main__':
                                 "No trained model is available.")
             return
 
-        from PyQt5.QtWidgets import QDoubleSpinBox
-        cal = (ml.conf_cal or {}).get('top50') or {}
-        box = QMessageBox(self)
-        box.setWindowTitle("Automatic Outlining")
-        box.setText(
-            "Outline with the trained model?\n\n"
-            "Each outline gets a confidence score from 0 to 1. Outlines "
-            "above the level you set are kept automatically; the rest are "
-            "queued for you to review, already drawn.\n\n"
-            "You can go back over any outline afterwards either way.")
-        box.addButton("Review all outlines", QMessageBox.AcceptRole)
-        box.addButton("Auto-accept confident, review the rest",
-                      QMessageBox.YesRole)
-        box.addButton("Cancel", QMessageBox.RejectRole)
-
-        # The level to accept at, set here rather than taken from the model.
-        # The calibrated value is one defensible choice among several, and
-        # which one is right depends on how much reviewing is worth avoiding
-        # on a given run -- which is not something the training data knows.
-        conf_spin = QDoubleSpinBox()
-        conf_spin.setRange(0.0, 1.0)
-        conf_spin.setSingleStep(0.05)
-        conf_spin.setDecimals(2)
-        conf_spin.setValue(float(getattr(self, '_ml_accept_conf', 0.80)))
-        conf_spin.setPrefix("Auto-accept above  ")
-        conf_spin.setToolTip(
-            "Outlines scoring at or above this are kept unreviewed.\n"
-            "Higher accepts fewer and is safer; lower accepts more.\n"
-            "Only used by the auto-accept button.")
-        conf_note = QLabel("")
-
-        def _conf_note():
-            v = conf_spin.value()
-            bits = []
-            for key in sorted(k for k in (ml.conf_cal or {})
-                              if k.startswith('top')):
-                d = (ml.conf_cal or {}).get(key) or {}
-                t = d.get('threshold')
-                if t is None:
-                    continue
-                bits.append(f"{t:.2f} accepted {100 * d.get('covers', 0):.0f}% "
-                            f"of cells, {100 * d.get('purity', 0):.0f}% good")
-            conf_note.setText(
-                "<i>" + ("measured: " + "; ".join(bits) if bits
-                         else "this model carries no measured levels to "
-                              "compare against")
-                + "</i>")
-        conf_spin.valueChanged.connect(lambda _: _conf_note())
-        _conf_note()
-
-        # Review order. Confidence order puts the model's worst work first,
-        # which is efficient but jumps between images; going through the queue
-        # keeps each image together and matches every other review in MMPS.
-        from PyQt5.QtWidgets import QCheckBox
-        order_box = QCheckBox("Review least-confident first (otherwise image "
-                              "and soma order)")
-        order_box.setChecked(bool(getattr(self, '_ml_confidence_order', False)))
-        order_box.setToolTip(
-            "Off: review in the usual queue order, image by image.\n"
-            "On: the least confident outlines come first, so the cells needing "
-            "the most attention are seen while you are freshest.")
-        try:
-            box.layout().addWidget(order_box, 3, 2)
-        except Exception:
-            pass
-
-        # Outline size dial. Held-out area ratio at the calibrated cut is about
-        # 1.1x, so if outlines look small on your images something differs from
-        # validation -- but this lets you correct it now rather than retrain.
-        from PyQt5.QtWidgets import QDoubleSpinBox
-        size_spin = QDoubleSpinBox()
-        size_spin.setRange(-0.30, 0.30)
-        size_spin.setSingleStep(0.05)
-        size_spin.setDecimals(2)
-        size_spin.setValue(getattr(ml, 'size_bias', 0.0))
-        size_spin.setPrefix("Outline size  ")
-        size_spin.setToolTip(
-            "Makes every outline larger or smaller. 0 uses the model's own "
-            "setting.\n"
-            "Each 0.05 is roughly 6-8% of soma area.\n"
-            "Stay within +/-0.15 — beyond that outlines merge or fail.")
-        # Show what the number actually does. "+0.10" means nothing on its own;
-        # the threshold it produces is the thing being changed.
-        size_note = QLabel("")
-        def _size_note():
-            b = size_spin.value()
-            cut = min(max(ml.prob_cut - b, 0.05), 0.95)
-            if abs(b) < 1e-9:
-                size_note.setText(f"<i>threshold {cut:.2f} — as calibrated</i>")
-            else:
-                word = "larger" if b > 0 else "smaller"
-                warn = ("  <b>— beyond the tested range</b>"
-                        if abs(b) > 0.15 else "")
-                size_note.setText(
-                    f"<i>threshold {ml.prob_cut:.2f} &rarr; {cut:.2f}, "
-                    f"roughly {abs(b) / 0.05 * 7:.0f}% {word}{warn}</i>")
-        size_spin.valueChanged.connect(lambda _: _size_note())
-        _size_note()
-        try:
-            box.layout().addWidget(size_spin, 1, 2)
-            box.layout().addWidget(size_note, 2, 2)
-            box.layout().addWidget(conf_spin, 4, 2)
-            box.layout().addWidget(conf_note, 5, 2)
-        except Exception:
-            pass
-
-        box.exec_()
-        clicked = box.clickedButton()
-        label = clicked.text() if clicked else "Cancel"
-        if label == "Cancel":
+        got = self._automatic_settings_dialog(ml)
+        if got is None:
             return
-        self._ml_confidence_order = bool(order_box.isChecked())
-        self._ml_accept_conf = float(conf_spin.value())
-        ml.size_bias = float(size_spin.value())
-        if ml.size_bias:
-            self.log(f"Outline size bias {ml.size_bias:+.2f} "
-                     f"(effective cut {ml.prob_cut - ml.size_bias:.2f})")
-        ml_threshold = (float(conf_spin.value())
-                        if label.startswith("Auto-accept") else None)
+        _ok, ml_threshold = got
 
         px = self._get_pixel_size(self.current_image_name)
         _ML_DIAG.clear()
