@@ -370,10 +370,14 @@ def main():
                 dec = len(raw.split('.', 1)[1]) if '.' in raw else 0
                 d = abs(want - round(float(mine), dec))
                 rel = d / max(abs(want), 1e-12)
-                st = per_col[combo].setdefault(col, [0, 0, 0.0])
+                st = per_col[combo].setdefault(col, [0, 0, 0.0, []])
                 st[0] += 1
                 if rel <= 1e-6:
                     st[1] += 1
+                else:
+                    st[3].append((rel, row.get('mask_name')
+                                  or row.get('cell_name') or mask_file,
+                                  want, round(float(mine), dec)))
                 st[2] = max(st[2], rel)
                 if col == a.column:
                     score[combo][0] += 1
@@ -418,13 +422,33 @@ def main():
     print("\nEvery profile column under that combination:")
     print("%-28s %>8s %>10s %>14s".replace('>', '')
           % ('column', 'cells', 'exact', 'worst rel'))
+    offenders = {}
     for col in PROFILE_COLS:
         st = per_col[best].get(col)
         if not st:
             continue
-        n, ok, worst = st
+        n, ok, worst, bad = st
         print("%-28s %8d %10d %14.1e%s"
               % (col, n, ok, worst, '' if ok == n else '   <-- differs'))
+        for rel, cell, want, mine in bad:
+            offenders.setdefault(cell, []).append((col, want, mine, rel))
+
+    # Which CELLS are not exact, rather than which columns. The columns all
+    # come from one profile, so a cell that is wrong is wrong in most of
+    # them at once, and naming it says where to look next.
+    if offenders:
+        print("\ncells that do not match, worst first:")
+        for cell in sorted(offenders,
+                           key=lambda c: -max(x[3] for x in offenders[c])):
+            cols = offenders[cell]
+            print("\n  %s" % cell)
+            print("    %d of %d columns differ, worst %.1e"
+                  % (len(cols), len(PROFILE_COLS),
+                     max(x[3] for x in cols)))
+            for col, want, mine, rel in sorted(cols, key=lambda x: -x[3])[:4]:
+                print("      %-26s SNT %-12g ours %-12g" % (col, want, mine))
+        print("\n  Run --cell with one of those names for its profile, "
+              "radius by radius.")
 
     if score[best][1] == 0:
         print("\nNothing matched. The profile is being built differently "
