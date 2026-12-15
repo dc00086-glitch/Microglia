@@ -91,6 +91,72 @@ def as_float(v):
         return None
 
 
+def dump_cell(cell, soma, row, pixel_size, step, combos):
+    """One cell's profile, beside the figures SNT recorded for it.
+
+    When nothing matches in aggregate the question is WHERE it diverges:
+    the circles being drawn in the wrong places, or the crossings on them
+    being counted wrongly. The CSV does not hold the profile, but it holds
+    enough of its shape to tell those apart -- how many radii had any
+    intersection at all, how far out the last one was, and the largest
+    count at any radius.
+    """
+    centre, start_rad, soma_area = sholl_port.soma_centre_and_start(
+        soma, pixel_size)
+    end_rad = sholl_port.end_radius(cell, centre, pixel_size)
+    eff = step if step > 0 else pixel_size
+    n_radii = int((end_rad - start_rad) / eff) + 1 if eff > 0 else 0
+    print("\n%s" % ("=" * 74))
+    print("cell: %s" % (row.get('cell_name') or row.get('mask_file')
+                        or row.get('mask_name')))
+    print("%s" % ("=" * 74))
+    print("  soma  %d px, area %.3f um2, centre (%d, %d)"
+          % (int(np.asarray(soma).sum()), soma_area, centre[0], centre[1]))
+    print("  cell  %d px" % int(np.asarray(cell).sum()))
+    print("  radii %.4f to %.4f um, step %.4f -> %d circles"
+          % (start_rad, end_rad, eff, n_radii))
+    csv_soma = as_float(row.get('soma_area_um2'))
+    if csv_soma is not None and csv_soma == csv_soma:
+        raw = str(row.get('soma_area_um2', '')).strip()
+        dec = len(raw.split('.', 1)[1]) if '.' in raw else 0
+        same = abs(csv_soma - round(soma_area, dec)) <= 10 ** -dec
+        print("  soma area in the CSV: %.4f um2%s"
+              % (csv_soma, "   (agrees)" if same
+                 else "   <-- differs, so the soma mask or the pixel size "
+                      "does, before any circle is drawn"))
+    print()
+    print("  %-12s %-7s %>8s %>8s %>10s %>12s".replace('>', '')
+          % ('circle', 'group', 'sum', 'max', 'radii>0', 'enclosing'))
+    for how, grp in combos:
+        radii, counts, _s, _a = sholl_port.profile(
+            cell, soma, pixel_size, step, how=how, group=grp)
+        st = sholl_port.linear_stats(radii, counts)
+        if not st:
+            continue
+        print("  %-12s %-7s %8.0f %8.0f %10d %12.4f"
+              % (how, grp, st['sum_of_intersections'],
+                 st['max_intersections'], st['intersecting_radii'],
+                 st['enclosing_radius']))
+    print("  %-12s %-7s %8s %8s %10s %12s"
+          % ('SNT', '', _fmt(row.get('sum_of_intersections')),
+             _fmt(row.get('max_intersections')),
+             _fmt(row.get('intersecting_radii')),
+             _fmt(row.get('enclosing_radius'))))
+    print()
+    print("  Read it this way: if SNT's enclosing radius is close to ours "
+          "but its\n  radii>0 is far smaller, its circles are spaced wider "
+          "than ours. If the\n  enclosing radius itself differs, the "
+          "circles start or stop elsewhere.\n  If both match and only the "
+          "sum moves, the counting rule is the problem.")
+
+
+def _fmt(v):
+    f = as_float(v)
+    if f is None or f != f:
+        return '-'
+    return "%.4f" % f if abs(f - round(f)) > 1e-9 else "%.0f" % f
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Find the intersection-counting rule that matches SNT.")
@@ -104,6 +170,10 @@ def main():
     ap.add_argument('--limit', type=int, default=40,
                     help='cells to test. Kept small by default because every '
                          'combination is run on every cell.')
+    ap.add_argument('--cell', default=None,
+                    help='dump one cell by name: the radii this builds and '
+                         'what SNT recorded, which says whether the circles '
+                         'or the counting is wrong')
     ap.add_argument('--column', default='sum_of_intersections',
                     help='the column to rank the combinations by')
     a = ap.parse_args()
@@ -142,6 +212,9 @@ def main():
     for row in rows:
         if a.limit and loaded >= a.limit:
             break
+        if a.cell and a.cell not in (row.get('cell_name') or
+                                     row.get('mask_name') or ''):
+            continue
         mask_file = mask_name_for(row)
         mpath = os.path.join(masks_dir, mask_file)
         spath = os.path.join(somas_dir, soma_name_for(mask_file))
@@ -155,6 +228,9 @@ def main():
         if cell.ndim != 2 or soma.ndim != 2:
             continue
         loaded += 1
+
+        if a.cell:
+            dump_cell(cell, soma, row, a.pixel_size, a.step, combos)
 
         for combo in combos:
             how, grp = combo
