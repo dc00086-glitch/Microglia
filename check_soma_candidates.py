@@ -69,6 +69,46 @@ def lookup_image(base, img_idx):
     return hits[0] if len(hits) == 1 else None
 
 
+def explain_empty(root, timepoints, image_subdir):
+    """Why nothing was scanned: which of the two folders came up empty.
+
+    Picks and images are found separately and then matched, so an empty run
+    has three different causes that look identical from the outside. Saying
+    which one it was turns a guess into a one-line fix -- usually that the
+    images sit inside Output rather than beside it.
+    """
+    lines = []
+    for tp in timepoints:
+        somas_dir = os.path.join(root, tp, 'Output', 'somas')
+        img_dir = os.path.join(root, tp, image_subdir)
+        n_picks = sum(len(v) for v in picks_by_image(somas_dir).values())
+        idx = index_images(img_dir)
+        lines.append(f"  somas:  {somas_dir}")
+        lines.append(f"          {n_picks} picks"
+                     if os.path.isdir(somas_dir) else
+                     "          no such folder")
+        lines.append(f"  images: {img_dir}")
+        lines.append(f"          {len(idx)} images"
+                     if os.path.isdir(img_dir) else
+                     "          no such folder")
+        if n_picks and not idx:
+            parent = os.path.join(root, tp)
+            near = []
+            for d, _, fs in os.walk(parent):
+                if any(f.lower().endswith(('.tif', '.tiff'))
+                       and not f.startswith('._') for f in fs):
+                    rel = os.path.relpath(d, parent)
+                    if rel != os.path.join('Output', 'somas'):
+                        near.append(rel)
+            if near:
+                lines.append("")
+                lines.append("  Folders here that do hold images — pass one "
+                             "as --image-subdir:")
+                for rel in sorted(near)[:8]:
+                    lines.append(f'    --image-subdir "{rel}"')
+    return "\n".join(lines)
+
+
 def picks_by_image(somas_dir):
     """{image base: [(row, col), ...]} from the soma filenames."""
     out = {}
@@ -544,7 +584,8 @@ def main():
                 if n_img % 5 == 0:
                     print(f"    {n_img} images swept")
         if not n_img:
-            sys.exit("No images swept — check --root and the folder names.")
+            sys.exit("Nothing swept. Here is what was found where:\n\n"
+                     + explain_empty(a.root, a.timepoints, a.image_subdir))
         print(f"\n{'=' * 64}")
         print(f"Detector sweep ({a.method}) over {n_img} images, matching "
               f"within {a.tolerance_um:g} µm")
@@ -659,7 +700,8 @@ def main():
                       f"{100 * total_found / max(total_picks, 1):.1f}%")
 
     if not total_picks:
-        sys.exit("No picks found — check --root and the folder names.")
+        sys.exit("Nothing scanned. Here is what was found where:\n\n"
+                 + explain_empty(a.root, a.timepoints, a.image_subdir))
 
     print(f"\n{'=' * 60}")
     print(f"Method: {a.method}" + (f", nucleus on >= {a.min_area_um2:g} µm² "
