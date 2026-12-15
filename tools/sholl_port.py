@@ -497,33 +497,47 @@ def _polyfit(radii, counts, degree):
     """The polynomial Apache's PolynomialCurveFitter arrives at.
 
     Not a least-squares solve. SNT fits through
-    LevenbergMarquardtOptimizer, which is a port of MINPACK's lmder, from
-    a start of all zeros. scipy's least_squares(method='lm') wraps the
-    same MINPACK routine, so running it the same way -- zero start,
-    Jacobian supplied, internal column scaling, Apache's 1e-10
-    tolerances -- reproduces it.
+    LevenbergMarquardtOptimizer from a start of all zeros, and at degree
+    twenty and above over a few microns of radius that is a different
+    answer: the trust region, bounded by Apache's initialStepBoundFactor
+    of 100, never reaches the enormous coefficients an exact solve finds.
+    Fitting by decomposition picked degree 28 where SNT picked 22.
 
-    That matters because the two are not the same answer here. A direct
-    least-squares solve of the Vandermonde at degree twenty-plus over a
-    few microns of radius is wildly ill-conditioned, and finds optima
-    that MINPACK's trust region never reaches: its first step is bounded
-    by Apache's initialStepBoundFactor of 100, which keeps the fit from
-    running off to the enormous coefficients an exact solve produces.
-    Fitting by decomposition instead picked degree 28 where SNT picked
-    22, and changed every figure drawn from the fit.
+    tools/apache_lm.py is that optimizer, translated. Three details of
+    how it is called matter as much as the optimizer itself:
+
+    - the parameters run constant first, as PolynomialFunction.Parametric
+      orders them, so the jacobian columns ascend in power. The QR here
+      pivots on column norms, so the order changes which column is
+      eliminated first and therefore the answer.
+    - the residual is target minus model, which is the sign Apache's
+      evaluation uses.
+    - the fit is evaluated by Horner's method, as PolynomialFunction does,
+      not as a dot product. With coefficients this large the two disagree
+      in the last digits, and those digits are what the fourth moment
+      sees.
 
     Degree 0 is special-cased to the mean, as SNT does.
     """
     if degree == 0:
         m = float(np.mean(counts))
         return np.array([m]), np.full(len(radii), m)
-    from scipy.optimize import least_squares
-    V = np.vander(radii, degree + 1)
-    out = least_squares(lambda p: V @ p - counts, np.zeros(degree + 1),
-                        jac=lambda p: V, method='lm', x_scale='jac',
-                        xtol=1e-10, ftol=1e-10, gtol=1e-10, max_nfev=100000)
-    coef = out.x
-    return coef, np.polyval(coef, radii)
+    import apache_lm
+    V = np.vander(radii, degree + 1, increasing=True)
+    coef_asc = apache_lm.optimize(lambda q: counts - V @ q,
+                                  lambda q: V,
+                                  np.zeros(degree + 1))
+    fitted = _horner(coef_asc, radii)
+    # The rest of this module works in numpy's descending order.
+    return coef_asc[::-1].copy(), fitted
+
+
+def _horner(coef_asc, xs):
+    """Evaluate as PolynomialFunction.value does, lowest power outward."""
+    out = np.zeros_like(np.asarray(xs, dtype=np.float64))
+    for i in range(len(coef_asc) - 1, -1, -1):
+        out = out * xs + coef_asc[i]
+    return out
 
 
 def _r_squared(counts, fitted):
