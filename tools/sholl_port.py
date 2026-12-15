@@ -52,8 +52,14 @@ def soma_centre_and_start(soma_mask, pixel_size):
     if n == 0:
         return None, 0.0, 0.0
     ys, xs = np.nonzero(fg)
-    cx = int(round(float(xs.mean())))
-    cy = int(round(float(ys.mean())))
+    # ImageJ puts a pixel's centre at x + 0.5, so the centre of mass it
+    # reports -- which getSomaCentroid rounds -- is half a pixel above the
+    # mean index. Rounding the mean itself lands a pixel short whenever the
+    # fractional part is below a half, which shifts every circle and so the
+    # whole profile. On the four cells checked it was wrong for exactly the
+    # three whose profiles disagreed, and right for the one that matched.
+    cx = int(round(float(xs.mean()) + 0.5))
+    cy = int(round(float(ys.mean()) + 0.5))
     area_um2 = n * (pixel_size ** 2)
     return (cx, cy), math.sqrt(area_um2 / math.pi), area_um2
 
