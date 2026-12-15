@@ -5985,11 +5985,14 @@ class MicrogliaAnalysisGUI(QMainWindow):
         per_image_px_action = advanced_menu.addAction("Set Per-Image Pixel Size...")
         per_image_px_action.setToolTip("Override pixel size for individual images")
         per_image_px_action.triggered.connect(self._set_per_image_pixel_size)
-        self.archive_rejected_masks = True
+        # Off unless asked for. Every rejected mask was kept by default,
+        # which quietly filled rejected_masks on runs that would never
+        # retrain anything.
+        self.archive_rejected_masks = False
         keep_rejected_action = advanced_menu.addAction(
             "Keep Rejected Masks (for QA training)")
         keep_rejected_action.setCheckable(True)
-        keep_rejected_action.setChecked(True)
+        keep_rejected_action.setChecked(False)
         keep_rejected_action.setToolTip(
             "Keeps rejected masks in <output>/rejected_masks instead of "
             "deleting them.\n"
@@ -20063,7 +20066,7 @@ if __name__ == '__main__':
         mask_path = os.path.join(self.masks_dir, mask_filename)
         if os.path.exists(mask_path):
             archived = False
-            if getattr(self, 'archive_rejected_masks', True):
+            if getattr(self, 'archive_rejected_masks', False):
                 archived = self._archive_rejected_mask(
                     img_name, mask_path, mask_filename, mask_data)
             try:
