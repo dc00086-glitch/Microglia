@@ -8178,7 +8178,11 @@ if not mmps_output_dir:
     sys.exit(1)
 print("Output folder: " + mmps_output_dir)
 
-image_index = int(os.environ.get('SLURM_ARRAY_TASK_ID', '0'))
+# On a cluster each array task does one image and SLURM says which. Run by
+# hand there is no array, and doing only the first image is never what was
+# wanted -- so with no SLURM_ARRAY_TASK_ID set, work through all of them.
+_task = os.environ.get('SLURM_ARRAY_TASK_ID', '')
+image_index = int(_task) if _task != '' else None
 
 masksDir = os.path.join(mmps_output_dir, "masks")
 somasDir = os.path.join(mmps_output_dir, "somas")
@@ -8193,71 +8197,85 @@ if len(allImages) == 0:
     print("ERROR: No mask files found in: " + masksDir)
     sys.exit(1)
 
-if image_index < 0 or image_index >= len(allImages):
-    print("ERROR: image_index " + str(image_index) + " out of range (0-" + str(len(allImages) - 1) + ")")
-    sys.exit(1)
+if image_index is None:
+    todoImages = list(allImages)
+    print("No SLURM array task set: running all " + str(len(allImages))
+          + " image(s) in turn.")
+else:
+    if image_index < 0 or image_index >= len(allImages):
+        print("ERROR: image_index " + str(image_index) + " out of range (0-" + str(len(allImages) - 1) + ")")
+        sys.exit(1)
+    todoImages = [allImages[image_index]]
 
-imageName = allImages[image_index]
-
-# Collect mask files for this image only
 allMaskFiles = sorted([f for f in os.listdir(masksDir)
                        if f.endswith('_mask.tif') and not f.startswith('.')])
-maskFiles = getMasksForImage(allMaskFiles, imageName)
-
-if LARGEST_ONLY:
-    totalBefore = len(maskFiles)
-    maskFiles = filterLargestMasks(maskFiles)
-    print("Largest-only filter: " + str(totalBefore) + " -> " + str(len(maskFiles)) + " masks")
-
-imgPixelSize = getPixelSize(imageName)
-
-print("=" * 60)
-print("MMPS CLUSTER ImageJ ANALYSIS")
-print("Image " + str(image_index + 1) + "/" + str(len(allImages)) + ": " + imageName)
-print("Masks for this image: " + str(len(maskFiles)))
-print("Analyses: " + str(ANALYSES))
-if imageName in PIXEL_SIZE_MAP:
-    print("Pixel size: " + str(imgPixelSize) + " um/px (per-image override)")
-else:
-    print("Pixel size: " + str(imgPixelSize) + " um/px (global)")
-print("=" * 60)
-
-if len(maskFiles) == 0:
-    print("No masks for this image, nothing to do.")
-    sys.exit(0)
 
 # Load metadata for standard identifiers (animal_id, treatment, soma_idx)
 metadata = loadMaskMetadata(masksDir)
 
-totalStart = time.time()
+runStart = time.time()
 
-if "skeleton" in ANALYSES:
-    runSkeletonBatch(masksDir, mmps_output_dir, maskFiles, imageName, imgPixelSize, metadata)
-    print("")
+for _n, imageName in enumerate(todoImages):
+    maskFiles = getMasksForImage(allMaskFiles, imageName)
 
-if "fractal" in ANALYSES:
-    runFractalBatch(masksDir, mmps_output_dir, maskFiles, imageName, imgPixelSize, metadata)
-    print("")
+    if LARGEST_ONLY:
+        totalBefore = len(maskFiles)
+        maskFiles = filterLargestMasks(maskFiles)
+        print("Largest-only filter: " + str(totalBefore) + " -> " + str(len(maskFiles)) + " masks")
 
-if "sholl" in ANALYSES:
-    if not os.path.isdir(somasDir):
-        print("ERROR: No 'somas' folder found at: " + somasDir)
-        print("  Sholl analysis REQUIRES soma mask files.")
-        print("  Make sure you uploaded the somas/ folder from your MMPS output.")
-        print("  SKIPPING Sholl analysis.")
+    imgPixelSize = getPixelSize(imageName)
+
+    _shown = (image_index + 1) if image_index is not None else (_n + 1)
+    _of = len(allImages) if image_index is not None else len(todoImages)
+    print("=" * 60)
+    print("MMPS CLUSTER ImageJ ANALYSIS")
+    print("Image " + str(_shown) + "/" + str(_of) + ": " + imageName)
+    print("Masks for this image: " + str(len(maskFiles)))
+    print("Analyses: " + str(ANALYSES))
+    if imageName in PIXEL_SIZE_MAP:
+        print("Pixel size: " + str(imgPixelSize) + " um/px (per-image override)")
     else:
-        somaFiles = [f for f in os.listdir(somasDir) if f.endswith('_soma.tif')]
-        print("Found " + str(len(somaFiles)) + " soma files in: " + somasDir)
-        if len(somaFiles) == 0:
-            print("ERROR: somas/ folder exists but is EMPTY - no *_soma.tif files found.")
+        print("Pixel size: " + str(imgPixelSize) + " um/px (global)")
+    print("=" * 60)
+
+    if len(maskFiles) == 0:
+        print("No masks for this image, nothing to do.")
+        continue
+
+    totalStart = time.time()
+
+    if "skeleton" in ANALYSES:
+        runSkeletonBatch(masksDir, mmps_output_dir, maskFiles, imageName, imgPixelSize, metadata)
+        print("")
+
+    if "fractal" in ANALYSES:
+        runFractalBatch(masksDir, mmps_output_dir, maskFiles, imageName, imgPixelSize, metadata)
+        print("")
+
+    if "sholl" in ANALYSES:
+        if not os.path.isdir(somasDir):
+            print("ERROR: No 'somas' folder found at: " + somasDir)
+            print("  Sholl analysis REQUIRES soma mask files.")
+            print("  Make sure you uploaded the somas/ folder from your MMPS output.")
             print("  SKIPPING Sholl analysis.")
         else:
-            runShollBatch(masksDir, somasDir, mmps_output_dir, maskFiles, imageName, imgPixelSize, metadata)
-    print("")
+            somaFiles = [f for f in os.listdir(somasDir) if f.endswith('_soma.tif')]
+            print("Found " + str(len(somaFiles)) + " soma files in: " + somasDir)
+            if len(somaFiles) == 0:
+                print("ERROR: somas/ folder exists but is EMPTY - no *_soma.tif files found.")
+                print("  SKIPPING Sholl analysis.")
+            else:
+                runShollBatch(masksDir, somasDir, mmps_output_dir, maskFiles, imageName, imgPixelSize, metadata)
+        print("")
 
-print("=" * 60)
-print("IMAGE COMPLETE: " + imageName + " in " + formatTime(time.time() - totalStart))
-print("=" * 60)
+    print("=" * 60)
+    print("IMAGE COMPLETE: " + imageName + " in " + formatTime(time.time() - totalStart))
+    print("=" * 60)
+
+if len(todoImages) > 1:
+    print("")
+    print("ALL " + str(len(todoImages)) + " IMAGES COMPLETE in "
+          + formatTime(time.time() - runStart))
 '''
         return script
 
