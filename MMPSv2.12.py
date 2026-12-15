@@ -8143,11 +8143,21 @@ def getMasksForImage(allMaskFiles, imageName):
 # MAIN
 # ============================================================================
 
-# Get parameters from environment variables (set by SLURM --wrap)
-mmps_output_dir = os.environ.get('MMPS_OUTPUT_DIR', '')
+# Where the masks are. On a cluster the submit script sets
+# MMPS_OUTPUT_DIR; from Fiji's Script Editor nothing does, because a GUI
+# application does not inherit what a terminal exported, so put the path
+# here instead. Running the script by hand on one image is a normal thing
+# to want and the script used to refuse it.
+OUTPUT_DIR = ""
+
+mmps_output_dir = os.environ.get('MMPS_OUTPUT_DIR', '') or OUTPUT_DIR
 if not mmps_output_dir:
-    print("ERROR: MMPS_OUTPUT_DIR environment variable not set.")
+    print("ERROR: no output folder given.")
+    print("  On a cluster: the submit script sets MMPS_OUTPUT_DIR.")
+    print("  By hand: set OUTPUT_DIR near the bottom of this script, or")
+    print("           export MMPS_OUTPUT_DIR before launching Fiji.")
     sys.exit(1)
+print("Output folder: " + mmps_output_dir)
 
 image_index = int(os.environ.get('SLURM_ARRAY_TASK_ID', '0'))
 
