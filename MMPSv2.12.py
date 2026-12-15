@@ -7200,13 +7200,11 @@ def analyzeSkeleton(maskPath, pixelSize, outputDirPath):
     mask.setCalibration(cal)
 
     maskProcessor = mask.getProcessor()
-    maskWidth = mask.getWidth()
-    maskHeight = mask.getHeight()
-    maskPixelCount = 0
-    for y in range(maskHeight):
-        for x in range(maskWidth):
-            if maskProcessor.getPixel(x, y) > 0:
-                maskPixelCount += 1
+    # Count foreground from the histogram rather than visiting every pixel.
+    # These images are 1920x1440, so the loop that was here made 2.8 million
+    # calls across the Jython/Java boundary to learn one number, twice per
+    # mask. getSomaRadius already counted this way.
+    maskPixelCount = sum(maskProcessor.getHistogram()[1:])
     maskArea = maskPixelCount * (pixelSize * pixelSize)
 
     IJ.setThreshold(mask, 1, 255)
@@ -7277,14 +7275,7 @@ def analyzeSkeleton(maskPath, pixelSize, outputDirPath):
     else:
         totalSkeletonLength = numSlabVoxels * pixelSize
 
-    skelProcessor = skel.getProcessor()
-    skelWidth = skel.getWidth()
-    skelHeight = skel.getHeight()
-    skelPixelCount = 0
-    for y in range(skelHeight):
-        for x in range(skelWidth):
-            if skelProcessor.getPixel(x, y) > 0:
-                skelPixelCount += 1
+    skelPixelCount = sum(skel.getProcessor().getHistogram()[1:])
     skeletonArea = skelPixelCount * (pixelSize * pixelSize)
 
     imgName, somaId, areaUm2 = parseMaskInfo(os.path.basename(maskPath))
