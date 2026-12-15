@@ -109,6 +109,47 @@ def explain_empty(root, timepoints, image_subdir):
     return "\n".join(lines)
 
 
+def save_overlay(path, sig, dapi, cands, picks, pixel_size_um, soma_um=9.3):
+    """Draw what was proposed against what was picked, and save it.
+
+    Every real advance in this detector came from looking at an image, and
+    every dead end came from reading a table instead. Recall and candidate
+    count say a method is failing; only the picture says why -- whether the
+    marks are on debris, between cells, or fused across neighbours.
+
+    Yellow rings are candidates, white crosses are the somas that were
+    actually picked. A pick with no ring near it is a miss; a ring sitting on
+    nothing is a false candidate.
+    """
+    from skimage.io import imsave
+    h, w = sig.shape
+    rgb = np.zeros((h, w, 3), np.uint8)
+
+    def _stretch(ch):
+        pos = ch[ch > 0]
+        hi = float(np.percentile(pos, 99.5)) if pos.size else 1.0
+        return np.clip(ch / max(hi, 1e-6) * 255.0, 0, 255).astype(np.uint8)
+
+    rgb[:, :, 0] = _stretch(sig)
+    rgb[:, :, 2] = _stretch(dapi)
+
+    yy, xx = np.mgrid[0:h, 0:w]
+    rad = max((soma_um / 2.0) / pixel_size_um, 4.0)
+    for (r, c) in np.atleast_2d(np.asarray(cands)) if len(cands) else []:
+        d = np.hypot(yy - r, xx - c)
+        rgb[(d >= rad) & (d <= rad + 1.6)] = (255, 255, 0)
+    arm = int(max(rad * 0.7, 5))
+    for (r, c) in picks:
+        r, c = int(r), int(c)
+        r0, r1 = max(r - 1, 0), min(r + 2, h)
+        c0, c1 = max(c - 1, 0), min(c + 2, w)
+        rgb[r0:r1, max(c - arm, 0):min(c + arm, w)] = 255
+        rgb[max(r - arm, 0):min(r + arm, h), c0:c1] = 255
+
+    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    imsave(path, rgb, check_contrast=False)
+
+
 def picks_by_image(somas_dir):
     """{image base: [(row, col), ...]} from the soma filenames."""
     out = {}
@@ -511,6 +552,14 @@ def main():
                     help='for the first N images, print why the dapi method '
                          'proposed what it did: the thresholds it chose, how '
                          'much passed them, and what rejected each nucleus')
+    ap.add_argument('--dump-overlay', type=int, default=0, metavar='N',
+                    help='write a PNG for the first N images showing the '
+                         'candidates as yellow rings and your picks as white '
+                         'crosses. Every advance in this detector came from '
+                         'looking at an image; the tables only say that '
+                         'something is wrong, not what.')
+    ap.add_argument('--overlay-dir', default='soma_overlays',
+                    help='where --dump-overlay writes its PNGs')
     ap.add_argument('--diagnose', action='store_true',
                     help='measure the somas you actually outlined, and how '
                          'far each pick fell from the nearest candidate. Run '
@@ -709,6 +758,14 @@ def main():
                             except Exception:
                                 pass
                             break
+            if a.dump_overlay and len(per_image) < a.dump_overlay:
+                try:
+                    _d = dap if a.method in ('dapi', 'coloc') else img
+                    save_overlay(
+                        os.path.join(a.overlay_dir, f"{base}.png"),
+                        img, _d, cands, pts, a.pixel_size)
+                except Exception as e:
+                    print(f"    {base}: could not draw overlay — {e}")
             total_picks += len(pts)
             total_found += found
             total_cands += len(cands)
