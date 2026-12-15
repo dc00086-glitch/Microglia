@@ -360,7 +360,8 @@ to make it propose *less* junk, and none worked:
   Otsu is unstable across these images: on one, 0.0% of pixels cleared the
   stain threshold and nothing was proposed at all; on another, 37% cleared the
   nuclear threshold and 339 "nuclei" were found in the background. Adaptive
-  thresholding might rescue it; a global one cannot.
+  thresholding might rescue it; a global one cannot. See 9b: the question was
+  right and the two implementation choices around it were wrong.
 - *Merging nearby candidates*, on the theory that one soma answers at several
   scales. 16.0 candidates per pick became 15.2. `blob_dog` already
   deduplicates across scales; there was nothing to collapse.
@@ -422,6 +423,46 @@ ones that would be accepted on a second look. If so, no feature set learns a
 line that is not there. Exporting the highest-scoring unpicked candidates as
 crops and looking at them would settle it, and would be the first thing to do
 before investing further.
+
+---
+
+## 9b. Colocalization, done against a real image
+
+Everything in 9a was measured without once looking at the pixels. Opening a
+single image changed two decisions and the method stopped failing.
+
+**The litmus.** A microglial soma is where the cell stain and a nucleus are
+in the same place. Which colour each stain was imaged in is the caller's to
+say, so the same test works for IBA1 in red or in green, and for astrocyte or
+monocyte markers instead.
+
+**What was wrong the first time.**
+
+*The threshold.* Otsu was asked to split a histogram it does not fit. Across
+four images two-class Otsu landed at 46.1, 14.4, 48.1 and 122.5; three-class
+passed 0.0% of pixels on one of them. On the image examined, the stain
+channel has a median of 8 and a 99th percentile of 115 -- the signal is the
+top few per cent and nothing about the shape of that histogram is stable
+enough for Otsu. A percentile is.
+
+*The overlap.* The stain marks cytoplasm, the nucleus sits inside it, and a
+strict pixel-wise AND of the two therefore meets only in the thin rim between
+them. Measured: the median overlap object was 0.0 um2 and only a handful
+reached 20 um2. Growing each mask by half a micron before intersecting brings
+the same cells out whole -- median 14.8 um2.
+
+**What it gives.** On that image, 14 candidates where the user picks 4-13 --
+about one to three per cell, against the DoG detector's eleven. Drawn on the
+image, every candidate sits on an IBA1-positive cell body with a nucleus
+inside it; the many lone nuclei with no stain around them are passed over,
+which is the whole point. Defaults are the 90th percentile of the stain
+channel and the 88th of the nuclear one. A field is often half bright and
+half dim, and the looser threshold is what reaches the dim half: at the 97th
+percentile the dim cells are simply not found.
+
+**Status.** Validated on one image and on synthetic fields, not yet against
+the 2767 real picks. `--method coloc --sweep` is the run that settles it.
+The bar is the DoG baseline: 92.3% recall at 11.0 candidates per pick.
 
 ---
 

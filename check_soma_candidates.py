@@ -153,68 +153,66 @@ _MODE = ['otsu3']
 _PCT = [88.0, 88.0]          # nuclear, stain
 
 
-def propose_coloc(sig, dapi, pixel_size_um, nuc_min_um, nuc_max_um,
-                  coverage, soma_um, classes=3, explain=None):
-    """Candidates where a nucleus coincides with the microglia stain.
+def propose_coloc(sig, dapi, pixel_size_um, min_area_um2=20.0, join_um=1.0,
+                  stain_pct=90.0, dapi_pct=88.0, explain=None):
+    """Where the two stains overlap, big enough not to be debris.
 
-    The litmus a microglial soma actually satisfies: a nucleus, with IBA1
-    around it. Earlier this was asked as "does this nucleus sit on a stained
-    component of at least 20 um2", which broke whenever the stain thresholded
-    into fragments -- a real soma whose stain came apart into six pieces was
-    rejected for having none big enough.
+    The litmus a microglial soma satisfies: the cell stain and a nucleus in
+    the same place. Which channels those are is the caller's to say, so the
+    same test works whichever colour a stain was imaged in.
 
-    Asking instead what FRACTION of a soma-sized disc around the nucleus is
-    stained does not care how that stain is divided up, so fragmentation costs
-    nothing. Nuclei are size-filtered, since a nucleus has a known size and
-    most of what clears a threshold does not.
+    Two things this gets right that earlier attempts did not.
+
+    The threshold is a percentile of each channel, because the signal here
+    lives in the top few per cent -- on a real image the stain channel has a
+    median of 8 and a 99th percentile of 115 -- and because no Otsu split
+    survived these exposures: two classes put it at 46.1, 14.4, 48.1 and 122.5
+    across four images, three classes passed 0.0% of pixels on one of them.
+
+    And the overlap is taken after growing each mask slightly. The stain marks
+    cytoplasm and the nucleus sits inside it, so a strict pixel-wise AND meets
+    only in the thin rim between them and shatters: measured on a real image,
+    the median overlap object was 0.0 um2. Grown by half a micron each, the
+    same cells come out whole, with a median of 14.8 um2.
     """
     from scipy import ndimage as _ndi
     E = explain if explain is not None else {}
+    px2 = pixel_size_um ** 2
 
-    t_d = threshold_for(dapi, _MODE[0], _PCT[0])
-    t_s = threshold_for(sig, _MODE[0], _PCT[1])
-    dm, sm = dapi > t_d, sig > t_s
-    E.update(dapi_thr=t_d, dapi_frac=float(dm.mean()),
-             stain_thr=t_s, stain_frac=float(sm.mean()))
-    if not dm.any() or not sm.any():
+    def _pct(ch, q):
+        pos = ch[ch > 0]
+        return float(np.percentile(pos, q)) if pos.size else 0.0
+
+    t_s, t_d = _pct(sig, stain_pct), _pct(dapi, dapi_pct)
+    sm, dm = sig > t_s, dapi > t_d
+    E.update(stain_thr=t_s, stain_frac=float(sm.mean()),
+             dapi_thr=t_d, dapi_frac=float(dm.mean()))
+    if not sm.any() or not dm.any():
         E['stopped'] = 'nothing cleared one of the thresholds'
         return np.empty((0, 2))
 
-    lab, n = _ndi.label(dm)
-    E['nuclei_raw'] = int(n)
-    if n == 0:
-        E['stopped'] = 'no nuclei'
-        return np.empty((0, 2))
-    px2 = pixel_size_um ** 2
-    lo = np.pi * (nuc_min_um / 2.0) ** 2 / px2
-    hi = np.pi * (nuc_max_um / 2.0) ** 2 / px2
-    sizes = np.bincount(lab.ravel())
-    keep = [i for i in range(1, len(sizes)) if lo <= sizes[i] <= hi]
-    E['nuclei_sized'] = len(keep)
-    if not keep:
-        E['stopped'] = 'no nucleus of a plausible size'
-        return np.empty((0, 2))
+    r = max(int(round((join_um / 2.0) / pixel_size_um)), 1)
+    yy, xx = np.ogrid[-r:r + 1, -r:r + 1]
+    k = (yy * yy + xx * xx) <= r * r
+    both = _ndi.binary_dilation(sm, k) & _ndi.binary_dilation(dm, k)
+    both = _ndi.binary_closing(both, k)
 
-    cen = _ndi.center_of_mass(dm, lab, keep)
-    rad = max(int(round((soma_um / 2.0) / pixel_size_um)), 2)
-    H, W = sig.shape
-    yy, xx = np.ogrid[-rad:rad + 1, -rad:rad + 1]
-    disc = (yy * yy + xx * xx) <= rad * rad
-    out, rejected = [], 0
-    for (cy, cx) in cen:
-        r, c = int(round(cy)), int(round(cx))
-        r0, r1 = max(r - rad, 0), min(r + rad + 1, H)
-        c0, c1 = max(c - rad, 0), min(c + rad + 1, W)
-        d = disc[r0 - (r - rad):r1 - (r - rad), c0 - (c - rad):c1 - (c - rad)]
-        win = sm[r0:r1, c0:c1]
-        if d.shape != win.shape or not d.any():
-            continue
-        if float(win[d].mean()) >= coverage:
-            out.append((float(r), float(c)))
-        else:
-            rejected += 1
-    E['rejected_uncovered'] = rejected
-    return np.asarray(out) if out else np.empty((0, 2))
+    lab, n = _ndi.label(both)
+    E['overlap_objects'] = int(n)
+    if n == 0:
+        E['stopped'] = 'the two stains never overlap'
+        return np.empty((0, 2))
+    sizes = np.bincount(lab.ravel())
+    min_px = max(int(min_area_um2 / px2), 1)
+    keep = [i for i in range(1, len(sizes)) if sizes[i] >= min_px]
+    E['big_enough'] = len(keep)
+    E['biggest_um2'] = float(sizes[1:].max() * px2) if n else 0.0
+    E['too_small'] = int(n - len(keep))
+    if not keep:
+        E['stopped'] = f'no overlap reached {min_area_um2:g} um2'
+        return np.empty((0, 2))
+    cen = _ndi.center_of_mass(both, lab, keep)
+    return np.asarray([(float(a_), float(b_)) for a_, b_ in cen])
 
 
 def propose_blobness(img, pixel_size_um, min_um, max_um, threshold,
@@ -416,23 +414,26 @@ def main():
                     help='try a grid of --threshold and --nms-um values and '
                          'report recall against candidates per pick for each, '
                          'instead of measuring one setting')
-    ap.add_argument('--nuc-min-um', type=float, default=4.0,
-                    help='smallest nucleus diameter to accept (coloc)')
-    ap.add_argument('--nuc-max-um', type=float, default=12.0,
-                    help='largest nucleus diameter to accept (coloc)')
-    ap.add_argument('--coverage', type=float, default=0.35,
-                    help='fraction of a soma-sized disc around the nucleus '
-                         'that must be stained (coloc)')
+    ap.add_argument('--join-um', type=float, default=1.0,
+                    help='how far each mask is grown before they are '
+                         'intersected (coloc). The stain marks cytoplasm and '
+                         'the nucleus sits inside it, so a strict overlap '
+                         'meets only in the rim between them and shatters')
     ap.add_argument('--thresh-mode', default='otsu3',
                     choices=('otsu2', 'otsu3', 'percentile'),
                     help='how each channel is thresholded. otsu2 and otsu3 '
                          'both land unusably on about a third of these '
                          'images; percentile keeps the brightest N%% whatever '
                          'the exposure')
-    ap.add_argument('--dapi-pct', type=float, default=92.0,
-                    help='percentile kept as nuclei (percentile mode)')
-    ap.add_argument('--stain-pct', type=float, default=85.0,
-                    help='percentile kept as stain (percentile mode)')
+    ap.add_argument('--dapi-pct', type=float, default=88.0,
+                    help='percentile of the nuclear channel kept as nuclei')
+    ap.add_argument('--stain-pct', type=float, default=90.0,
+                    help='percentile of the cell channel kept as stain. The '
+                         'signal in these images lives in the top few per '
+                         'cent: a median of 8 against a 99th percentile of '
+                         '115. Raising it finds only the brightest cells; '
+                         'one field is often half bright and half dim, so a '
+                         'looser threshold is what reaches the dim half')
     ap.add_argument('--otsu-classes', type=int, default=3,
                     help='populations Otsu splits the histogram into. Two '
                          'assumes background and signal; a tissue section '
@@ -447,9 +448,11 @@ def main():
                          "dapi = a nucleus sitting on enough stain. "
                          "blobness = Hessian shape, which answers whether "
                          "something is blob-shaped rather than merely bright. "
-                         "coloc = a nucleus with stain around it, thresholded "
-                         "by three-class Otsu and scored by how much of a "
-                         "soma-sized disc is stained.")
+                         "coloc = where the cell stain and the nuclear stain "
+                         "overlap, each dilated by half the join distance "
+                         "first so the cytoplasm and the nucleus it wraps "
+                         "actually meet, then anything too small to be a "
+                         "cell thrown away.")
     ap.add_argument('--dapi-channel', type=int, default=3,
                     help='1-based nuclear channel (dapi method)')
     ap.add_argument('--min-area-um2', type=float, default=20.0,
@@ -481,15 +484,17 @@ def main():
     tol_px = a.tolerance_um / a.pixel_size
     if a.sweep:
         if a.method == 'coloc':
-            grid_t = (0.15, 0.25, 0.35, 0.50, 0.65)   # coverage fractions
+            grid_t = (85.0, 88.0, 90.0, 93.0, 96.0)   # stain percentiles
         elif a.method == 'blobness':
             grid_t = (0.02, 0.05, 0.10, 0.20, 0.35)
         else:
             grid_t = (0.01, 0.02, 0.04, 0.08, 0.15)
         if a.method == 'coloc':
             def _prop(im, px, lo, hi, t, _dap=None):
-                return propose_coloc(im, _dap, px, a.nuc_min_um, a.nuc_max_um,
-                                     t, a.soma_um, a.otsu_classes)
+                # the swept value is the stain percentile, which is what
+                # actually decides how much is proposed
+                return propose_coloc(im, _dap, px, a.min_area_um2, a.join_um,
+                                     t, a.dapi_pct)
         else:
             _prop = (propose_blobness if a.method == 'blobness' else propose)
         grid_n = (0.0, 3.0, 4.4, 6.0)
@@ -543,7 +548,7 @@ def main():
         print(f"\n{'=' * 64}")
         print(f"Detector sweep ({a.method}) over {n_img} images, matching "
               f"within {a.tolerance_um:g} µm")
-        print(f"  {'coverage' if a.method == 'coloc' else 'threshold':>10} "
+        print(f"  {'stain pct' if a.method == 'coloc' else 'threshold':>10} "
               f"{'merge µm':>9} {'recall':>8} "
               f"{'cands/pick':>11} {'cands/image':>12}")
         for t in grid_t:
@@ -551,7 +556,7 @@ def main():
                 p_, f_, c_ = acc[(t, nn)]
                 if not p_:
                     continue
-                print(f"  {t:>10.3f} {nn:>9.1f} {100 * f_ / p_:7.1f}% "
+                print(f"  {t:>10.2f} {nn:>9.1f} {100 * f_ / p_:7.1f}% "
                       f"{c_ / p_:10.1f} {c_ / n_img:11.1f}")
         print(f"\n  What to look for: the row with the fewest candidates per")
         print(f"  pick at the recall you need. Merging should cut the count")
@@ -602,9 +607,9 @@ def main():
                     print(f"    {base}: nuclear channel — {e}")
                     continue
                 ex = {}
-                cands = propose_coloc(img, dap, a.pixel_size, a.nuc_min_um,
-                                      a.nuc_max_um, a.coverage, a.soma_um,
-                                      a.otsu_classes, explain=ex)
+                cands = propose_coloc(img, dap, a.pixel_size, a.min_area_um2,
+                                      a.join_um, a.stain_pct, a.dapi_pct,
+                                      explain=ex)
                 if a.explain and len(explained) < a.explain:
                     explained.append((base, len(pts), len(cands), ex))
             elif a.method == 'blobness':
@@ -688,6 +693,13 @@ def main():
             print(f"    nuclei threshold {e.get('dapi_thr', 0):7.1f}  "
                   f"{100 * e.get('dapi_frac', 0):5.1f}% of pixels pass"
                   + (f", {e['nuclei']} nuclei found" if 'nuclei' in e else ""))
+            if 'overlap_objects' in e:
+                print(f"    overlaps {e['overlap_objects']}, of which "
+                      f"{e.get('big_enough', 0)} reach {a.min_area_um2:g} µm²; "
+                      f"biggest {e.get('biggest_um2', 0):.0f} µm²")
+                if e.get('too_small'):
+                    print(f"    dropped {e['too_small']} as too small to be "
+                          f"a cell")
             if 'nuclei_raw' in e:
                 print(f"    nuclei {e['nuclei_raw']} found, "
                       f"{e.get('nuclei_sized', 0)} of a plausible size "
