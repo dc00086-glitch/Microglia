@@ -5343,11 +5343,9 @@ class BBBAnalysisPanel(QWidget):
         self.rawdir_label.setStyleSheet("color: gray;")
         raw_v.addWidget(self.rawdir_label)
         why = QLabel(
-            "Optional but strongly recommended. Measuring tracers off a merged "
-            "composite conflates colours: a white tracer is bright in red, "
-            "green AND blue, so it is counted as red as well. Point this at "
-            "the split channel files and each tracer is read from its own "
-            "plane instead.")
+            "Recommended. Point this at your split channel files so each "
+            "tracer is measured from its own plane. Measuring from a merged "
+            "image mixes the colours together.")
         why.setWordWrap(True)
         why.setStyleSheet("color: gray;")
         raw_v.addWidget(why)
@@ -5375,11 +5373,11 @@ class BBBAnalysisPanel(QWidget):
         self.iba1_combo = channel_combo(defaults.get('iba1', -1), allow_none=True)
         self.iba1_combo.setFixedWidth(CTRL_W)
         self.iba1_combo.setToolTip(
-            "The stain your picked cells are labelled with — IBA1 for "
-            "microglia, GFAP for astrocytes, and so on.\n"
-            "It only sets the colour the cells are drawn in on the overlays, "
-            "and keeps that channel out of the tracer list.\n"
-            "Leave at (none) if that stain is not in these images.")
+            "The stain your cells are labelled with — IBA1 for microglia, "
+            "GFAP for astrocytes, and so on.\n"
+            "Sets the colour cells are drawn in and keeps that channel out "
+            "of the tracer list.\n"
+            "Leave at (none) if it is not in these images.")
         _cell_lbl = QLabel("Cell marker (optional):")
         _cell_lbl.setToolTip(self.iba1_combo.toolTip())
         ch_form.addRow(_cell_lbl, self.iba1_combo)
@@ -5466,10 +5464,9 @@ class BBBAnalysisPanel(QWidget):
         self.radius_spin.setFixedWidth(110)
         self.radius_spin.setValue(float(defaults.get('extra_radius_um') or 0.0))
         self.radius_spin.setToolTip(
-            "Tracer exposure is always measured on the cell mask itself "
-            "and on the mask grown 10, 20 and 30 µm.\n"
-            "Set a distance here to add ONE more, e.g. 50 µm -> "
-            "bbb_<tracer>_exposure_50um. Leave at none to add nothing.")
+            "Adds one more measurement distance beyond the 10, 20 and 30 µm "
+            "always measured.\n"
+            "Leave at none to add nothing.")
         rad_row.addWidget(self.radius_spin)
         rad_row.addWidget(QLabel(
             "<span style='color:gray'>10, 20 and 30 µm are always "
@@ -5483,9 +5480,9 @@ class BBBAnalysisPanel(QWidget):
         # area vs ~3% with tubeness). Untick only if your CD31 is high-contrast.
         self.tubeness_check.setChecked(True)
         self.tubeness_check.setToolTip(
-            "Recommended for faint CD31. Runs a multi-scale ridge filter before "
-            "thresholding so thin, faint vessels are found instead of bright "
-            "background patches. Untick only if your CD31 is high-contrast.")
+            "Recommended for faint CD31 — finds thin, faint vessels instead "
+            "of bright background patches.\n"
+            "Untick only if your CD31 is high-contrast.")
         opt_v.addWidget(self.tubeness_check)
 
         self.review_check = QCheckBox("Review each vessel mask before measuring")
@@ -5498,12 +5495,10 @@ class BBBAnalysisPanel(QWidget):
         form.addWidget(opt_group)
 
         note = QLabel(
-            "Runs on every loaded image that has masks. Writes leak overlays to "
-            "<b>bbb_overlays/</b> — each raw tracer plane under the segmented "
-            "vessels and the picked cells — an Otsu-vs-tubeness comparison to "
-            "<b>bbb_vessel_previews/</b>, and folds per-cell exposure into the "
-            "morphology master CSV. <b>bbb_vessel_leakage.csv</b> records, per "
-            "image, which files the channels were read from.")
+            "Runs on every loaded image that has masks. Results go to "
+            "<b>bbb_vessel_leakage.csv</b> and into the morphology master "
+            "CSV; overlay images are written to <b>bbb_overlays/</b> and "
+            "<b>bbb_vessel_previews/</b>.")
         note.setWordWrap(True)
         note.setStyleSheet("color: gray;")
         form.addWidget(note)
@@ -5985,10 +5980,10 @@ class MicrogliaAnalysisGUI(QMainWindow):
         keep_rejected_action.setCheckable(True)
         keep_rejected_action.setChecked(True)
         keep_rejected_action.setToolTip(
-            "Store rejected masks under <output>/rejected_masks instead of "
-            "deleting them.\nA model that predicts which masks you reject "
-            "needs them: they are the negative class.\nSaved compressed, so a "
-            "few KB each.")
+            "Keeps rejected masks in <output>/rejected_masks instead of "
+            "deleting them.\n"
+            "Needed if you want to retrain the mask QA model later. A few KB "
+            "each.")
         keep_rejected_action.toggled.connect(
             lambda v: setattr(self, 'archive_rejected_masks', bool(v)))
         map_ch_action = advanced_menu.addAction("Map Model Channels...")
@@ -6003,11 +5998,10 @@ class MicrogliaAnalysisGUI(QMainWindow):
         exact_rb_action.setCheckable(True)
         exact_rb_action.setChecked(False)
         exact_rb_action.setToolTip(
-            "Background subtraction normally estimates the background on a "
-            "downsampled copy — about 250x faster at radius 50 (0.3 s vs 64 s "
-            "on a 2048x2048 frame) and closer to the exact result than any "
-            "other shortcut.\nTick this to run skimage's rolling ball at full "
-            "resolution instead, to compare on one image.")
+            "Runs background subtraction at full resolution instead of on a "
+            "downsampled copy.\n"
+            "Much slower and rarely changes the result — for checking one "
+            "image, not for a batch.")
         exact_rb_action.toggled.connect(
             lambda v: setattr(self, 'exact_rolling_ball', bool(v)))
         clear_outlines_action = advanced_menu.addAction("Clear Soma Outlines...")
@@ -10101,9 +10095,8 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
         floor_mode_combo.addItem("Min intensity % of max (default)", "percent")
         floor_mode_combo.addItem("Otsu + 100px floor", "otsu_radial")
         floor_mode_combo.setToolTip(
-            "Otsu + 100px floor: grow using the lower of the Otsu threshold and\n"
-            "the intensity on a ring 100px from the soma (more inclusive of faint\n"
-            "distal processes). 'Min intensity %' is the original method.")
+            "Otsu + 100px floor picks up more faint, distal processes.\n"
+            "'Min intensity %' is the original method.")
         _fm_idx = floor_mode_combo.findData(getattr(self, 'mask_floor_mode', 'percent'))
         floor_mode_combo.setCurrentIndex(_fm_idx if _fm_idx >= 0 else 0)
         floor_mode_layout.addWidget(floor_mode_combo)
@@ -10158,7 +10151,11 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
         solid_spin.setRange(0, 10)
         solid_spin.setSuffix(" px")
         solid_spin.setValue(max(0, int(getattr(self, 'mask_solidify_px', 2))))
-        solid_spin.setToolTip("""Close the ragged edge of each grown mask, so the mask MEASURED is the shape you are reviewing.\n\n'Max gap size' above only fills a hole that is fully enclosed. Where growth took roughly every other pixel the gaps join up and reach the outside through the frayed edge, so none of them counts as a hole and the mask stays speckled at any gap size.\n\nThis closes channels narrower than the radius, then fills what that encloses. It can only ADD pixels, never remove them, so area and skeleton length come out at or above the same cell unsolidified — do not mix solidified and unsolidified cells in one analysis.\n\nKeep it small: a radius wider than half a thin process starts merging neighbouring branches. 0 = leave as grown.""")
+        solid_spin.setToolTip((
+            "Smooths the ragged edge left by mask growth, so the mask "
+            "measured matches the shape you see.\n"
+            "Only adds pixels, so keep it consistent across an analysis.\n"
+            "Too large merges neighbouring branches. 0 = leave as grown."))
         solid_row.addWidget(solid_spin)
         solid_row.addStretch()
         intensity_layout.addLayout(solid_row)
@@ -10167,17 +10164,12 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
         bridge_check = QCheckBox("Follow processes across small breaks")
         bridge_check.setChecked(bool(getattr(self, 'mask_bridge_gaps', False)))
         bridge_check.setToolTip(
-            "A process that dips out of the focal plane for a few pixels stops "
-            "the growth dead, and everything past the break is lost — the cell "
-            "reads as truncated, or as beaded and dystrophic when it is "
-            "neither.\nWith this on, growth looks past a short dim run and "
-            "carries on when the process continues on the far side. The gap is "
-            "only crossed when real signal is found beyond it, so a process "
-            "that genuinely ends is not extended.\n\nThis is NOT the same as "
-            "'Smooth masks' above, which fills holes in the finished mask and "
-            "cannot recover anything past a break.\n\nApplies to the None and "
-            "Watershed segmentation modes. Competitive growth uses a different "
-            "grower and ignores it; the log says so if you pick that.")
+            "Lets a process continue across a few dim pixels where it drops "
+            "out of focus, instead of stopping there.\n"
+            "A gap is only crossed when the process really continues beyond "
+            "it.\n"
+            "Used by the None and Watershed modes; Competitive growth "
+            "ignores it.")
         intensity_layout.addWidget(bridge_check)
 
         bridge_row = QHBoxLayout()
@@ -11792,11 +11784,10 @@ if __name__ == '__main__':
                      f"empty vessel mask")
             QMessageBox.warning(
                 self, "No vessels found",
-                f"{len(self._bbb_no_vessels)} image(s) came out with NO "
-                f"vessels:\n\n{names}{more}\n\nTheir rows are zeros, not "
-                f"measurements — area fraction 0, every cell reading as far "
-                f"from a vessel. Exclude them, or re-run those images with "
-                f"the vessel review and adjust the sensitivity.")
+                f"No vessels were found in {len(self._bbb_no_vessels)} "
+                f"image(s):\n\n{names}{more}\n\nTheir results are zeros, "
+                f"not real measurements. Exclude these images, or re-run "
+                f"them with vessel review and adjust the sensitivity.")
 
         if skipped_imgs:
             lines = "\n".join(f"  {n}  ({why})" for n, why in skipped_imgs[:12])
@@ -13237,10 +13228,9 @@ if __name__ == '__main__':
                 name_edit = QLineEdit(self.channel_names.get(idx, ''))
                 name_edit.setPlaceholderText("name (e.g. IBA1, DAPI)")
                 name_edit.setToolTip(
-                    "Naming a channel also tells the ML model where to find "
-                    "that stain.\nType IBA1 against the blue channel and the "
-                    "model reads blue for microglia.\nCase and punctuation are "
-                    "ignored: IBA1, Iba-1 and iba 1 all match.")
+                    "Naming a channel also tells the ML model which stain "
+                    "it holds.\n"
+                    "Spelling is flexible: IBA1, Iba-1 and iba 1 all match.")
                 name_edit.setFixedWidth(110)
                 name_edit.textChanged.connect(make_rename(idx))
                 row.addWidget(name_edit)
@@ -15145,9 +15135,9 @@ if __name__ == '__main__':
         radius_spin.setSuffix(" µm")
         radius_spin.setValue(getattr(self, 'soma_max_radius_um', 8.0))
         radius_spin.setToolTip(
-            "Measure a real soma with the M tool and enter its radius here.\n"
-            "Too small: real somas get truncated or rejected as 'too big'.\n"
-            "Too large: the search window pulls in neighbouring cells/processes.")
+            "Measure a real soma with the M tool and enter its radius.\n"
+            "Too small truncates somas; too large pulls in neighbouring "
+            "cells.")
         settings_layout.addWidget(radius_spin)
         layout.addLayout(settings_layout)
 
@@ -15384,13 +15374,10 @@ if __name__ == '__main__':
         box.setWindowTitle("Machine-Learning Outlining")
         box.setText(
             "Outline with the trained model?\n\n"
-            "Each outline gets a confidence score between 0 and 1 — how "
-            "little the boundary moves between a loose and a strict "
-            "threshold. Set the level above which an outline is kept without "
-            "being shown to you; everything below it is queued for review "
-            "with the model's outline already drawn.\n\n"
-            "Reviewing everything takes longer but nothing is accepted "
-            "unseen. Either way you can go back over any outline afterwards.")
+            "Each outline gets a confidence score from 0 to 1. Outlines "
+            "above the level you set are kept automatically; the rest are "
+            "queued for you to review, already drawn.\n\n"
+            "You can go back over any outline afterwards either way.")
         box.addButton("Review all outlines", QMessageBox.AcceptRole)
         box.addButton("Auto-accept confident, review the rest",
                       QMessageBox.YesRole)
@@ -15458,11 +15445,10 @@ if __name__ == '__main__':
         size_spin.setValue(getattr(ml, 'size_bias', 0.0))
         size_spin.setPrefix("Outline size  ")
         size_spin.setToolTip(
-            "0 uses the threshold calibrated during training.\n"
-            "Positive = larger outlines, negative = smaller.\n"
-            "About 6-8% soma area per 0.05. Beyond +/-0.15 the outlines stop\n"
-            "behaving: too low and they merge with neighbours, too high and\n"
-            "the contour starts failing outright.")
+            "Makes every outline larger or smaller. 0 uses the model's own "
+            "setting.\n"
+            "Each 0.05 is roughly 6-8% of soma area.\n"
+            "Stay within +/-0.15 — beyond that outlines merge or fail.")
         # Show what the number actually does. "+0.10" means nothing on its own;
         # the threshold it produces is the thing being changed.
         size_note = QLabel("")
@@ -16599,10 +16585,9 @@ if __name__ == '__main__':
         dlg.setWindowTitle("Map Model Channels")
         lay = QVBoxLayout()
         lay.addWidget(QLabel(
-            "<b>This model was trained with the stains on particular "
-            "channels.</b><br>If your images put them elsewhere, say which "
-            "channel holds each one.<br>Getting this wrong makes the model "
-            "read the wrong stain and it will not complain."))
+            "<b>Tell the model which channel holds each stain.</b><br>"
+            "Set these if your images differ from the ones the model was "
+            "trained on. Wrong settings give poor results with no warning."))
         form = QFormLayout()
         combos = []
         current = getattr(self, 'ml_channel_map', None) or []
@@ -17243,12 +17228,12 @@ if __name__ == '__main__':
             else:
                 box.setText(
                     f"Outline {len(pending)} soma(s) with the trained model?\n\n"
-                    f"Each outline gets a confidence score. On held-out data, "
-                    f"{100 * cal.get('purity', 0):.0f}% of the outlines above "
-                    f"the auto-accept threshold were good, and they were about "
-                    f"{100 * cal.get('covers', 0):.0f}% of all cells.\n\n"
-                    f"Reviewing everything costs more time but nothing is "
-                    f"accepted unseen.")
+                    f"Each outline gets a confidence score. In testing, "
+                    f"{100 * cal.get('purity', 0):.0f}% of auto-accepted "
+                    f"outlines were good, covering about "
+                    f"{100 * cal.get('covers', 0):.0f}% of cells.\n\n"
+                    f"You can go back over any outline afterwards either "
+                    f"way.")
                 box.addButton("Review all outlines", QMessageBox.AcceptRole)
                 box.addButton("Auto-accept confident, review the rest",
                               QMessageBox.YesRole)
@@ -17712,9 +17697,8 @@ if __name__ == '__main__':
         floor_mode_combo.addItem("Min intensity % of max (default)", "percent")
         floor_mode_combo.addItem("Otsu + 100px floor", "otsu_radial")
         floor_mode_combo.setToolTip(
-            "Otsu + 100px floor: grow using the lower of the Otsu threshold and\n"
-            "the intensity on a ring 100px from the soma (more inclusive of faint\n"
-            "distal processes). 'Min intensity %' is the original method.")
+            "Otsu + 100px floor picks up more faint, distal processes.\n"
+            "'Min intensity %' is the original method.")
         _fmi = floor_mode_combo.findData(getattr(self, 'mask_floor_mode', 'percent'))
         floor_mode_combo.setCurrentIndex(_fmi if _fmi >= 0 else 0)
         floor_mode_combo.currentIndexChanged.connect(
@@ -17806,14 +17790,14 @@ if __name__ == '__main__':
                 seg_help.setText("Each cell grows independently. Masks may overlap for cells in close proximity.")
             elif method == 'competitive':
                 seg_help.setText(
-                    "All cells grow simultaneously in a single shared priority queue. "
-                    "Each pixel is claimed by whichever cell reaches it first (brightest-neighbor-first). "
-                    "Creates natural boundaries along intensity valleys between cells.")
+                    "All cells grow at once, each pixel going to whichever "
+                    "cell reaches it first. Boundaries land in the dim gaps "
+                    "between cells.")
             elif method == 'watershed':
                 seg_help.setText(
-                    "Computes watershed basins from the image gradient using soma centroids as seeds. "
-                    "Each cell's growth is confined to its watershed territory. "
-                    "Good for cells separated by clear intensity dips.")
+                    "Gives each cell its own territory before growing, so "
+                    "masks cannot run into one another. Best when cells are "
+                    "separated by clear dark gaps.")
 
         seg_combo.currentIndexChanged.connect(update_seg_help)
         update_seg_help(seg_combo.currentIndex())
@@ -17827,10 +17811,9 @@ if __name__ == '__main__':
         circular_check = QCheckBox("Limit growth to circular boundary around soma")
         circular_check.setChecked(self.use_circular_constraint)
         circular_check.setToolTip(
-            "Constrains mask growth to a circle centered on the soma centroid.\n"
-            "The circle's area = target mask area + buffer.\n"
-            "This promotes even radial development and discourages\n"
-            "one long branch from dominating the mask.")
+            "Keeps each mask inside a circle around its soma, so one long "
+            "branch cannot dominate the mask.\n"
+            "The circle's area is the target area plus the buffer below.")
         layout.addWidget(circular_check)
 
         buffer_layout = QHBoxLayout()
@@ -17967,12 +17950,9 @@ if __name__ == '__main__':
                     self.log(f"  Gap bridging ON: growth will cross breaks of "
                              f"up to {bridge_px} px")
                 if bridge_px and seg_method == 'competitive':
-                    self.log(f"    competitive growth places cell boundaries "
-                             f"along the dark valleys between cells, and a "
-                             f"bridge looks past dark pixels — so keep the "
-                             f"span to what the focus actually lost. A bridge "
-                             f"cannot cross a pixel another cell already "
-                             f"owns, but it can reach unclaimed signal first.")
+                    self.log(f"    with competitive growth, keep the span "
+                             f"small — large spans can blur the boundaries "
+                             f"between neighbouring cells")
                 if seg_method == 'competitive':
                     # Competitive growth: all somas grow simultaneously
                     n_img_somas = len(img_data['soma_outlines'])
@@ -18356,15 +18336,11 @@ if __name__ == '__main__':
         regen_bridge_check = QCheckBox("Follow processes across small breaks")
         regen_bridge_check.setChecked(bool(getattr(self, 'mask_bridge_gaps', False)))
         regen_bridge_check.setToolTip(
-            "A process that dips out of the focal plane for a few pixels stops "
-            "the growth dead, and everything past the break is lost — the cell "
-            "reads as truncated, or as beaded and dystrophic when it is "
-            "neither.\nWith this on, growth looks past a short dim run and "
-            "carries on when the process continues on the far side. The gap is "
-            "only crossed when real signal is found beyond it, so a process "
-            "that genuinely ends is not extended.\n\nSet here it applies to "
-            "THIS image only. The batch setting in Mask Generation Settings is "
-            "left alone.")
+            "Lets a process continue across a few dim pixels where it drops "
+            "out of focus, instead of stopping there.\n"
+            "A gap is only crossed when the process really continues beyond "
+            "it.\n"
+            "Applies to this image only.")
         layout.addWidget(regen_bridge_check)
 
         regen_bridge_row = QHBoxLayout()
@@ -18403,7 +18379,11 @@ if __name__ == '__main__':
         regen_solid_spin.setRange(0, 10)
         regen_solid_spin.setSuffix(" px")
         regen_solid_spin.setValue(max(0, int(getattr(self, 'mask_solidify_px', 2))))
-        regen_solid_spin.setToolTip("""Close the ragged edge of each grown mask, so the mask MEASURED is the shape you are reviewing.\n\n'Max gap size' above only fills a hole that is fully enclosed. Where growth took roughly every other pixel the gaps join up and reach the outside through the frayed edge, so none of them counts as a hole and the mask stays speckled at any gap size.\n\nThis closes channels narrower than the radius, then fills what that encloses. It can only ADD pixels, never remove them, so area and skeleton length come out at or above the same cell unsolidified — do not mix solidified and unsolidified cells in one analysis.\n\nKeep it small: a radius wider than half a thin process starts merging neighbouring branches. 0 = leave as grown.""")
+        regen_solid_spin.setToolTip((
+            "Smooths the ragged edge left by mask growth, so the mask "
+            "measured matches the shape you see.\n"
+            "Only adds pixels, so keep it consistent across an analysis.\n"
+            "Too large merges neighbouring branches. 0 = leave as grown."))
         regen_solid_row.addWidget(regen_solid_spin)
         regen_solid_row.addStretch()
         layout.addLayout(regen_solid_row)
@@ -18560,13 +18540,9 @@ if __name__ == '__main__':
                 self.log(f"  crossed {tally['bridges']} break(s) at up to "
                          f"{self.mask_bridge_px} px{span_um}")
             else:
-                self.log(f"  NO break was crossed at {self.mask_bridge_px} px"
-                         f"{span_um}. Either nothing is broken, or the breaks "
-                         f"are wider than that — raise the span and redo. "
-                         f"Growth also has to reach the break in the first "
-                         f"place, so check the intensity floor and, if the "
-                         f"circular constraint is on, that the far side is "
-                         f"inside the circle.")
+                self.log(f"  No breaks crossed at {self.mask_bridge_px} px"
+                         f"{span_um} — try a larger span, or a lower "
+                         f"intensity floor.")
         self._bridge_tally = None
         self._auto_save()
 
@@ -18591,11 +18567,9 @@ if __name__ == '__main__':
                     self.log(f"  {short} is not selected for QA, so its new "
                              f"masks are not in the review queue")
                 else:
-                    self.log(f"  nothing left to review for {short} — every "
-                             f"new mask was auto-rejected as a duplicate of a "
-                             f"smaller size, which means growth stopped before "
-                             f"the smallest target. Lower the intensity floor "
-                             f"or check the channel.")
+                    self.log(f"  nothing to review for {short} — growth "
+                             f"stopped before the smallest target size. Try a "
+                             f"lower intensity floor, or check the channel.")
                 target = insert_at
             self.mask_qa_idx = max(0, min(target, len(self.all_masks_flat) - 1))
             if self.all_masks_flat:
@@ -19528,9 +19502,8 @@ if __name__ == '__main__':
             buttons[0].setChecked(True)
         if not buttons:
             lay.addWidget(QLabel(
-                "<i>This model file carries no calibration, so the trade "
-                "above cannot be shown. Retrain with the current "
-                "train_mask_qa.py — with --cache it takes a minute.</i>"))
+                "<i>This model file has no accuracy figures saved with it, "
+                "so the options above cannot be shown.</i>"))
 
         rb_none = QRadioButton(
             "Size every cell but approve none   —   review them all, "
@@ -19541,13 +19514,10 @@ if __name__ == '__main__':
             rb_none.setChecked(True)
 
         lay.addWidget(QLabel(
-            "<span style='color:gray'>These figures are for the sizing step "
-            "alone, measured on held-out images. How often a cell is right at "
-            "BOTH stages has not been measured — the outline and sizing rates "
-            "come from differently selected sets of cells, so they cannot "
-            "simply be multiplied. Every run writes ml_qa_decisions.csv with "
-            "both confidences so that number can be worked out from your own "
-            "data.</span>"))
+            "<span style='color:gray'>These rates are for sizing only, on "
+            "images the model was not trained on. They do not include the "
+            "outlining step. Each run writes ml_qa_decisions.csv if you want "
+            "to check them against your own data.</span>"))
 
         for w in (extra_widgets or []):
             lay.addWidget(w)
@@ -21671,11 +21641,12 @@ if __name__ == '__main__':
 
         # Instructions
         info_label = QLabel(
-            "<b>Enter Animal ID, Treatment, Region and Timepoint for each image:</b><br>"
-            "Region (e.g. Cortex, Internal Capsule) and Timepoint (e.g. 1d, 3d, "
-            "7d, 28d) are optional and are written to the results CSVs so "
-            "groups can be compared by region and timepoint.<br>"
-            "You can edit these values anytime before running 'Calculate All Parameters'"
+            "<b>Enter Animal ID, Treatment, Region and Timepoint for each "
+            "image:</b><br>"
+            "Region and Timepoint are optional. All four are written to the "
+            "results CSVs so you can compare groups.<br>"
+            "You can edit these any time before running 'Calculate All "
+            "Parameters'."
         )
         info_label.setWordWrap(True)
         layout.addWidget(info_label)
