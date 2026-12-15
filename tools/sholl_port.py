@@ -112,7 +112,8 @@ def count_intersections(fg, cx, cy, r_px, how='midpoint', group='8'):
     pixels have to be grouped or every crossing is counted several times.
     'group' chooses how close two lit pixels must be to count as one
     crossing: '8' for touching including diagonally, '4' for touching
-    edge-on only, 'none' to count every lit pixel separately.
+    edge-on only, 'r2'/'r3'/'r4' for a gap of up to that many pixels, and
+    'none' to count every lit pixel separately.
     """
     pts = circle_points(cx, cy, r_px, how)
     h, w = fg.shape
@@ -129,7 +130,13 @@ def count_intersections(fg, cx, cy, r_px, how='midpoint', group='8'):
 
     # Union-find over the lit points alone -- the circle is a thin ring, so
     # there are few of them and this stays cheap even at large radii.
-    reach = 1 if group in ('8', '4') else 1
+    #
+    # How far apart two lit pixels can be and still count as one crossing is
+    # the open question. Touching (reach 1) is the obvious reading and comes
+    # out one group too many on most radii, which is what a merge rule wider
+    # than touching would do. r2 and r3 are that, with the gap stated in
+    # pixels.
+    reach = {'8': 1, '4': 1, 'r2': 2, 'r3': 3, 'r4': 4}.get(group, 1)
     parent = list(range(len(lit)))
 
     def find(i):
