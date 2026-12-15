@@ -13,7 +13,7 @@ from PyQt5.QtWidgets import (
     QProgressBar, QListWidgetItem, QDialog, QScrollArea, QTableWidget, QTableWidgetItem, QHeaderView,
     QCheckBox, QComboBox
 )
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QPoint
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QPoint, QEvent
 from PyQt5.QtGui import (QPixmap, QPainter, QPen, QColor, QImage, QBrush,
                          QKeySequence, QIcon, QPolygon)
 from PyQt5.QtWidgets import QShortcut
@@ -2692,7 +2692,7 @@ class _MLSomaOutliner:
                 return None, conf
             return pts, conf
         except Exception as e:
-            print(f"ML outline error: {e}")
+            print(f"Automatic outlining error: {e}")
             return None, None
 
 
@@ -2778,21 +2778,21 @@ def get_ml_outliner(path=None):
         # the bundle, in Downloads -- and without this the only symptom of
         # loading the wrong one is a missing button.
         cal = _ML_OUTLINER.conf_cal or {}
-        _ml_note(f"ML soma model loaded: {os.path.basename(path)}")
+        _ml_note(f"Automatic outlining ready: {os.path.basename(path)}")
         _ml_note(f"  trained on {_ML_OUTLINER.trained_on} images"
                  + (f", channel {_ML_OUTLINER.channel}"
                     if _ML_OUTLINER.channel else ""))
         if cal.get('top50'):
-            _ml_note(f"  calibrated — auto-accept available "
-                     f"(threshold {cal['top50'].get('threshold'):.3f}, "
-                     f"purity {100 * cal['top50'].get('purity', 0):.0f}%)")
+            _ml_note(f"  auto-accept available — "
+                     f"{100 * cal['top50'].get('purity', 0):.0f}% of "
+                     f"auto-accepted outlines were good in testing")
         else:
-            _ml_note("  NO confidence calibration in this file — auto-accept "
-                     "will be unavailable, review-all only.")
-            _ml_note("  Retrain with the current train_soma_model.py to add it.")
+            _ml_note("  No accuracy figures saved with this model, so "
+                     "auto-accept is unavailable — outlines must all be "
+                     "reviewed.")
         return _ML_OUTLINER
     except Exception as e:
-        _ml_note(f"Could not load ML soma model from {path}: "
+        _ml_note(f"Automatic outlining unavailable — could not load {path}: "
                  f"{_model_load_hint(e)}")
         return None
 
@@ -3164,21 +3164,18 @@ def get_mask_qa_model(path=None):
     try:
         mq = _MaskQAModel(path)
         if not mq.usable():
-            _ml_note(f"Mask-QA model expects {len(mq.features)} features but "
-                     f"this build computes {len(_MQ_FEATURE_NAMES)} — "
-                     f"refusing to use it.")
+            _ml_note("Automatic mask sizing unavailable — this model does "
+                     "not match this version of MMPS.")
             return None
         _MQ_MODEL, _MQ_MODEL_PATH = mq, path
-        _ml_note(f"Mask QA model loaded: {os.path.basename(path)}")
+        _ml_note(f"Automatic mask sizing ready: {os.path.basename(path)}")
         _ml_note(f"  {mq.describe()}")
         if not mq.conf_cal:
-            _ml_note("  NO confidence calibration in this file — auto-approve "
-                     "will need a threshold typed by hand.")
-            _ml_note("  Retrain with the current train_mask_qa.py (use "
-                     "--cache, it reuses the features) to add it.")
+            _ml_note("  No accuracy figures saved with this model, so the "
+                     "auto-approve level must be set by hand.")
         return mq
     except Exception as e:
-        _ml_note(f"Could not load mask-QA model from {path}: "
+        _ml_note(f"Automatic mask sizing unavailable — could not load {path}: "
                  f"{_model_load_hint(e)}")
         return None
 
@@ -5333,6 +5330,7 @@ class BBBAnalysisPanel(QWidget):
         self.rawdir_edit.setText(str(defaults.get('raw_dir') or ''))
         self.rawdir_edit.setPlaceholderText(
             "Folder of individual channel TIFFs — C1-image.tif, image_C2.tif, …")
+        self.rawdir_edit.setAccessibleName("Split channel folder")
         raw_row.addWidget(self.rawdir_edit, 1)
         self.rawdir_btn = QPushButton("Browse…")
         self.rawdir_btn.setFixedWidth(90)
@@ -5363,6 +5361,9 @@ class BBBAnalysisPanel(QWidget):
         ch_form.setVerticalSpacing(8)
         self.cd31_combo = channel_combo(defaults.get('cd31', 0), allow_none=False)
         self.cd31_combo.setFixedWidth(CTRL_W)
+        self.cd31_combo.setAccessibleName("CD31 vessel channel")
+        self.cd31_combo.setToolTip(
+            "The channel your vessel stain was imaged in.")
         ch_form.addRow("CD31 (vessels):", self.cd31_combo)
         # Named for the job, not for one stain. Nothing here is specific to
         # microglia -- the channel only sets the colour the picked cells are
@@ -5393,6 +5394,10 @@ class BBBAnalysisPanel(QWidget):
         self.ntracer_spin = QSpinBox()
         self.ntracer_spin.setRange(1, max(1, self.num_channels))
         self.ntracer_spin.setFixedWidth(60)
+        self.ntracer_spin.setAccessibleName("Number of leak tracers")
+        self.ntracer_spin.setToolTip(
+            "How many tracers to measure. Only this many rows below are "
+            "used.")
         nt_row.addWidget(self.ntracer_spin)
         nt_row.addWidget(QLabel(
             "<span style='color:gray'>must be intravascular</span>"))
@@ -5429,10 +5434,16 @@ class BBBAnalysisPanel(QWidget):
             dt = default_tracers[i] if i < len(default_tracers) else {}
             name_edit.setText(dt.get('name', f"tracer{i + 1}"))
             name_edit.setPlaceholderText("e.g. red_dextran")
+            name_edit.setAccessibleName(f"Tracer {i + 1} name")
+            name_edit.setToolTip(
+                "What to call this tracer. It becomes the prefix on that "
+                "tracer's columns in the results.")
             rl.addWidget(name_edit, 1)
             combo = channel_combo(dt.get('channel', min(i + 1, self.num_channels - 1)),
                                   allow_none=False)
             combo.setFixedWidth(CTRL_W)
+            combo.setAccessibleName(f"Tracer {i + 1} channel")
+            combo.setToolTip("Which channel this tracer was imaged in.")
             rl.addWidget(combo)
             tr_v.addWidget(w)
             self.tracer_rows.append((w, name_edit, combo))
@@ -5988,7 +5999,7 @@ class MicrogliaAnalysisGUI(QMainWindow):
             lambda v: setattr(self, 'archive_rejected_masks', bool(v)))
         map_ch_action = advanced_menu.addAction("Map Model Channels...")
         map_ch_action.setToolTip(
-            "Say which channel holds each stain the ML model expects.\n"
+            "Say which channel holds each stain the model expects.\n"
             "Needed when a dataset puts IBA1 or DAPI on different channels "
             "than the images the model was trained on.")
         map_ch_action.triggered.connect(self._ml_channel_map_dialog)
@@ -6129,8 +6140,15 @@ class MicrogliaAnalysisGUI(QMainWindow):
 
         self.pixel_size_x_input = QLineEdit(str(self.pixel_size))
         self.pixel_size_x_input.setFixedWidth(70)
+        self.pixel_size_x_input.setAccessibleName("Pixel size X")
+        self.pixel_size_x_input.setToolTip(
+            "Width of one pixel, in micrometres. Every area and length "
+            "measurement depends on this.")
         self.pixel_size_y_input = QLineEdit(str(self.pixel_size))
         self.pixel_size_y_input.setFixedWidth(70)
+        self.pixel_size_y_input.setAccessibleName("Pixel size Y")
+        self.pixel_size_y_input.setToolTip(
+            "Height of one pixel, in micrometres. Usually the same as X.")
 
         self.pixel_size_link_btn = QPushButton("🔗")
         self.pixel_size_link_btn.setFixedWidth(30)
@@ -6162,6 +6180,10 @@ class MicrogliaAnalysisGUI(QMainWindow):
         channel_layout = QHBoxLayout()
         channel_layout.addWidget(QLabel("Process channel:"))
         self.process_channel_combo = QComboBox()
+        self.process_channel_combo.setAccessibleName("Process channel")
+        self.process_channel_combo.setToolTip(
+            "The channel your cells are stained in. This is the channel "
+            "cleaned, outlined and measured.")
         # Populated for 3 channels up front; _refresh_channel_widgets() re-fills
         # this from the loaded image so 4th+ channels (far-red) are selectable.
         self.process_channel_combo.addItems(["Channel 1", "Channel 2", "Channel 3"])
@@ -6208,6 +6230,10 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.rb_slider.setValue(50)
         rb_layout.addWidget(self.rb_slider)
         self.rb_spinbox = QSpinBox()
+        self.rb_spinbox.setAccessibleName("Rolling ball radius")
+        self.rb_spinbox.setToolTip(
+            "Size of the background features removed, in pixels. Larger "
+            "keeps more of the image; smaller removes more.")
         self.rb_spinbox.setRange(5, 150)
         self.rb_spinbox.setValue(50)
         self.rb_slider.valueChanged.connect(self.rb_spinbox.setValue)
@@ -6229,6 +6255,10 @@ class MicrogliaAnalysisGUI(QMainWindow):
         denoise_layout.setContentsMargins(sub_indent, 0, 0, 0)
         denoise_layout.addWidget(QLabel("Denoise size:"))
         self.denoise_spin = QSpinBox()
+        self.denoise_spin.setAccessibleName("Denoise size")
+        self.denoise_spin.setToolTip(
+            "Strength of the median filter. 3 is gentle, 7 is strong; too "
+            "high erases thin processes.")
         self.denoise_spin.setRange(1, 10)
         self.denoise_spin.setValue(3)
         self.denoise_spin.setSingleStep(1)
@@ -6272,6 +6302,10 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.branch_boost_slider.setTickInterval(20)
         branch_boost_layout.addWidget(self.branch_boost_slider)
         self.branch_boost_spin = QSpinBox()
+        self.branch_boost_spin.setAccessibleName("Branch boost strength")
+        self.branch_boost_spin.setToolTip(
+            "How strongly thin processes are enhanced. 0 is off; too high "
+            "brings up background as well.")
         # MUST match the slider's range. The two are bound to each other, so a
         # spin box still capped at 100 would catch every slider move above it
         # and drag the slider straight back down -- the dial would look like it
@@ -6314,7 +6348,7 @@ class MicrogliaAnalysisGUI(QMainWindow):
         # Auto-outline is locked to Hybrid method only.
         self.auto_outline_method = QComboBox()
         self.auto_outline_method.addItems(["Soma blob (recommended)",
-                                          "Machine learning (trained model)",
+                                          "Automatic (trained model)",
                                           "Threshold", "Region Grow", "Watershed",
                                           "Hybrid"])
         self.auto_outline_method.setCurrentIndex(0)  # Soma blob
@@ -6333,6 +6367,10 @@ class MicrogliaAnalysisGUI(QMainWindow):
         auto_settings.addWidget(QLabel("Method: Hybrid"))
         auto_settings.addWidget(QLabel("Sens:"))
         self.outline_sens_display = QDoubleSpinBox()
+        self.outline_sens_display.setAccessibleName("Outline sensitivity")
+        self.outline_sens_display.setToolTip(
+            "How readily the outline includes a pixel. Higher takes in more "
+            "of the cell; too high runs into neighbours.")
         self.outline_sens_display.setRange(0.01, 90.0)
         self.outline_sens_display.setValue(0.01)
         self.outline_sens_display.setDecimals(2)
@@ -6493,6 +6531,10 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.qa_grid_scroll = QScrollArea()
         self.qa_grid_scroll.setWidgetResizable(True)
         self.qa_grid_scroll.setVisible(False)
+        # Re-tile when the pane changes size. Without this the grid keeps the
+        # layout it was built with, so maximising the window just adds empty
+        # space around thumbnails that stay small.
+        self.qa_grid_scroll.installEventFilter(self)
         mask_tab_layout.addWidget(self.qa_grid_scroll)
 
         self.tabs.addTab(self.mask_tab_container, "Masks")
@@ -6610,6 +6652,9 @@ class MicrogliaAnalysisGUI(QMainWindow):
         zoom_layout.addWidget(self.paint_fill_btn)
 
         self.paint_brush_spin = QSpinBox()
+        self.paint_brush_spin.setAccessibleName("Paint brush size")
+        self.paint_brush_spin.setToolTip(
+            "Width of the paint and erase brush, in pixels.")
         self.paint_brush_spin.setRange(1, 20)
         self.paint_brush_spin.setValue(3)
         self.paint_brush_spin.setSuffix(" px")
@@ -6711,6 +6756,10 @@ class MicrogliaAnalysisGUI(QMainWindow):
         qa_zoom_label = QLabel("QA Autozoom:")
         qa_zoom_label.setToolTip("Zoom level used when auto-centering on masks and somas during QA")
         self.qa_autozoom_spin = QDoubleSpinBox()
+        self.qa_autozoom_spin.setAccessibleName("QA autozoom")
+        self.qa_autozoom_spin.setToolTip(
+            "How far each cell is zoomed in when its mask comes up for "
+            "review.")
         self.qa_autozoom_spin.setRange(1.0, 10.0)
         self.qa_autozoom_spin.setSingleStep(0.5)
         self.qa_autozoom_spin.setValue(3.0)
@@ -13228,7 +13277,7 @@ if __name__ == '__main__':
                 name_edit = QLineEdit(self.channel_names.get(idx, ''))
                 name_edit.setPlaceholderText("name (e.g. IBA1, DAPI)")
                 name_edit.setToolTip(
-                    "Naming a channel also tells the ML model which stain "
+                    "Naming a channel also tells the model which stain "
                     "it holds.\n"
                     "Spelling is flexible: IBA1, Iba-1 and iba 1 all match.")
                 name_edit.setFixedWidth(110)
@@ -15082,13 +15131,13 @@ if __name__ == '__main__':
         _ml = get_ml_outliner()
         for _m in drain_ml_messages():
             self.log(_m)
-        ml_btn = QPushButton("Machine Learning - Trained on your accepted outlines")
+        ml_btn = QPushButton("Automatic mode - Trained on your accepted outlines")
         if _ml is not None:
             ml_btn.clicked.connect(lambda: dialog.done(4))
             ml_btn.setStyleSheet("border: 2px solid #FF9800; font-weight: bold;")
             _d = (_ml.conf_cal or {}).get('top50') or {}
             if not _d:
-                ml_btn.setText("Machine Learning - Trained model (review all)")
+                ml_btn.setText("Automatic mode - Trained model (review all)")
             _tip = ("Outlines with a model trained on the soma outlines you have "
                     "already accepted.\nEach outline gets a confidence score; you "
                     "choose whether to review them all\nor accept the confident "
@@ -15202,7 +15251,7 @@ if __name__ == '__main__':
 
         # Pick the detector the chosen button implies. This used to force soma
         # blob unconditionally, which made every other combo entry unreachable.
-        _want = 'Machine learning' if result == 4 else 'Soma blob'
+        _want = 'Automatic' if result == 4 else 'Soma blob'
         for _i in range(self.auto_outline_method.count()):
             if self.auto_outline_method.itemText(_i).startswith(_want):
                 self.auto_outline_method.setCurrentIndex(_i)
@@ -15317,7 +15366,7 @@ if __name__ == '__main__':
             if outline_img is None or ml_extra is None:
                 if ml_extra is None and not getattr(self, '_ml_ch_warned', False):
                     self._ml_ch_warned = True
-                    self.log(f"   ⚠ ML: this model needs channels "
+                    self.log(f"   ⚠ Automatic mode: this model needs channels "
                              f"{ml.extra_channels} and they are not available "
                              f"in {img_name} — those somas are skipped.")
                 self.failed_auto_outlines.append(qi)
@@ -15364,14 +15413,14 @@ if __name__ == '__main__':
         for _m in drain_ml_messages():
             self.log(_m)
         if ml is None:
-            QMessageBox.warning(self, "Machine Learning",
+            QMessageBox.warning(self, "Automatic Mode",
                                 "No trained model is available.")
             return
 
         from PyQt5.QtWidgets import QDoubleSpinBox
         cal = (ml.conf_cal or {}).get('top50') or {}
         box = QMessageBox(self)
-        box.setWindowTitle("Machine-Learning Outlining")
+        box.setWindowTitle("Automatic Outlining")
         box.setText(
             "Outline with the trained model?\n\n"
             "Each outline gets a confidence score from 0 to 1. Outlines "
@@ -15517,7 +15566,7 @@ if __name__ == '__main__':
                 if not self._soma_has_outline(*k)]
         progress = QProgressDialog("Outlining with the trained model…", "Cancel",
                                    0, len(todo), self)
-        progress.setWindowTitle("Machine-Learning Outlining")
+        progress.setWindowTitle("Automatic Outlining")
         progress.setWindowModality(Qt.WindowModal)
         progress.setMinimumDuration(0)
 
@@ -15550,7 +15599,7 @@ if __name__ == '__main__':
         if self.failed_auto_outlines:
             msg.append(f"{len(self.failed_auto_outlines)} could not be outlined "
                        f"and need manual work.")
-        QMessageBox.information(self, "Machine-Learning Outlining",
+        QMessageBox.information(self, "Automatic Outlining",
                                 "\n".join(msg))
 
         if needs_review:
@@ -16445,7 +16494,7 @@ if __name__ == '__main__':
             name = self.auto_outline_method.currentText()
         except Exception:
             pass
-        if name.startswith('Machine learning'):
+        if name.startswith('Automatic'):
             ml = get_ml_outliner()
             if ml is not None:
                 # feed the raw channel, not the processed image
@@ -16454,7 +16503,7 @@ if __name__ == '__main__':
                 _ex = self._get_ml_extra_channels(_img_data, ml)
                 px_ml = self._get_pixel_size(self.current_image_name)
                 if _ex is None:
-                    self.log(f"ML: this model needs channels "
+                    self.log(f"Automatic mode: this model needs channels "
                              f"{ml.extra_channels}, which this image does not "
                              f"provide — falling back to the soma-blob "
                              f"detector.")
@@ -16621,10 +16670,10 @@ if __name__ == '__main__':
             return
         if res == 2:
             self.ml_channel_map = None
-            self.log("ML channel mapping reset to the model's own channels")
+            self.log("Automatic mode: channel mapping reset to the model's own channels")
             return
         self.ml_channel_map = [cb.currentData() for cb in combos]
-        self.log("ML channel mapping: "
+        self.log("Automatic mode channel mapping: "
                  + ", ".join(f"{n} -> channel {c}"
                              for (n, _), c in zip(roles, self.ml_channel_map)))
 
@@ -16683,7 +16732,7 @@ if __name__ == '__main__':
                 return proc
             if not getattr(self, '_ml_proc_warned', False):
                 self._ml_proc_warned = True
-                self.log("   ⚠ ML: model expects the PROCESSED image but none "
+                self.log("   ⚠ Automatic mode: model expects the PROCESSED image but none "
                          "is loaded — process the images first, or outlines "
                          "will be wrong.")
             return self._get_image_for_outlining(img_data)
@@ -16705,7 +16754,7 @@ if __name__ == '__main__':
                             return raw[:, :, 0]
                         return raw.max(axis=0)
             except Exception as e:
-                self.log(f"   ML: could not read raw image ({e})")
+                self.log(f"   Automatic mode: could not read raw image ({e})")
         color = img_data.get('color_image')
         if color is not None:
             c = np.asarray(color)
@@ -16713,7 +16762,7 @@ if __name__ == '__main__':
                 return c[:, :, idx]
         if not getattr(self, '_ml_raw_warned', False):
             self._ml_raw_warned = True
-            self.log("   ⚠ ML: no raw image available — using the PROCESSED "
+            self.log("   ⚠ Automatic mode: no raw image available — using the PROCESSED "
                      "image instead. The model was trained on raw pixels, so "
                      "outlines will run small.")
         return self._get_image_for_outlining(img_data)
@@ -16782,7 +16831,7 @@ if __name__ == '__main__':
         points = _remove_branch_juts(points, soma)
 
         try:
-            if self.auto_outline_method.currentText().startswith('Machine learning'):
+            if self.auto_outline_method.currentText().startswith('Automatic'):
                 _ml = get_ml_outliner()
                 if _ml is not None:
                     self._record_ml_confidence(img_name, soma_idx,
@@ -17190,7 +17239,7 @@ if __name__ == '__main__':
         _is_ml = False
         try:
             _is_ml = self.auto_outline_method.currentText().startswith(
-                'Machine learning') and get_ml_outliner() is not None
+                'Automatic') and get_ml_outliner() is not None
         except Exception:
             pass
         if not _is_ml and QMessageBox.question(
@@ -17210,7 +17259,7 @@ if __name__ == '__main__':
         ml = None
         ml_threshold = None
         try:
-            if self.auto_outline_method.currentText().startswith('Machine learning'):
+            if self.auto_outline_method.currentText().startswith('Automatic'):
                 ml = get_ml_outliner()
         except Exception:
             ml = None
@@ -17218,7 +17267,7 @@ if __name__ == '__main__':
             thr = ml.accept_threshold('top50')
             cal = (ml.conf_cal.get('top50') or {})
             box = QMessageBox(self)
-            box.setWindowTitle("Machine-Learning Outlining")
+            box.setWindowTitle("Automatic Outlining")
             if thr is None:
                 box.setText(f"Outline {len(pending)} soma(s) with the trained "
                             f"model?\n\nThis model carries no confidence "
@@ -17328,7 +17377,7 @@ if __name__ == '__main__':
             if failed:
                 msg.append(f"{len(failed)} could not be outlined and need "
                            f"manual work.")
-            QMessageBox.information(self, "Machine-Learning Outlining",
+            QMessageBox.information(self, "Automatic Outlining",
                                     "\n".join(msg))
             if needs_review:
                 first = needs_review[0][:2]
@@ -19286,7 +19335,7 @@ if __name__ == '__main__':
 
         prog = QProgressDialog("Sizing cells with the mask model…", "Stop",
                                0, max(total_somas, 1), self)
-        prog.setWindowTitle("ML Mask QA")
+        prog.setWindowTitle("Automatic Mask Sizing")
         prog.setWindowModality(Qt.WindowModal)
         prog.setMinimumDuration(0)
         prog.setValue(0)
@@ -19302,7 +19351,7 @@ if __name__ == '__main__':
                 break
             sig, dapi = self._mq_channels_for(img_data, mq)
             if sig is None:
-                self.log(f"   ⚠ ML QA: could not read channels for {img_name} "
+                self.log(f"   ⚠ Automatic mode: could not read channels for {img_name} "
                          f"— skipped")
                 stats['skipped'] += len({m.get('soma_id')
                                          for m in img_data['masks']})
@@ -19363,7 +19412,7 @@ if __name__ == '__main__':
                         ladder, sig, dapi, soma_mask, pixel_size,
                         centre, neighbours, stats=img_stats)
                 except Exception as e:
-                    self.log(f"   ⚠ ML QA failed on {soma_id}: {e}")
+                    self.log(f"   ⚠ Automatic mode failed on {soma_id}: {e}")
                     stats['skipped'] += 1
                     continue
                 if conf is None:
@@ -19552,7 +19601,7 @@ if __name__ == '__main__':
             self.log(_m)
         if mq is None:
             QMessageBox.warning(
-                self, "ML Mask QA",
+                self, "Automatic Mask Sizing",
                 "No mask-QA model found.\n\nPut mask_qa_model.joblib beside "
                 "MMPS or in your Downloads folder.")
             return False
@@ -19568,7 +19617,7 @@ if __name__ == '__main__':
         gate, apply_decisions = got
 
         self.log("=" * 50)
-        self.log("🤖 ML MASK QA")
+        self.log("🤖 AUTOMATIC MASK SIZING")
         self.log(f"  model: {os.path.basename(mq.path)} — {mq.describe()}")
         t0 = time.time()
         stats = self._run_ml_mask_qa(gate, apply_decisions=apply_decisions)
@@ -19595,7 +19644,7 @@ if __name__ == '__main__':
         self.log("=" * 50)
 
         QMessageBox.information(
-            self, "ML Mask QA",
+            self, "Automatic Mask Sizing",
             f"Sized {stats['scored']} cells.\n\n"
             + (f"{stats['auto']} approved automatically.\n" if apply_decisions
                else "")
@@ -20858,6 +20907,61 @@ if __name__ == '__main__':
             self._show_current_mask()
             self.log("Switched to Single Mask View (Paint/Erase available)")
 
+    def _qa_grid_space(self):
+        """Width and height the thumbnails may fill, in pixels.
+
+        The viewport is the right thing to measure but it is not always
+        ready: the grid is built in the same breath as the scroll area is
+        shown, before Qt has laid the tab out, so the viewport still reports
+        whatever size it had last -- often nothing. The old code fell back to
+        a flat 800x500 whenever that happened, which on a maximised window
+        wasted most of the pane and made every thumbnail about half the size
+        it could have been.
+
+        So take the first candidate that looks real: the viewport, the scroll
+        area, the tab that holds it, then the window.
+        """
+        for w in (self.qa_grid_scroll.viewport(), self.qa_grid_scroll,
+                  getattr(self, 'mask_tab_container', None), self):
+            if w is None:
+                continue
+            sz = w.size()
+            if sz.width() > 200 and sz.height() > 200:
+                return max(sz.width() - 30, 200), max(sz.height() - 120, 200)
+        return 800, 500
+
+    def eventFilter(self, obj, event):
+        """Re-tile the QA grid when its pane is resized.
+
+        Coalesced through a timer: a drag of the window edge emits a resize
+        per frame, and each rebuild redraws every thumbnail.
+        """
+        if obj is getattr(self, 'qa_grid_scroll', None) and \
+                event.type() == QEvent.Resize:
+            t = getattr(self, '_qa_grid_resize_timer', None)
+            if t is None:
+                t = QTimer(self)
+                t.setSingleShot(True)
+                t.timeout.connect(self._qa_grid_relayout)
+                self._qa_grid_resize_timer = t
+            t.start(120)
+        return super().eventFilter(obj, event)
+
+    def _qa_grid_relayout(self):
+        """Re-tile after the pane changed size, so the grid keeps filling it."""
+        if not self.qa_grid_scroll.isVisible():
+            return
+        if getattr(self, '_qa_grid_soma_idx', 0) >= \
+                len(getattr(self, '_qa_soma_order', []) or []):
+            return
+        now = self._qa_grid_space()
+        last = getattr(self, '_qa_grid_last_space', None)
+        # Rebuilding redraws every thumbnail, so only bother when the change
+        # is big enough to alter the tiling.
+        if last and abs(now[0] - last[0]) < 40 and abs(now[1] - last[1]) < 40:
+            return
+        self._show_qa_grid(allow_reviewed=True)
+
     def _show_qa_grid(self, allow_reviewed=False):
         """Show a grid of mask thumbnails for the current soma."""
         if self._qa_grid_soma_idx >= len(self._qa_soma_order):
@@ -21035,12 +21139,8 @@ if __name__ == '__main__':
         # Dynamic thumbnail size: always use 2 rows, fill available space
         n_masks = len(mask_items)
         spacing = 6
-        available_width = self.qa_grid_scroll.viewport().width() - 30
-        available_height = self.qa_grid_scroll.viewport().height() - 120
-        if available_width < 200:
-            available_width = 800
-        if available_height < 200:
-            available_height = 500
+        available_width, available_height = self._qa_grid_space()
+        self._qa_grid_last_space = (available_width, available_height)
 
         # Choose the row/column split that makes the thumbnails LARGEST for the
         # space available. Fixing the grid at two rows forced eight columns for
@@ -21067,8 +21167,15 @@ if __name__ == '__main__':
             size = min(w, h)
             if size > thumb_size:
                 n_cols, n_rows, thumb_size = cols, rows, size
-        thumb_size = int(max(80, min(thumb_size, 500)))
+        thumb_size = int(max(80, thumb_size))
         n_rows = max(1, (n_masks + n_cols - 1) // n_cols)
+
+        # Cap at the larger of 500 and the crop's own resolution. A flat 500
+        # left a wide pane half empty; letting it grow past the pixels that
+        # actually exist would only enlarge the blur. Kept out of the loop
+        # above so that stays pure arithmetic on the space available.
+        _native = max(crop_r2 - crop_r1, crop_c2 - crop_c1)
+        thumb_size = int(min(thumb_size, max(500, _native)))
 
         # Wrapping grid layout for 16+ masks
         from PyQt5.QtWidgets import QGridLayout
