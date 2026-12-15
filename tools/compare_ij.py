@@ -374,11 +374,18 @@ def main():
               % (", ".join("%g" % v for v in sorted(px_from_csv)), a.pixel_size))
 
     def _bare(key):
-        """The column name without the hull-mode tag."""
-        return key.split(' [', 1)[0]
+        """The column name without the hull-mode or vertex-order tag."""
+        return key.split(' [', 1)[0].split(' {', 1)[0]
 
     def _mode(key):
-        return key.split(' [', 1)[1][:-1] if ' [' in key else None
+        base = key.split(' {', 1)[0]
+        return base.split(' [', 1)[1][:-1] if ' [' in base else None
+
+    def _order(key):
+        return key.split(' {', 1)[1][:-1] if ' {' in key else None
+
+    def _strip_order(key):
+        return key.split(' {', 1)[0]
 
     # With both conventions tested, only one of them is the convention the
     # CSV was written with -- the other is expected to differ, and counting
@@ -396,6 +403,24 @@ def main():
                 best, best_n = mode, len(ok)
         print("  -> this CSV was written with the %s convention." % best)
         stats = {k: v for k, v in stats.items() if _mode(k) in (None, best)}
+        exact = [k for k in stats if stats[k][2] == 0]
+
+    # Same again for the vertex ordering: only one can be the order ImageJ
+    # used, and counting the others as failures hides the answer.
+    if len(orders) > 1:
+        print()
+        best, best_n = None, -1
+        for order in orders:
+            keys = [k for k in stats if _order(k) == order]
+            ok = [k for k in keys if stats[k][2] == 0]
+            print("  hull vertices %-6s %d of %d columns exact"
+                  % (order + ':', len(ok), len(keys)))
+            if len(ok) > best_n:
+                best, best_n = order, len(ok)
+        print("  -> this CSV was written with hull vertices in %s order."
+              % best)
+        stats = {k: v for k, v in stats.items() if _order(k) in (None, best)}
+        stats = {_strip_order(k): v for k, v in stats.items()}
         exact = [k for k in stats if stats[k][2] == 0]
 
     print("\n%d of %d columns match exactly." % (len(exact), len(stats)))
