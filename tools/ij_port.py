@@ -215,9 +215,21 @@ def hull_metrics(mask, pixel_size, corners=True):
     perim = float(np.sum(np.hypot(hx[nxt] - hx, hy[nxt] - hy)))
     circ = 4.0 * math.pi * area / (perim * perim) if perim > 0 else float('nan')
 
-    d = np.hypot(hx[:, None] - hx[None, :], hy[:, None] - hy[None, :])
-    i, j = np.unravel_index(int(np.argmax(d)), d.shape)
-    max_span = float(d[i, j])
+    # Scanned the way the Jython scans it: i outer, j from i+1, and a
+    # STRICTLY greater test, so a tie keeps the earlier pair. Vectorising
+    # this resolved ties by flattened-array order instead, which picks a
+    # different axis when two vertex pairs are the same distance apart --
+    # the span is then identical but the perpendicular width measured
+    # against it is not, and only the ratio moves.
+    max_span, i, j = 0.0, 0, 0
+    for ii in range(len(hull)):
+        for jj in range(ii + 1, len(hull)):
+            dx = hx[jj] - hx[ii]
+            dy = hy[jj] - hy[ii]
+            dist = math.sqrt(dx * dx + dy * dy)
+            if dist > max_span:
+                max_span, i, j = dist, ii, jj
+    max_span = float(max_span)
     if max_span > 0:
         ax_dx, ax_dy = hx[j] - hx[i], hy[j] - hy[i]
         ax_len = math.hypot(ax_dx, ax_dy)

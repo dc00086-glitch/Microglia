@@ -128,6 +128,10 @@ def main():
                          'when that fails. "both" reports each separately, '
                          'which is how you find out which one your CSV came '
                          'from.')
+    ap.add_argument('--cell', default=None,
+                    help='show every value for one cell by name, Fiji beside '
+                         'the port, instead of the summary. Use it to chase '
+                         'a column that disagrees on only a few cells.')
     ap.add_argument('--worst', type=int, default=5,
                     help='list this many worst-disagreeing cells per column')
     a = ap.parse_args()
@@ -160,6 +164,8 @@ def main():
     for row in rows:
         if a.limit and done >= a.limit:
             break
+        if a.cell and a.cell not in (row.get('cell_name') or ''):
+            continue
         mask_file = mask_name_for(row)
         path = os.path.join(masks_dir, mask_file)
         if not mask_file or not os.path.exists(path):
@@ -270,18 +276,47 @@ def main():
         print("\nPixel size taken from the CSV: %s µm (not the %g passed in)."
               % (", ".join("%g" % v for v in sorted(px_from_csv)), a.pixel_size))
 
+    def _bare(key):
+        """The column name without the hull-mode tag."""
+        return key.split(' [', 1)[0]
+
+    def _mode(key):
+        return key.split(' [', 1)[1][:-1] if ' [' in key else None
+
+    # With both conventions tested, only one of them is the convention the
+    # CSV was written with -- the other is expected to differ, and counting
+    # it as a failure buries the answer. Report per convention and name the
+    # winner.
+    if len(modes) > 1:
+        print()
+        best, best_n = None, -1
+        for mode in modes:
+            keys = [k for k in stats if _mode(k) == mode]
+            ok = [k for k in keys if stats[k][2] == 0]
+            print("  hull as pixel %-8s %d of %d columns exact"
+                  % (mode + ':', len(ok), len(keys)))
+            if len(ok) > best_n:
+                best, best_n = mode, len(ok)
+        print("  -> this CSV was written with the %s convention." % best)
+        stats = {k: v for k, v in stats.items() if _mode(k) in (None, best)}
+        exact = [k for k in stats if stats[k][2] == 0]
+
     print("\n%d of %d columns match exactly." % (len(exact), len(stats)))
     if len(exact) == len(stats):
         print("Every column agrees to the precision the CSV was written at.")
     else:
-        # Worth saying outright, because it looks like a dozen broken columns
-        # and is one wrong number on the command line.
-        px_ok = [k for k in exact if k.endswith('_px')
-                 or k == 'fractal_foreground_pixels']
-        um_bad = [k for k in stats if k not in exact
-                  and ('_um' in k or k in ('hull_density', 'hull_circularity'))]
-        if px_ok and um_bad and not [k for k in stats
-                                     if k not in exact and k.endswith('_px')]:
+        # A wrong pixel size leaves every pixel column perfect and moves
+        # every micron one. Worth naming, because it looks like a dozen
+        # broken columns and is one wrong number on the command line.
+        # The suffix test runs on the bare name: the mode tag is appended
+        # after it, so testing the full key matched nothing and this fired
+        # when it should not have.
+        px_cols = [k for k in stats if _bare(k).endswith('_px')
+                   or _bare(k) == 'fractal_foreground_pixels']
+        um_cols = [k for k in stats if '_um' in _bare(k)]
+        px_bad = [k for k in px_cols if k not in exact]
+        um_bad = [k for k in um_cols if k not in exact]
+        if px_cols and um_bad and not px_bad:
             print("\nEvery pixel column agrees and the micron ones do not. "
                   "That is what a wrong\n--pixel-size looks like, not a "
                   "difference in method -- check the value the Fiji\nrun was "
