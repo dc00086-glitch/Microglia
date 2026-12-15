@@ -7920,9 +7920,9 @@ def analyzeOneSholl(maskPath, centroid, startRad, stepSize, pixelSize, saveLoc, 
         ys = lStats.getYvalues()
         profPath = os.path.join(saveLoc, cellName + "_profile.csv")
         pf = open(profPath, "w")
-        pf.write("radius_um,intersections\n")
+        pf.write("radius_um,intersections\\n")
         for pi in range(len(xs)):
-            pf.write(str(xs[pi]) + "," + str(ys[pi]) + "\n")
+            pf.write(str(xs[pi]) + "," + str(ys[pi]) + "\\n")
         pf.close()
     except Exception as e:
         print("  WARNING: could not write Sholl profile: " + str(e))
