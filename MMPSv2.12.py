@@ -6327,11 +6327,11 @@ class MicrogliaAnalysisGUI(QMainWindow):
         layout.addWidget(param_group)
         batch_group = QGroupBox("3. Batch Processing")
         batch_layout = QVBoxLayout()
-        self.process_selected_btn = QPushButton("Process Selected Images")
+        self.process_selected_btn = QPushButton("Process Images")
         self.process_selected_btn.clicked.connect(self.process_selected_images)
         self.process_selected_btn.setEnabled(False)
         batch_layout.addWidget(self.process_selected_btn)
-        self.batch_pick_somas_btn = QPushButton("Pick Somas (All Images)")
+        self.batch_pick_somas_btn = QPushButton("Pick Somas")
         self.batch_pick_somas_btn.clicked.connect(self.start_batch_soma_picking)
         self.batch_pick_somas_btn.setEnabled(False)
         batch_layout.addWidget(self.batch_pick_somas_btn)
@@ -6428,7 +6428,7 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.outline_controls_widget.setVisible(False)
         batch_layout.addWidget(self.outline_controls_widget)
         
-        self.batch_generate_masks_btn = QPushButton("Generate All Masks")
+        self.batch_generate_masks_btn = QPushButton("Generate Masks")
         self.batch_generate_masks_btn.clicked.connect(self.batch_generate_masks)
         self.batch_generate_masks_btn.setEnabled(False)
         batch_layout.addWidget(self.batch_generate_masks_btn)
@@ -6441,9 +6441,9 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.clear_masks_btn.setStyleSheet(self._qa_action_css("#F44336"))
 
         # Full Pipeline lives in the Advanced menu (see _build_menu_bar) and
-        # Auto QA is the first question "QA All Masks" asks, so neither takes a
+        # Auto QA is the first question "QA Masks" asks, so neither takes a
         # slot in the ordinary step-by-step panel any more.
-        self.batch_qa_btn = QPushButton("QA All Masks")
+        self.batch_qa_btn = QPushButton("QA Masks")
         self.batch_qa_btn.clicked.connect(self.start_batch_qa)
         self.batch_qa_btn.setEnabled(False)
         self.batch_qa_btn.setToolTip(
@@ -6467,7 +6467,7 @@ class MicrogliaAnalysisGUI(QMainWindow):
             "Approve all remaining unreviewed masks at once.\n"
             "Useful for large datasets (22k+ images) where manual QA is impractical.")
 
-        self.batch_calculate_btn = QPushButton("Calculate Simple Characteristics")
+        self.batch_calculate_btn = QPushButton("Measure Morphology")
         self.batch_calculate_btn.clicked.connect(self.batch_calculate_morphology)
         self.batch_calculate_btn.setEnabled(False)
         batch_layout.addWidget(self.batch_calculate_btn)
@@ -9656,12 +9656,12 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
         """Return a hint about what the user should do next."""
         hints = {
             'none': 'Load images and select an output folder to begin.',
-            'loaded': 'Select images and click "Process Selected Images".',
+            'loaded': 'Select images and click "Process Images".',
             'processed': 'Click "Pick Somas" to mark cell bodies.',
             'somas_picked': 'Click "Outline Somas" to trace soma boundaries.',
-            'outlined': 'Click "Generate All Masks" to create analysis masks.',
-            'masks_generated': 'Click "QA All Masks" to review masks.',
-            'qa_complete': 'Click "Calculate Simple Characteristics" or import ImageJ results.',
+            'outlined': 'Click "Generate Masks" to create analysis masks.',
+            'masks_generated': 'Click "QA Masks" to review masks.',
+            'qa_complete': 'Click "Measure Morphology" or import ImageJ results.',
             'analyzed': 'Analysis complete. Export results or import ImageJ results.',
         }
         return hints.get(step, '')
@@ -12511,7 +12511,8 @@ if __name__ == '__main__':
                 # checkbox, and two ticks side by side read as two separate
                 # settings when only one of them can be clicked.
                 item = QListWidgetItem(
-                    f"{icon} {self._list_display_name(img_name)} [{status}]")
+                    f"{icon} {self._list_display_name(img_name)}"
+                    f"  [{self._status_word(status)}]")
                 item.setToolTip(img_name)
                 item.setData(Qt.UserRole, img_name)
                 item.setCheckState(Qt.Checked if img_session.get('selected') else Qt.Unchecked)
@@ -12606,7 +12607,7 @@ if __name__ == '__main__':
             note = ""
             if n_with_processed < n_loaded:
                 n_need = n_loaded - n_with_processed
-                note += f"\n{n_need} image(s) need re-processing (Run 'Process Selected Images')."
+                note += f"\n{n_need} image(s) need re-processing (Run 'Process Images')."
             if n_mask_files > 0:
                 note += f"\n{n_mask_files} mask TIFFs found on disk (ready for ImageJ)."
 
@@ -13133,14 +13134,17 @@ if __name__ == '__main__':
         )),
     )
 
+    # Colour, dot, status key, and what reaching it means. The name shown is
+    # looked up in STATUS_WORDS, so the legend always calls a stage what the
+    # list rows call it.
     STATUS_LEGEND = (
-        ("#808080", "\u26aa", "Loaded", "Images are open"),
-        ("#009600", "\U0001f7e2", "Processed", "Background removed"),
-        ("#0064C8", "\U0001f535", "Somas picked", "Cell centres marked"),
-        ("#C89600", "\U0001f7e1", "Somas outlined", "Cell bodies outlined"),
-        ("#FF8C00", "\U0001f7e0", "Masks generated", "Masks made at each size"),
-        ("#800080", "\U0001f7e3", "Masks reviewed", "Sizes approved or rejected"),
-        ("#00B400", "\u2705", "Analysed", "Measurements written"),
+        ("#808080", "\u26aa", "loaded", "Images are open"),
+        ("#009600", "\U0001f7e2", "processed", "Background removed"),
+        ("#0064C8", "\U0001f535", "somas_picked", "Cell centres marked"),
+        ("#C89600", "\U0001f7e1", "outlined", "Cell bodies outlined"),
+        ("#FF8C00", "\U0001f7e0", "masks_generated", "Masks made at each size"),
+        ("#800080", "\U0001f7e3", "qa_complete", "Sizes approved or rejected"),
+        ("#00B400", "\u2705", "analyzed", "Measurements written"),
     )
 
     def show_legend(self):
@@ -13167,8 +13171,9 @@ if __name__ == '__main__':
         blocks = [(len(self.STATUS_LEGEND) + 2,
                    "<h3 style='margin-top:0;'>Status colours</h3>" + _table([
                        f"<tr><td style='color:{c};white-space:nowrap;'>"
-                       f"<b>{i} {n}</b></td><td>&nbsp;{meaning}</td></tr>"
-                       for c, i, n, meaning in self.STATUS_LEGEND]))]
+                       f"<b>{i} {self._status_word(k)}</b></td>"
+                       f"<td>&nbsp;{meaning}</td></tr>"
+                       for c, i, k, meaning in self.STATUS_LEGEND]))]
         for section, keys in self.SHORTCUTS:
             blocks.append((len(keys) + 2,
                            f"<h3 style='margin-top:0;'>{section}</h3>" + _table(
@@ -14628,7 +14633,8 @@ if __name__ == '__main__':
 
                 status_icon = status_icons.get(status, '⚪')
                 item.setText(f"{status_icon} "
-                             f"{self._list_display_name(img_name)} [{status}]")
+                             f"{self._list_display_name(img_name)}"
+                             f"  [{self._status_word(status)}]")
                 item.setToolTip(img_name)
 
                 # Color code the item based on status
@@ -19800,6 +19806,9 @@ if __name__ == '__main__':
     def _begin_mask_qa(self):
         """Start the QA pass itself. Call this, not start_batch_qa, from code
         that has already settled how the cells get sized."""
+        # When this run began, so the progress bar can estimate from the pace
+        # actually being worked at rather than a guess.
+        self._qa_run_started = time.time()
         # Flatten all masks from all images
         self.all_masks_flat = []
         for img_name, img_data in self.images.items():
@@ -19939,7 +19948,8 @@ if __name__ == '__main__':
                 if all(self.all_masks_flat[fi]['mask_data'].get('approved') is not None
                        for fi in self._qa_soma_mask_index.get(sk, []))
             )
-            self.mask_qa_progress_bar.setFormat("%v / %m somas reviewed")
+            self.mask_qa_progress_bar.setFormat(
+                self._qa_progress_format(reviewed_somas, total_somas))
             self.mask_qa_progress_bar.setMaximum(total_somas)
             self.mask_qa_progress_bar.setValue(reviewed_somas)
 
@@ -20946,7 +20956,8 @@ if __name__ == '__main__':
                 if all(self.all_masks_flat[fi]['mask_data'].get('approved') is not None
                        for fi in self._qa_soma_mask_index.get(sk, []))
             )
-            self.mask_qa_progress_bar.setFormat("%v / %m somas reviewed")
+            self.mask_qa_progress_bar.setFormat(
+                self._qa_progress_format(reviewed_somas, total_somas))
             self.mask_qa_progress_bar.setMaximum(total_somas)
             self.mask_qa_progress_bar.setValue(reviewed_somas)
 
@@ -21058,6 +21069,47 @@ if __name__ == '__main__':
         if cut and len(stem) > cut:
             stem = stem[:-cut].rstrip(' _-.')
         return stem or img_name
+
+    def _qa_progress_format(self, done, total, noun="somas"):
+        """The progress text, with an estimate once there is one to make.
+
+        "3 / 125" says where you are but not whether this is a five minute
+        job or an hour. The rate is measured from this run rather than
+        assumed, because it depends on the cells and on who is reviewing.
+        """
+        base = "%v / %m " + noun + " reviewed"
+        start = getattr(self, '_qa_run_started', None)
+        if start is None or done <= 0 or done >= total:
+            return base
+        # Ignore the first few: the pace early on is dominated by getting
+        # oriented, and an estimate from two cells is noise.
+        if done < 3:
+            return base
+        per = (time.time() - start) / float(done)
+        left = per * (total - done)
+        if left < 90:
+            est = "under a minute left"
+        elif left < 5400:
+            est = f"about {int(round(left / 60.0))} min left"
+        else:
+            est = f"about {left / 3600.0:.1f} h left"
+        return base + "  \u00b7  " + est
+
+    # What each status is called on a list row. The internal names are fine
+    # in the session file but read as code in the interface, and
+    # "masks_generated" is now the longest thing on a row.
+    STATUS_WORDS = {
+        'loaded': 'loaded',
+        'processed': 'processed',
+        'somas_picked': 'somas',
+        'outlined': 'outlined',
+        'masks_generated': 'masks',
+        'qa_complete': 'reviewed',
+        'analyzed': 'analysed',
+    }
+
+    def _status_word(self, status):
+        return self.STATUS_WORDS.get(status, status)
 
     def _qa_grid_space(self):
         """Width and height the thumbnails may fill, in pixels.
