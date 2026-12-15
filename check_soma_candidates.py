@@ -95,6 +95,92 @@ def load_channel(path, channel):
     return a[:, :, channel - 1].astype(np.float64)
 
 
+def otsu_level(ch, classes=3, level=-1):
+    """An Otsu threshold that survives a three-population image.
+
+    Two-class Otsu assumes the histogram has two humps. A tissue section has
+    three -- background, tissue, and the bright structures -- so the single
+    split lands between whichever pair dominates, and that changes per image.
+    Measured across four of these: 46.1, 14.4, 48.1 and 122.5, the last of
+    which passed 0.0% of pixels and proposed nothing at all.
+
+    Three-class Otsu returns two thresholds and the upper one separates the
+    bright structures from the tissue, which is the question being asked.
+    """
+    from skimage.filters import threshold_multiotsu, threshold_otsu
+    pos = ch[ch > 0]
+    if pos.size < 256 or float(pos.min()) == float(pos.max()):
+        return float(pos.max()) if pos.size else 0.0
+    try:
+        return float(threshold_multiotsu(pos, classes=int(classes))[level])
+    except Exception:
+        return float(threshold_otsu(pos))
+
+
+def propose_coloc(sig, dapi, pixel_size_um, nuc_min_um, nuc_max_um,
+                  coverage, soma_um, classes=3, explain=None):
+    """Candidates where a nucleus coincides with the microglia stain.
+
+    The litmus a microglial soma actually satisfies: a nucleus, with IBA1
+    around it. Earlier this was asked as "does this nucleus sit on a stained
+    component of at least 20 um2", which broke whenever the stain thresholded
+    into fragments -- a real soma whose stain came apart into six pieces was
+    rejected for having none big enough.
+
+    Asking instead what FRACTION of a soma-sized disc around the nucleus is
+    stained does not care how that stain is divided up, so fragmentation costs
+    nothing. Nuclei are size-filtered, since a nucleus has a known size and
+    most of what clears a threshold does not.
+    """
+    from scipy import ndimage as _ndi
+    E = explain if explain is not None else {}
+
+    t_d = otsu_level(dapi, classes)
+    t_s = otsu_level(sig, classes)
+    dm, sm = dapi > t_d, sig > t_s
+    E.update(dapi_thr=t_d, dapi_frac=float(dm.mean()),
+             stain_thr=t_s, stain_frac=float(sm.mean()))
+    if not dm.any() or not sm.any():
+        E['stopped'] = 'nothing cleared one of the thresholds'
+        return np.empty((0, 2))
+
+    lab, n = _ndi.label(dm)
+    E['nuclei_raw'] = int(n)
+    if n == 0:
+        E['stopped'] = 'no nuclei'
+        return np.empty((0, 2))
+    px2 = pixel_size_um ** 2
+    lo = np.pi * (nuc_min_um / 2.0) ** 2 / px2
+    hi = np.pi * (nuc_max_um / 2.0) ** 2 / px2
+    sizes = np.bincount(lab.ravel())
+    keep = [i for i in range(1, len(sizes)) if lo <= sizes[i] <= hi]
+    E['nuclei_sized'] = len(keep)
+    if not keep:
+        E['stopped'] = 'no nucleus of a plausible size'
+        return np.empty((0, 2))
+
+    cen = _ndi.center_of_mass(dm, lab, keep)
+    rad = max(int(round((soma_um / 2.0) / pixel_size_um)), 2)
+    H, W = sig.shape
+    yy, xx = np.ogrid[-rad:rad + 1, -rad:rad + 1]
+    disc = (yy * yy + xx * xx) <= rad * rad
+    out, rejected = [], 0
+    for (cy, cx) in cen:
+        r, c = int(round(cy)), int(round(cx))
+        r0, r1 = max(r - rad, 0), min(r + rad + 1, H)
+        c0, c1 = max(c - rad, 0), min(c + rad + 1, W)
+        d = disc[r0 - (r - rad):r1 - (r - rad), c0 - (c - rad):c1 - (c - rad)]
+        win = sm[r0:r1, c0:c1]
+        if d.shape != win.shape or not d.any():
+            continue
+        if float(win[d].mean()) >= coverage:
+            out.append((float(r), float(c)))
+        else:
+            rejected += 1
+    E['rejected_uncovered'] = rejected
+    return np.asarray(out) if out else np.empty((0, 2))
+
+
 def propose_blobness(img, pixel_size_um, min_um, max_um, threshold,
                      n_scales=5):
     """Candidate somas by SHAPE rather than brightness.
@@ -294,14 +380,30 @@ def main():
                     help='try a grid of --threshold and --nms-um values and '
                          'report recall against candidates per pick for each, '
                          'instead of measuring one setting')
+    ap.add_argument('--nuc-min-um', type=float, default=4.0,
+                    help='smallest nucleus diameter to accept (coloc)')
+    ap.add_argument('--nuc-max-um', type=float, default=12.0,
+                    help='largest nucleus diameter to accept (coloc)')
+    ap.add_argument('--coverage', type=float, default=0.35,
+                    help='fraction of a soma-sized disc around the nucleus '
+                         'that must be stained (coloc)')
+    ap.add_argument('--otsu-classes', type=int, default=3,
+                    help='populations Otsu splits the histogram into. Two '
+                         'assumes background and signal; a tissue section '
+                         'also has the tissue itself, and the upper of the '
+                         'two thresholds three classes give is the one that '
+                         'isolates the bright structures')
+    ap.add_argument('--soma-um', type=float, default=8.8,
+                    help='typical soma diameter, for the coverage disc')
     ap.add_argument('--method', default='dog',
-                    choices=('dog', 'dapi', 'blobness'),
+                    choices=('dog', 'dapi', 'blobness', 'coloc'),
                     help="dog = difference-of-Gaussians on the stain alone. "
                          "dapi = a nucleus sitting on enough stain. "
                          "blobness = Hessian shape, which answers whether "
-                         "something is blob-shaped rather than merely bright, "
-                         "and so passes over the process crossings a "
-                         "brightness filter fires on.")
+                         "something is blob-shaped rather than merely bright. "
+                         "coloc = a nucleus with stain around it, thresholded "
+                         "by three-class Otsu and scored by how much of a "
+                         "soma-sized disc is stained.")
     ap.add_argument('--dapi-channel', type=int, default=3,
                     help='1-based nuclear channel (dapi method)')
     ap.add_argument('--min-area-um2', type=float, default=20.0,
@@ -330,9 +432,18 @@ def main():
 
     tol_px = a.tolerance_um / a.pixel_size
     if a.sweep:
-        grid_t = ((0.02, 0.05, 0.10, 0.20, 0.35) if a.method == 'blobness'
-                  else (0.01, 0.02, 0.04, 0.08, 0.15))
-        _prop = (propose_blobness if a.method == 'blobness' else propose)
+        if a.method == 'coloc':
+            grid_t = (0.15, 0.25, 0.35, 0.50, 0.65)   # coverage fractions
+        elif a.method == 'blobness':
+            grid_t = (0.02, 0.05, 0.10, 0.20, 0.35)
+        else:
+            grid_t = (0.01, 0.02, 0.04, 0.08, 0.15)
+        if a.method == 'coloc':
+            def _prop(im, px, lo, hi, t, _dap=None):
+                return propose_coloc(im, _dap, px, a.nuc_min_um, a.nuc_max_um,
+                                     t, a.soma_um, a.otsu_classes)
+        else:
+            _prop = (propose_blobness if a.method == 'blobness' else propose)
         grid_n = (0.0, 3.0, 4.4, 6.0)
         acc = {(t, nn): [0, 0, 0] for t in grid_t for nn in grid_n}
         tol_px = a.tolerance_um / a.pixel_size
@@ -353,9 +464,18 @@ def main():
                     continue
                 n_img += 1
                 pa = np.asarray(pts, dtype=float)
+                dap_s = None
+                if a.method == 'coloc':
+                    try:
+                        dap_s = load_channel(path, a.dapi_channel)
+                    except Exception:
+                        continue
                 for t in grid_t:
-                    base_c = _prop(img, a.pixel_size, a.min_soma_um,
-                                   a.max_soma_um, t)
+                    base_c = (_prop(img, a.pixel_size, a.min_soma_um,
+                                    a.max_soma_um, t, dap_s)
+                              if a.method == 'coloc'
+                              else _prop(img, a.pixel_size, a.min_soma_um,
+                                         a.max_soma_um, t))
                     for nn in grid_n:
                         cc = merge_near(base_c, img, a.pixel_size, nn)
                         found = 0
@@ -375,7 +495,8 @@ def main():
         print(f"\n{'=' * 64}")
         print(f"Detector sweep ({a.method}) over {n_img} images, matching "
               f"within {a.tolerance_um:g} µm")
-        print(f"  {'threshold':>10} {'merge µm':>9} {'recall':>8} "
+        print(f"  {'coverage' if a.method == 'coloc' else 'threshold':>10} "
+              f"{'merge µm':>9} {'recall':>8} "
               f"{'cands/pick':>11} {'cands/image':>12}")
         for t in grid_t:
             for nn in grid_n:
@@ -424,6 +545,18 @@ def main():
                 ex = {}
                 cands = propose_dapi(img, dap, a.pixel_size, a.min_area_um2,
                                      a.sig_scale, a.dapi_scale, explain=ex)
+                if a.explain and len(explained) < a.explain:
+                    explained.append((base, len(pts), len(cands), ex))
+            elif a.method == 'coloc':
+                try:
+                    dap = load_channel(path, a.dapi_channel)
+                except Exception as e:
+                    print(f"    {base}: nuclear channel — {e}")
+                    continue
+                ex = {}
+                cands = propose_coloc(img, dap, a.pixel_size, a.nuc_min_um,
+                                      a.nuc_max_um, a.coverage, a.soma_um,
+                                      a.otsu_classes, explain=ex)
                 if a.explain and len(explained) < a.explain:
                     explained.append((base, len(pts), len(cands), ex))
             elif a.method == 'blobness':
@@ -498,15 +631,22 @@ def main():
 
     if explained:
         print(f"\n{'=' * 60}")
-        print("How the dapi method reached its answer, per image:")
+        print(f"How the {a.method} method reached its answer, per image:")
         for base, n_picks, n_cands, e in explained:
             print(f"\n  {base[:54]}")
             print(f"    you picked {n_picks}, it proposed {n_cands}")
             print(f"    stain  threshold {e.get('stain_thr', 0):7.1f}  "
                   f"{100 * e.get('stain_frac', 0):5.1f}% of pixels pass")
             print(f"    nuclei threshold {e.get('dapi_thr', 0):7.1f}  "
-                  f"{100 * e.get('dapi_frac', 0):5.1f}% of pixels pass, "
-                  f"{e.get('nuclei', 0)} nuclei found")
+                  f"{100 * e.get('dapi_frac', 0):5.1f}% of pixels pass"
+                  + (f", {e['nuclei']} nuclei found" if 'nuclei' in e else ""))
+            if 'nuclei_raw' in e:
+                print(f"    nuclei {e['nuclei_raw']} found, "
+                      f"{e.get('nuclei_sized', 0)} of a plausible size "
+                      f"({a.nuc_min_um:g}-{a.nuc_max_um:g} µm)")
+            if e.get('rejected_uncovered'):
+                print(f"    rejected {e['rejected_uncovered']} nuclei with "
+                      f"under {100 * a.coverage:.0f}% of their disc stained")
             if 'stain_components' in e:
                 print(f"    stained pieces {e['stain_components']}, of which "
                       f"{e['big_enough']} reach {a.min_area_um2:g} µm² "
