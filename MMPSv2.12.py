@@ -3947,7 +3947,7 @@ class InteractiveImageLabel(QLabel):
             self.zoom_level = max(self.min_zoom, min(self.max_zoom, zoom_level))
             self._update_display()
             if self.parent_widget and hasattr(self.parent_widget, 'zoom_level_label'):
-                self.parent_widget.zoom_level_label.setText(f"{self.zoom_level:.1f}x")
+                self.parent_widget.zoom_level_label.setText(f"Zoom {self.zoom_level:.1f}x")
 
     def _get_pan_offset(self):
         """Calculate pan offset based on view center"""
@@ -4319,7 +4319,7 @@ class InteractiveImageLabel(QLabel):
 
         # Update parent's zoom label if available
         if self.parent_widget and hasattr(self.parent_widget, 'zoom_level_label'):
-            self.parent_widget.zoom_level_label.setText(f"{self.zoom_level:.1f}x")
+            self.parent_widget.zoom_level_label.setText(f"Zoom {self.zoom_level:.1f}x")
 
     def _paint_at(self, coords):
         """Fill mask pixels in a circle around coords."""
@@ -6442,7 +6442,7 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.clear_masks_btn.clicked.connect(self.clear_all_masks)
         self.clear_masks_btn.setEnabled(False)
         self.clear_masks_btn.setVisible(False)
-        self.clear_masks_btn.setStyleSheet("border: 2px solid #F44336; font-weight: bold; padding: 4px 10px;")
+        self.clear_masks_btn.setStyleSheet(self._qa_action_css("#F44336"))
 
         # Full Pipeline lives in the Advanced menu (see _build_menu_bar) and
         # Auto QA is the first question "QA All Masks" asks, so neither takes a
@@ -6458,7 +6458,7 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.undo_qa_btn.clicked.connect(self.undo_last_qa)
         self.undo_qa_btn.setEnabled(False)
         self.undo_qa_btn.setToolTip("Reset all mask approvals and restart QA")
-        self.undo_qa_btn.setStyleSheet("border: 2px solid #FF9800;")
+        self.undo_qa_btn.setStyleSheet(self._qa_action_css("#FF9800"))
         self.undo_qa_btn.setVisible(False)
 
         # Approve All button — created here but placed in right panel zoom bar
@@ -6466,7 +6466,7 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.approve_all_btn.clicked.connect(self._approve_all_remaining)
         self.approve_all_btn.setEnabled(False)
         self.approve_all_btn.setVisible(False)
-        self.approve_all_btn.setStyleSheet("QPushButton { border: 2px solid #4CAF50; font-weight: bold; }")
+        self.approve_all_btn.setStyleSheet(self._qa_action_css("#4CAF50"))
         self.approve_all_btn.setToolTip(
             "Approve all remaining unreviewed masks at once.\n"
             "Useful for large datasets (22k+ images) where manual QA is impractical.")
@@ -6629,7 +6629,7 @@ class MicrogliaAnalysisGUI(QMainWindow):
 
         # Zoom hint row
         zoom_layout = QHBoxLayout()
-        zoom_hint = QLabel("Z + Left-click: zoom in, Z + Right-click: zoom out, U: reset, M: measure, ?: help")
+        zoom_hint = QLabel("Z + click to zoom, U to reset  ·  press ? for all shortcuts")
         zoom_hint.setStyleSheet("color: palette(dark); font-size: 10px;")
         zoom_layout.addWidget(zoom_hint)
         zoom_layout.addStretch()
@@ -6638,7 +6638,7 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.regen_masks_btn = QPushButton("Redo Masks (This Image)")
         self.regen_masks_btn.clicked.connect(self.regenerate_masks_current_image)
         self.regen_masks_btn.setVisible(False)
-        self.regen_masks_btn.setStyleSheet("border: 2px solid #FF9800; font-weight: bold; padding: 4px 10px;")
+        self.regen_masks_btn.setStyleSheet(self._qa_action_css("#FF9800"))
         self.regen_masks_btn.setToolTip("Regenerate masks for this image with different settings")
         zoom_layout.addWidget(self.regen_masks_btn)
 
@@ -6649,8 +6649,8 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.paint_fill_btn.setToolTip("Click and drag to paint mask pixels onto gaps")
         self.paint_fill_btn.toggled.connect(self._toggle_paint_mode)
         self.paint_fill_btn.setStyleSheet(
-            "QPushButton:checked { border: 2px solid #2196F3; background: #2196F3; color: white; font-weight: bold; padding: 4px 10px; }"
-            "QPushButton { padding: 4px 10px; }")
+            self._qa_action_css("#2196F3")
+            + "QPushButton:checked { background: #2196F3; color: white; }")
         zoom_layout.addWidget(self.paint_fill_btn)
 
         self.paint_brush_spin = QSpinBox()
@@ -6660,7 +6660,6 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.paint_brush_spin.setRange(1, 20)
         self.paint_brush_spin.setValue(3)
         self.paint_brush_spin.setSuffix(" px")
-        self.paint_brush_spin.setToolTip("Brush radius for paint fill")
         self.paint_brush_spin.setVisible(False)
         self.paint_brush_spin.setFixedWidth(70)
         self.paint_brush_spin.valueChanged.connect(
@@ -6673,8 +6672,8 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.paint_erase_btn.setToolTip("Click and drag to remove stray mask pixels")
         self.paint_erase_btn.toggled.connect(self._toggle_erase_mode)
         self.paint_erase_btn.setStyleSheet(
-            "QPushButton:checked { border: 2px solid #F44336; background: #F44336; color: white; font-weight: bold; padding: 4px 10px; }"
-            "QPushButton { padding: 4px 10px; }")
+            self._qa_action_css("#F44336")
+            + "QPushButton:checked { background: #F44336; color: white; }")
         zoom_layout.addWidget(self.paint_erase_btn)
 
         # Clear All Masks + Undo QA + Approve All + Switch Mode — visible during QA
@@ -6686,11 +6685,11 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.qa_switch_mode_btn.clicked.connect(self._toggle_qa_mode)
         self.qa_switch_mode_btn.setVisible(False)
         self.qa_switch_mode_btn.setToolTip("Switch between Grid View (fast) and Single Mask View (paint/erase)")
-        self.qa_switch_mode_btn.setStyleSheet("QPushButton { padding: 4px 10px; }")
+        self.qa_switch_mode_btn.setStyleSheet(self._qa_action_css())
         zoom_layout.addWidget(self.qa_switch_mode_btn)
 
-        self.zoom_level_label = QLabel("1.0x")
-        self.zoom_level_label.setFixedWidth(50)
+        self.zoom_level_label = QLabel("Zoom 1.0x")
+        self.zoom_level_label.setFixedWidth(72)
         self.zoom_level_label.setStyleSheet("color: palette(dark); font-size: 10px;")
         zoom_layout.addWidget(self.zoom_level_label)
         layout.addLayout(zoom_layout)
@@ -13695,7 +13694,7 @@ if __name__ == '__main__':
         for label in [self.original_label, self.preview_label, self.processed_label, self.mask_label]:
             if label:
                 label.reset_zoom()
-        self.zoom_level_label.setText("1.0x")
+        self.zoom_level_label.setText("Zoom 1.0x")
 
     def update_display(self):
         """Update the display with current brightness/contrast settings"""
@@ -20999,6 +20998,19 @@ if __name__ == '__main__':
 
             self._show_current_mask()
             self.log("Switched to Single Mask View (Paint/Erase available)")
+
+    # One style for every button in the QA action row. They each carried
+    # their own, differing in padding, weight and whether there was a border
+    # at all -- and a button without a 2px border is shorter than one with
+    # it, so the row came out ragged in both directions. The colour is the
+    # only thing that varies; a neutral button gets a transparent border so
+    # it still occupies the same box.
+    @staticmethod
+    def _qa_action_css(color=None):
+        return ("QPushButton { border: 2px solid %s; border-radius: 3px; "
+                "padding: 5px 12px; font-weight: bold; }"
+                "QPushButton:disabled { color: palette(mid); }"
+                % (color or "transparent"))
 
     def _qa_grid_space(self):
         """Width and height the thumbnails may fill, in pixels.
