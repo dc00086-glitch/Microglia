@@ -41,19 +41,35 @@ PROFILE_COLS = [
     'skewness_sampled', 'kurtosis_sampled',
 ]
 
+# A Sholl run writes one file per image, Sholl_Results_<image>.csv; the
+# merge step later rolls those into Sholl_All_Results.csv, and the full
+# ImageJ merge into ImageJ_Combined_Results.csv. A folder that has only
+# been through the analysis has only the first kind, which is exactly the
+# case when checking a fresh run.
 CSV_NAMES = ('Sholl_All_Results.csv', 'ImageJ_Combined_Results.csv')
+CSV_GLOBS = ('Sholl_Results_*.csv',)
 
 
 def find_csv(output_dir):
+    import glob as _glob
     for name in CSV_NAMES:
         for cand in (os.path.join(output_dir, 'sholl_results', name),
                      os.path.join(output_dir, name)):
             if os.path.exists(cand):
                 return cand
+    for pat in CSV_GLOBS:
+        for d in ('sholl_results', '.'):
+            hits = sorted(_glob.glob(os.path.join(output_dir, d, pat)))
+            if hits:
+                return hits[0]
     for root, _dirs, files in os.walk(output_dir):
         for name in CSV_NAMES:
             if name in files:
                 return os.path.join(root, name)
+        for pat in CSV_GLOBS:
+            hits = sorted(_glob.glob(os.path.join(root, pat)))
+            if hits:
+                return hits[0]
     return None
 
 
@@ -260,9 +276,11 @@ def main():
 
     csv_path = a.csv or find_csv(a.output_dir)
     if not csv_path:
-        sys.exit("Found none of %s under %s. Run the Fiji Sholl analysis "
-                 "first, or name the file with --csv."
-                 % (", ".join(CSV_NAMES), a.output_dir))
+        sys.exit("Found no Sholl results under %s.\nLooked for %s and %s. "
+                 "Run the Fiji Sholl analysis first, or\nname the file with "
+                 "--csv."
+                 % (a.output_dir, ", ".join(CSV_NAMES),
+                    ", ".join(CSV_GLOBS)))
     masks_dir = os.path.join(a.output_dir, 'masks')
     somas_dir = os.path.join(a.output_dir, 'somas')
     for d in (masks_dir, somas_dir):
