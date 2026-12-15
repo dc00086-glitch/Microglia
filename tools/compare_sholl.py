@@ -39,6 +39,14 @@ PROFILE_COLS = [
     'max_intersection_radius', 'intersecting_radii', 'enclosing_radius',
     'centroid_radius', 'centroid_value',
     'skewness_sampled', 'kurtosis_sampled',
+    # Derived from the profile by ordinary least squares once the profile
+    # itself is exact, so these are checked alongside rather than after.
+    'regression_coeff_semi_log', 'regression_intercept_semi_log',
+    'regression_coeff_log_log', 'regression_intercept_log_log',
+    'regression_coeff_semi_log_p10_p90',
+    'regression_intercept_semi_log_p10_p90',
+    'regression_coeff_log_log_p10_p90',
+    'regression_intercept_log_log_p10_p90',
 ]
 
 # A Sholl run writes one file per image, Sholl_Results_<image>.csv; the
@@ -361,6 +369,8 @@ def main():
             radii, counts, _sr, _sa = sholl_port.profile(
                 cell, soma, a.pixel_size, a.step, how=how, group=grp)
             stats = sholl_port.linear_stats(radii, counts)
+            stats.update(sholl_port.normalized_stats(radii, counts))
+            stats.update(sholl_port.normalized_stats(radii, counts, (10, 90)))
             for col in PROFILE_COLS:
                 want = as_float(row.get(col))
                 mine = stats.get(col)

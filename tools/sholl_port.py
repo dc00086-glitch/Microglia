@@ -330,3 +330,119 @@ def linear_stats(radii, counts):
             * d4 / sd ** 4
             - 3.0 * (nn - 1.0) ** 2 / ((nn - 2.0) * (nn - 3.0)))
     return out
+
+
+def _apache_percentile(values, p):
+    """Apache Commons Math's default percentile, which is not numpy's.
+
+    StatUtils.percentile uses the legacy estimation type: the position is
+    p * (n + 1) / 100, clamped to the ends, and linearly interpolated
+    between the two neighbouring order statistics. numpy's default is a
+    different convention and gives a different cut on most arrays.
+    """
+    xs = sorted(float(v) for v in values)
+    n = len(xs)
+    if n == 0:
+        return float('nan')
+    if n == 1:
+        return xs[0]
+    pos = p * (n + 1) / 100.0
+    if pos < 1:
+        return xs[0]
+    if pos >= n:
+        return xs[-1]
+    lower = xs[int(pos) - 1]
+    upper = xs[int(pos)]
+    return lower + (pos - int(pos)) * (upper - lower)
+
+
+def _index_of_floor(arr, value):
+    """SNT's getIndex: the first index holding the largest value <= `value`.
+
+    It builds a sorted set, takes floor(value) from it, then scans the
+    original array for that exact number -- so ties resolve to the first
+    occurrence in array order, not in sorted order.
+    """
+    candidates = sorted({float(v) for v in arr if v == v})
+    chosen = None
+    for v in candidates:
+        if v <= value:
+            chosen = v
+        else:
+            break
+    if chosen is None:
+        return -1
+    for i, v in enumerate(arr):
+        if v == chosen:
+            return i
+    return -1
+
+
+def _ols(xs, ys):
+    """Slope and intercept, as Apache's SimpleRegression computes them."""
+    pts = [(x, y) for x, y in zip(xs, ys)
+           if x == x and y == y and abs(x) != float('inf')
+           and abs(y) != float('inf')]
+    n = len(pts)
+    if n < 2:
+        return float('nan'), float('nan')
+    sx = sum(p[0] for p in pts)
+    sy = sum(p[1] for p in pts)
+    mx, my = sx / n, sy / n
+    sxx = sum((p[0] - mx) ** 2 for p in pts)
+    sxy = sum((p[0] - mx) * (p[1] - my) for p in pts)
+    if sxx == 0:
+        return float('nan'), float('nan')
+    slope = sxy / sxx
+    return slope, my - slope * mx
+
+
+def normalized_stats(radii, counts, percentile=None):
+    """The semi-log and log-log regressions SNT reports.
+
+    The ordinate is log(intersections / area of the circle) -- area
+    normalisation, which is what the Fiji script asks for. A radius with no
+    intersections has no logarithm, so it drops out of both fits.
+
+    The abscissa is the radius for semi-log and its logarithm for log-log.
+    Both are ordinary least squares.
+
+    With `percentile` set to (10, 90), the fit is restricted the way
+    restrictRegToPercentile does it: take those percentiles OF THE
+    ABSCISSA, find the index of the largest abscissa at or below each, and
+    keep the points between those two indices. The percentile is Apache's
+    legacy convention rather than numpy's, which puts the cut elsewhere on
+    most profiles.
+    """
+    radii = np.asarray(radii, dtype=np.float64)
+    counts = np.asarray(counts, dtype=np.float64)
+    nz = np.nonzero(counts)[0]
+    if len(nz) == 0:
+        return {}
+    lo, hi = nz[0], nz[-1] + 1
+    r, c = radii[lo:hi], counts[lo:hi]
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+        area = math.pi * r * r
+        y = np.where((area > 0) & (c > 0), np.log(np.divide(c, area,
+                     out=np.full_like(c, np.nan), where=(area > 0))), np.nan)
+        x_log = np.where(r > 0, np.log(np.where(r > 0, r, 1.0)), np.nan)
+
+    out = {}
+    for name, xs in (('semi_log', r), ('log_log', x_log)):
+        if percentile is None:
+            slope, intercept = _ols(xs, y)
+        else:
+            p1, p2 = percentile
+            x1 = _apache_percentile(xs, p1)
+            x2 = _apache_percentile(xs, p2)
+            i1 = _index_of_floor(list(xs), x1)
+            i2 = _index_of_floor(list(xs), x2)
+            if i1 < 0 or i2 < 0 or i2 < i1:
+                slope, intercept = float('nan'), float('nan')
+            else:
+                slope, intercept = _ols(xs[i1:i2 + 1], y[i1:i2 + 1])
+        suffix = '_p10_p90' if percentile is not None else ''
+        out['regression_coeff_' + name + suffix] = slope
+        out['regression_intercept_' + name + suffix] = intercept
+    return out
