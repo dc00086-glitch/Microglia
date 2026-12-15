@@ -494,21 +494,35 @@ def _ks_two_sample_p(a, b):
 
 
 def _polyfit(radii, counts, degree):
-    """Least squares polynomial, with degree 0 meaning the mean.
+    """The polynomial Apache's PolynomialCurveFitter arrives at.
 
-    SNT special-cases degree 0 to the mean rather than fitting it, which
-    is the same answer but avoids asking the fitter for a constant.
+    Not a least-squares solve. SNT fits through
+    LevenbergMarquardtOptimizer, which is a port of MINPACK's lmder, from
+    a start of all zeros. scipy's least_squares(method='lm') wraps the
+    same MINPACK routine, so running it the same way -- zero start,
+    Jacobian supplied, internal column scaling, Apache's 1e-10
+    tolerances -- reproduces it.
+
+    That matters because the two are not the same answer here. A direct
+    least-squares solve of the Vandermonde at degree twenty-plus over a
+    few microns of radius is wildly ill-conditioned, and finds optima
+    that MINPACK's trust region never reaches: its first step is bounded
+    by Apache's initialStepBoundFactor of 100, which keeps the fit from
+    running off to the enormous coefficients an exact solve produces.
+    Fitting by decomposition instead picked degree 28 where SNT picked
+    22, and changed every figure drawn from the fit.
+
+    Degree 0 is special-cased to the mean, as SNT does.
     """
     if degree == 0:
         m = float(np.mean(counts))
         return np.array([m]), np.full(len(radii), m)
-    import warnings
-    with warnings.catch_warnings():
-        # A high-degree fit over a short radius range is poorly conditioned
-        # and says so, once per degree per cell. The search is meant to try
-        # degrees that do not work and discard them.
-        warnings.simplefilter('ignore')
-        coef = np.polyfit(radii, counts, degree)
+    from scipy.optimize import least_squares
+    V = np.vander(radii, degree + 1)
+    out = least_squares(lambda p: V @ p - counts, np.zeros(degree + 1),
+                        jac=lambda p: V, method='lm', x_scale='jac',
+                        xtol=1e-10, ftol=1e-10, gtol=1e-10, max_nfev=100000)
+    coef = out.x
     return coef, np.polyval(coef, radii)
 
 
