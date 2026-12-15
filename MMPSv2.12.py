@@ -2779,9 +2779,6 @@ def get_ml_outliner(path=None):
         # loading the wrong one is a missing button.
         cal = _ML_OUTLINER.conf_cal or {}
         _ml_note(f"Automatic outlining ready: {os.path.basename(path)}")
-        _ml_note(f"  trained on {_ML_OUTLINER.trained_on} images"
-                 + (f", channel {_ML_OUTLINER.channel}"
-                    if _ML_OUTLINER.channel else ""))
         if cal.get('top50'):
             _ml_note(f"  auto-accept available — "
                      f"{100 * cal['top50'].get('purity', 0):.0f}% of "
@@ -3169,7 +3166,6 @@ def get_mask_qa_model(path=None):
             return None
         _MQ_MODEL, _MQ_MODEL_PATH = mq, path
         _ml_note(f"Automatic mask sizing ready: {os.path.basename(path)}")
-        _ml_note(f"  {mq.describe()}")
         if not mq.conf_cal:
             _ml_note("  No accuracy figures saved with this model, so the "
                      "auto-approve level must be set by hand.")
@@ -6490,13 +6486,21 @@ class MicrogliaAnalysisGUI(QMainWindow):
         imagej_group.setLayout(imagej_group_layout)
         layout.addWidget(imagej_group)
         log_group = QGroupBox("Log")
+        from PyQt5.QtWidgets import QSizePolicy
         log_layout = QVBoxLayout()
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
-        self.log_text.setMaximumHeight(150)
+        # Six lines was not enough for what goes in here -- mask counts,
+        # warnings and the automatic-mode results all run longer than that,
+        # and the part that mattered had usually scrolled off. It now takes
+        # the slack at the bottom of the panel instead of a fixed 150, up to
+        # a point where it would start crowding the controls above.
+        self.log_text.setMinimumHeight(150)
+        self.log_text.setMaximumHeight(420)
+        self.log_text.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         log_layout.addWidget(self.log_text)
         log_group.setLayout(log_layout)
-        layout.addWidget(log_group)
+        layout.addWidget(log_group, 1)
 
 
 
@@ -12506,7 +12510,9 @@ if __name__ == '__main__':
                 # No tick glyph in the text: the row already has a real
                 # checkbox, and two ticks side by side read as two separate
                 # settings when only one of them can be clicked.
-                item = QListWidgetItem(f"{icon} {img_name} [{status}]")
+                item = QListWidgetItem(
+                    f"{icon} {self._list_display_name(img_name)} [{status}]")
+                item.setToolTip(img_name)
                 item.setData(Qt.UserRole, img_name)
                 item.setCheckState(Qt.Checked if img_session.get('selected') else Qt.Unchecked)
                 item.setForeground(QBrush(QColor(color_hex)))
@@ -13952,7 +13958,9 @@ if __name__ == '__main__':
             img_dict['processed_channels'] = {}
             img_dict['soma_outlines'] = []
             self.images[img_name] = img_dict
-            item = QListWidgetItem(f"  {img_name} [loaded]")
+            item = QListWidgetItem(
+                f"  {self._list_display_name(img_name)} [loaded]")
+            item.setToolTip(img_name)
             item.setData(Qt.UserRole, img_name)
             item.setCheckState(Qt.Unchecked)
             item.setForeground(QBrush(QColor(128, 128, 128)))  # Gray for loaded
@@ -14619,7 +14627,9 @@ if __name__ == '__main__':
                 }
 
                 status_icon = status_icons.get(status, '⚪')
-                item.setText(f"{status_icon} {img_name} [{status}]")
+                item.setText(f"{status_icon} "
+                             f"{self._list_display_name(img_name)} [{status}]")
+                item.setToolTip(img_name)
 
                 # Color code the item based on status
                 from PyQt5.QtGui import QColor, QBrush
@@ -15617,8 +15627,7 @@ if __name__ == '__main__':
         px = self._get_pixel_size(self.current_image_name)
         _ML_DIAG.clear()
         self.log("=" * 50)
-        self.log("🤖 MACHINE-LEARNING OUTLINING")
-        self.log(f"Model: {ml.describe()}")
+        self.log("🤖 AUTOMATIC OUTLINING")
         # State the channel each stain is actually read from, and why. Reading
         # the wrong stain produces worse outlines and no error, so this should
         # never be something to work out afterwards.
@@ -17436,9 +17445,8 @@ if __name__ == '__main__':
         if ml is not None:
             needs_review.sort(key=lambda t: t[2])      # least confident first
             self._ml_review_queue = [(a, b) for a, b, _ in needs_review]
-            self.log(f"  model: {auto_ok} accepted on confidence, "
-                     f"{len(needs_review)} queued for review "
-                     f"({ml.describe()})")
+            self.log(f"  {auto_ok} accepted on confidence, "
+                     f"{len(needs_review)} queued for review")
         if failed:
             self.log("  manual: " + ", ".join(failed[:20])
                      + (" ..." if len(failed) > 20 else ""))
@@ -19608,7 +19616,9 @@ if __name__ == '__main__':
         dlg = QDialog(self)
         dlg.setWindowTitle(title)
         lay = QVBoxLayout()
-        lay.addWidget(QLabel(lead))
+        _lead = QLabel(lead)
+        _lead.setWordWrap(True)
+        lay.addWidget(_lead)
 
         group = QButtonGroup(dlg)
         buttons = []
@@ -19650,13 +19660,6 @@ if __name__ == '__main__':
         if not buttons or _want_none:
             rb_none.setChecked(True)
 
-        lay.addWidget(QLabel(
-            "<span style='color:gray'>These rates are for sizing only, on "
-            "images the model was not trained on. They do not include the "
-            "outlining step. Each run writes ml_qa_decisions.csv into the "
-            "TEMP FILES folder if you want to check them against your own "
-            "data.</span>"))
-
         for w in (extra_widgets or []):
             lay.addWidget(w)
 
@@ -19670,7 +19673,11 @@ if __name__ == '__main__':
         row.addWidget(cancel)
         lay.addLayout(row)
         dlg.setLayout(lay)
-        dlg.setMinimumWidth(560)
+        # Wide enough for the longest option, which was being cut off mid
+        # sentence at a fixed 560, but not so wide that the wrapped lead
+        # stretches into one line.
+        _w = max(b.sizeHint().width() for b in (buttons + [rb_none]))
+        dlg.setMinimumWidth(min(max(560, _w + 60), 760))
         if dlg.exec_() != 1:
             return None
 
@@ -19710,7 +19717,6 @@ if __name__ == '__main__':
 
         self.log("=" * 50)
         self.log("🤖 AUTOMATIC MASK SIZING")
-        self.log(f"  model: {os.path.basename(mq.path)} — {mq.describe()}")
         t0 = time.time()
         stats = self._run_ml_mask_qa(gate, apply_decisions=apply_decisions)
         if stats is None:
@@ -21011,6 +21017,47 @@ if __name__ == '__main__':
                 "padding: 5px 12px; font-weight: bold; }"
                 "QPushButton:disabled { color: palette(mid); }"
                 % (color or "transparent"))
+
+    def _list_suffix_len(self):
+        """How much trailing text every loaded filename has in common.
+
+        Export pipelines bolt the same tag onto every file. In a real set
+        here, "_ImageProcessing.FastMaxProjectionFilter.tif.tif" is 48 of
+        the 70 characters in each name, identical on every row, which pushes
+        the part that identifies the image off the edge of the list and
+        forces a horizontal scrollbar. Measure what is actually shared
+        rather than matching any particular naming scheme.
+
+        Only the suffix is trimmed: a shared prefix usually carries the
+        animal or group, which is worth reading.
+        """
+        stems = [self._strip_tif_ext(k) for k in self.images]
+        if len(stems) < 2:
+            return 0
+        suffix = os.path.commonprefix([x[::-1] for x in stems])[::-1]
+        # Leave enough of every name to tell them apart.
+        keep = min(len(x) for x in stems) - 6
+        if len(suffix) > keep:
+            suffix = suffix[len(suffix) - max(keep, 0):] if keep > 0 else ''
+        return len(suffix) if len(suffix) >= 8 else 0
+
+    @staticmethod
+    def _strip_tif_ext(name):
+        """Drop .tif, and the second one these exports often carry."""
+        while True:
+            root, ext = os.path.splitext(name)
+            if root and ext.lower() in ('.tif', '.tiff'):
+                name = root
+            else:
+                return name
+
+    def _list_display_name(self, img_name):
+        """The filename as the list shows it, with the shared tail removed."""
+        stem = self._strip_tif_ext(img_name)
+        cut = self._list_suffix_len()
+        if cut and len(stem) > cut:
+            stem = stem[:-cut].rstrip(' _-.')
+        return stem or img_name
 
     def _qa_grid_space(self):
         """Width and height the thumbnails may fill, in pixels.
