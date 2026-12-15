@@ -195,6 +195,15 @@ def main():
                          'when that fails. "both" reports each separately, '
                          'which is how you find out which one your CSV came '
                          'from.')
+    ap.add_argument('--span-order', default='cw',
+                    choices=('cw', 'ccw', 'raw', 'both'),
+                    help='the order hull vertices are listed in. It changes '
+                         'nothing except the span ratio, and only on the '
+                         'hulls where the longest diameter is achieved by '
+                         'two vertex pairs at once -- about one in two '
+                         'hundred, because the vertices sit on integer '
+                         'pixel corners. "both" reports each, which is how '
+                         "you find out which order ImageJ used.")
     ap.add_argument('--cell', default=None,
                     help='show every value for one cell by name, Fiji beside '
                          'the port, instead of the summary. Use it to chase '
@@ -222,6 +231,7 @@ def main():
         sys.exit("The Fiji CSV has no rows.")
 
     modes = ['corners', 'centres'] if a.hull_mode == 'both' else [a.hull_mode]
+    orders = ['cw', 'ccw', 'raw'] if a.span_order == 'both' else [a.span_order]
     # column -> [n compared, worst relative difference, n over 1e-6, examples]
     stats = {}
     px_from_csv = set()
@@ -264,22 +274,39 @@ def main():
         if f:
             got.update({k: (v, '') for k, v in f.items()})
         for mode in modes:
-            h = ij_port.hull_metrics(mask, px,
-                                     corners=(mode == 'corners'))
-            if h:
+            for order in orders:
+                h = ij_port.hull_metrics(mask, px,
+                                         corners=(mode == 'corners'),
+                                         order=order)
+                if not h:
+                    continue
                 tag = '' if len(modes) == 1 else ' [%s]' % mode
+                if len(orders) > 1:
+                    # only the span ratio can move with the order
+                    h = {k: v for k, v in h.items()
+                         if k == 'hull_span_ratio'}
+                    tag += ' {%s}' % order
                 got.update({k: (v, tag) for k, v in h.items()})
 
         for col in FRACTAL_COLS + HULL_COLS:
             want = as_float(row.get(col))
             if want is None:
                 continue
-            for mode in (modes if col in HULL_COLS else ['']):
-                tag = '' if (col in FRACTAL_COLS or len(modes) == 1) \
-                    else ' [%s]' % mode
-                if col in HULL_COLS and len(modes) > 1:
+            variants = []
+            if col in HULL_COLS:
+                for mode in modes:
+                    for order in (orders if col == 'hull_span_ratio'
+                                  else [orders[0]]):
+                        t = '' if len(modes) == 1 else ' [%s]' % mode
+                        if col == 'hull_span_ratio' and len(orders) > 1:
+                            t += ' {%s}' % order
+                        variants.append((mode, order, t))
+            else:
+                variants.append((None, None, ''))
+            for mode, order, tag in variants:
+                if mode is not None:
                     h = ij_port.hull_metrics(
-                        mask, px, corners=(mode == 'corners'))
+                        mask, px, corners=(mode == 'corners'), order=order)
                     mine = h.get(col) if h else None
                 else:
                     mine = got.get(col, (None, ''))[0]

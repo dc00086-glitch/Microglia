@@ -123,7 +123,7 @@ def fractal_metrics(mask, pixel_size):
     return out
 
 
-def _pixel_corner_hull(fg):
+def _pixel_corner_hull(fg, order='cw'):
     """Convex hull of the union of the foreground pixel squares.
 
     ImageJ measures the hull of the traced outline, whose vertices lie on
@@ -155,9 +155,41 @@ def _pixel_corner_hull(fg):
         return None
     try:
         from scipy.spatial import ConvexHull
-        return pts[ConvexHull(pts).vertices]
+        hull = pts[ConvexHull(pts).vertices]
     except Exception:
-        return _graham(pts)
+        hull = _graham(pts)
+    if order == 'raw':
+        return hull
+    return _imagej_order(hull, clockwise=(order == 'cw'))
+
+
+def _imagej_order(hull, clockwise=True):
+    """List hull vertices the way ImageJ lists them.
+
+    This matters for exactly one quantity. The span ratio divides the
+    longest distance between two hull vertices by the width measured at
+    right angles to THAT pair, and the longest distance is often achieved
+    by more than one pair: hull vertices sit on integer pixel corners, so
+    squared distances are integers and exact ties are common -- about one
+    hull in two hundred, which is the rate at which this column disagreed
+    on real data. The winner is then decided purely by which pair the scan
+    reaches first, that is, by the order the vertices are in.
+
+    ImageJ's hull starts at the topmost vertex, leftmost among any that tie,
+    and winds clockwise in image coordinates.
+    """
+    if hull is None or len(hull) < 3:
+        return hull
+    h = np.asarray(hull, dtype=np.float64)
+    cx, cy = h[:, 0].mean(), h[:, 1].mean()
+    ang = np.arctan2(h[:, 1] - cy, h[:, 0] - cx)
+    order = np.argsort(ang)          # counter-clockwise with y pointing down
+    if clockwise:
+        order = order[::-1]
+    h = h[order]
+    # Rotate so the topmost-then-leftmost vertex comes first.
+    start = int(np.lexsort((h[:, 0], h[:, 1]))[0])
+    return np.roll(h, -start, axis=0)
 
 
 def _graham(points):
@@ -182,7 +214,7 @@ def _graham(points):
     return np.asarray(lower[:-1] + upper[:-1], dtype=np.float64)
 
 
-def hull_metrics(mask, pixel_size, corners=True):
+def hull_metrics(mask, pixel_size, corners=True, order='cw'):
     """Convex-hull measures, as the Fiji script reports them.
 
     corners=True reproduces ImageJ's ROI hull (vertices on pixel corners).
@@ -195,7 +227,7 @@ def hull_metrics(mask, pixel_size, corners=True):
         return None
 
     if corners:
-        hull = _pixel_corner_hull(fg)
+        hull = _pixel_corner_hull(fg, order=order)
     else:
         from scipy import ndimage as ndi
         interior = ndi.binary_erosion(
