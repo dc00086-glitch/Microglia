@@ -4,7 +4,7 @@
 #
 # Prerequisites:
 #   pip install pyinstaller PyQt5 numpy scipy scikit-image opencv-python-headless \
-#               tifffile Pillow matplotlib
+#               tifffile Pillow matplotlib scikit-learn joblib
 #
 # Usage:
 #   cd /path/to/Microglia
@@ -61,17 +61,47 @@ if ! python3 -c "import PyInstaller" &> /dev/null; then
     python3 -m pip install pyinstaller
 fi
 
-# Check key dependencies are installed
+# Check key dependencies are installed.
+#
+# sklearn and joblib belong in this list: the app bundles two trained models
+# and loads them through joblib, so leaving them out builds an app whose ML
+# options fail at the moment a user reaches for them.
 echo "Checking dependencies..."
 python3 -c "
 import PyQt5, numpy, scipy, skimage, cv2, tifffile, PIL, matplotlib
-print('All dependencies found')
+import sklearn, joblib
+print('All dependencies found (scikit-learn ' + sklearn.__version__ + ')')
 " || {
     echo ""
     echo "Missing dependencies. Install with:"
-    echo "  pip install PyQt5 numpy scipy scikit-image opencv-python-headless tifffile Pillow matplotlib"
+    echo "  pip install PyQt5 numpy scipy scikit-image opencv-python-headless \\"
+    echo "              tifffile Pillow matplotlib scikit-learn joblib"
     exit 1
 }
+
+# Check the models actually load HERE before spending ten minutes bundling
+# them. A random-forest pickle does not survive every scikit-learn upgrade --
+# it fails inside a Cython constructor with a message that names no model --
+# and finding that out from the built app means doing the build twice.
+for MODEL in soma_model.joblib mask_qa_model.joblib; do
+    if [ -f "$MODEL" ]; then
+        python3 -c "
+import joblib, sys
+try:
+    joblib.load('$MODEL')
+    print('  $MODEL loads')
+except Exception as e:
+    print('  $MODEL FAILED TO LOAD: %s: %s' % (type(e).__name__, e))
+    print('  The app would bundle a model it cannot read. This is usually a')
+    print('  scikit-learn version mismatch: the model was saved by a')
+    print('  different version than the one installed here. Either install')
+    print('  the version it was trained with, or retrain it.')
+    sys.exit(1)
+" || exit 1
+    else
+        echo "  $MODEL not present — that ML option will be unavailable"
+    fi
+done
 
 # Copy icon to build directory if found elsewhere
 if [ -n "$ICON" ] && [ ! -f "MMPS.icns" ]; then

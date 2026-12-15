@@ -59,9 +59,25 @@ a = Analysis(
         'joblib',
         'sklearn',
         'sklearn.ensemble',
+        # mask QA is a random forest ...
         'sklearn.ensemble._forest',
         'sklearn.tree',
         'sklearn.tree._tree',
+        # ... and soma outlining is gradient boosted, which is a different
+        # subpackage entirely. PyInstaller finds neither by itself: both are
+        # reached only through the pickle, so nothing in the source imports
+        # them and the build looks fine while the model fails to load.
+        'sklearn.ensemble._hist_gradient_boosting',
+        'sklearn.ensemble._hist_gradient_boosting.gradient_boosting',
+        'sklearn.ensemble._hist_gradient_boosting.predictor',
+        'sklearn.ensemble._hist_gradient_boosting._predictor',
+        'sklearn.ensemble._hist_gradient_boosting.binning',
+        'sklearn.ensemble._hist_gradient_boosting._binning',
+        'sklearn.ensemble._hist_gradient_boosting.common',
+        'sklearn.ensemble._hist_gradient_boosting.grower',
+        'sklearn.ensemble._hist_gradient_boosting.splitting',
+        'sklearn.ensemble._hist_gradient_boosting.histogram',
+        'sklearn.ensemble._hist_gradient_boosting._gradient_boosting',
         'sklearn.utils._typedefs',
         'sklearn.utils._heap',
         'sklearn.utils._sorting',
