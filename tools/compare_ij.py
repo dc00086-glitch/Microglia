@@ -46,17 +46,46 @@ HULL_COLS = [
 ]
 
 
+# Either the fractal run's own CSV or the merged one; both carry the
+# fractal and hull columns, and which exists depends on how far through the
+# ImageJ side of the workflow a folder has been taken.
+CSV_NAMES = ('Fractal_Analysis_Results.csv', 'ImageJ_Combined_Results.csv')
+
+
 def find_csv(output_dir):
-    for sub, name in (('fractal_results', 'Fractal_Analysis_Results.csv'),):
-        p = os.path.join(output_dir, sub, name)
-        if os.path.exists(p):
-            return p
-    # also accept it sitting loose, or under TEMP FILES
+    for name in CSV_NAMES:
+        for cand in (os.path.join(output_dir, 'fractal_results', name),
+                     os.path.join(output_dir, name)):
+            if os.path.exists(cand):
+                return cand
     for root, _dirs, files in os.walk(output_dir):
-        for f in files:
-            if f == 'Fractal_Analysis_Results.csv':
-                return os.path.join(root, f)
+        for name in CSV_NAMES:
+            if name in files:
+                return os.path.join(root, name)
     return None
+
+
+def mask_name_for(row):
+    """The mask file a CSV row refers to.
+
+    The fractal CSV names it outright. The merged one is assembled from
+    three analyses and may not, so fall back to rebuilding the canonical
+    name from the identifiers every row carries.
+    """
+    direct = (row.get('mask_file') or '').strip()
+    if direct:
+        return direct
+    img = (row.get('image_name') or '').strip()
+    soma = (row.get('soma_id') or '').strip()
+    area = (row.get('target_area_um2') or '').strip()
+    if not (img and soma and area):
+        return ''
+    stem = os.path.splitext(img)[0]
+    try:
+        return "%s_%s_area%d_mask.tif" % (stem, soma, int(float(area)))
+    except ValueError:
+        return ''
+
 
 
 def find_masks(output_dir):
@@ -84,6 +113,9 @@ def main():
         description="Compare the numpy port against Fiji's own output.")
     ap.add_argument('--output-dir', required=True,
                     help='an MMPS output folder that has been through Fiji')
+    ap.add_argument('--csv', default=None,
+                    help='the CSV to compare against, when it is not where '
+                         'this would look (a merged results file, say)')
     ap.add_argument('--pixel-size', type=float, default=0.104,
                     help='µm per pixel, the value the Fiji run used')
     ap.add_argument('--limit', type=int, default=0,
@@ -100,11 +132,11 @@ def main():
                     help='list this many worst-disagreeing cells per column')
     a = ap.parse_args()
 
-    csv_path = find_csv(a.output_dir)
+    csv_path = a.csv or find_csv(a.output_dir)
     if not csv_path:
-        sys.exit("No Fractal_Analysis_Results.csv under %s — run the Fiji "
-                 "analysis first, or point --output-dir at the folder that "
-                 "holds fractal_results/." % a.output_dir)
+        sys.exit("Found neither %s under %s.\nRun the Fiji analysis "
+                 "first, or name the file with --csv."
+                 % (" nor ".join(CSV_NAMES), a.output_dir))
     masks_dir = find_masks(a.output_dir)
     if not masks_dir:
         sys.exit("No masks/ folder under %s." % a.output_dir)
@@ -121,13 +153,14 @@ def main():
     modes = ['corners', 'centres'] if a.hull_mode == 'both' else [a.hull_mode]
     # column -> [n compared, worst relative difference, n over 1e-6, examples]
     stats = {}
+    px_from_csv = set()
     missing = 0
     done = 0
 
     for row in rows:
         if a.limit and done >= a.limit:
             break
-        mask_file = row.get('mask_file') or ''
+        mask_file = mask_name_for(row)
         path = os.path.join(masks_dir, mask_file)
         if not mask_file or not os.path.exists(path):
             missing += 1
@@ -142,12 +175,20 @@ def main():
             continue
         done += 1
 
+        # A row may carry the pixel size the Fiji run used; prefer it over
+        # the one passed in, since getting it wrong silently rescales every
+        # micron column while leaving the pixel columns perfect.
+        px = as_float(row.get('pixel_size_um'))
+        px = px if (px and px == px and px > 0) else a.pixel_size
+        if px != a.pixel_size:
+            px_from_csv.add(px)
+
         got = {}
-        f = ij_port.fractal_metrics(mask, a.pixel_size)
+        f = ij_port.fractal_metrics(mask, px)
         if f:
             got.update({k: (v, '') for k, v in f.items()})
         for mode in modes:
-            h = ij_port.hull_metrics(mask, a.pixel_size,
+            h = ij_port.hull_metrics(mask, px,
                                      corners=(mode == 'corners'))
             if h:
                 tag = '' if len(modes) == 1 else ' [%s]' % mode
@@ -162,7 +203,7 @@ def main():
                     else ' [%s]' % mode
                 if col in HULL_COLS and len(modes) > 1:
                     h = ij_port.hull_metrics(
-                        mask, a.pixel_size, corners=(mode == 'corners'))
+                        mask, px, corners=(mode == 'corners'))
                     mine = h.get(col) if h else None
                 else:
                     mine = got.get(col, (None, ''))[0]
@@ -225,9 +266,26 @@ def main():
                 print("    %-40s Fiji %-14g port %-14g  (%.1e)"
                       % (cell[:40], want, mine, rel))
 
+    if px_from_csv:
+        print("\nPixel size taken from the CSV: %s µm (not the %g passed in)."
+              % (", ".join("%g" % v for v in sorted(px_from_csv)), a.pixel_size))
+
     print("\n%d of %d columns match exactly." % (len(exact), len(stats)))
     if len(exact) == len(stats):
         print("Every column agrees to the precision the CSV was written at.")
+    else:
+        # Worth saying outright, because it looks like a dozen broken columns
+        # and is one wrong number on the command line.
+        px_ok = [k for k in exact if k.endswith('_px')
+                 or k == 'fractal_foreground_pixels']
+        um_bad = [k for k in stats if k not in exact
+                  and ('_um' in k or k in ('hull_density', 'hull_circularity'))]
+        if px_ok and um_bad and not [k for k in stats
+                                     if k not in exact and k.endswith('_px')]:
+            print("\nEvery pixel column agrees and the micron ones do not. "
+                  "That is what a wrong\n--pixel-size looks like, not a "
+                  "difference in method -- check the value the Fiji\nrun was "
+                  "given.")
 
 
 if __name__ == '__main__':
