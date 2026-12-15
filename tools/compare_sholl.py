@@ -300,8 +300,8 @@ def main():
         sys.exit("No rows in %s carry a %s column -- is this the Sholl "
                  "output?" % (os.path.basename(csv_path), a.column))
 
-    combos = [(how, grp) for how in ('midpoint', 'angular')
-              for grp in ('8', 'r2', 'r3', 'r4', '4', 'none')]
+    combos = [(how, grp) for how in ('snt',)
+              for grp in ('8', 'r2', '4', 'none')]
     # combo -> [cells, exact, worst relative difference]
     score = {c: [0, 0, 0.0] for c in combos}
     per_col = {c: {} for c in combos}

@@ -71,71 +71,108 @@ def end_radius(cell_mask, centre, pixel_size):
     return max(math.hypot(bx - cx, by - cy) for bx, by in corners) * pixel_size
 
 
-def circle_points(cx, cy, r, how='midpoint'):
-    """Integer pixel positions lying on a circle of radius r pixels.
+def snt_circumference(cx, cy, radius, h, w):
+    """The ring SNT walks, in SNT's order.
 
-    'midpoint' is Bresenham's circle with the usual eight-fold symmetry,
-    which is what SNT's ShollUtils does. 'angular' walks the circumference
-    in steps of about one pixel instead; it lands on a slightly different
-    set on some radii, which is why it is here to compare against.
+    Ported from ImageParser.getCircumferencePoints. It is not Bresenham:
+    one octant is walked by comparing the error of stepping right against
+    the error of stepping down, then mirrored eight ways. The array is
+    sized radius+1 and the walk usually ends early, so the unfilled slots
+    stay at (0, 0) and are mirrored too -- which is why the filter below
+    drops every r-th index rather than deduplicating by coordinate. All of
+    that is reproduced rather than tidied, because tidying it would change
+    which pixels are sampled.
     """
-    r = int(round(r))
-    if r <= 0:
-        return np.array([[cx, cy]], dtype=np.int64)
-
-    if how == 'angular':
-        n = max(int(round(2 * math.pi * r)), 8)
-        th = np.arange(n) * (2 * math.pi / n)
-        pts = np.stack([np.round(cx + r * np.cos(th)).astype(np.int64),
-                        np.round(cy + r * np.sin(th)).astype(np.int64)], 1)
-        return np.unique(pts, axis=0)
-
-    pts = []
-    x, y, d = r, 0, 1 - r
-    while x >= y:
-        for sx, sy in ((x, y), (y, x), (-y, x), (-x, y),
-                       (-x, -y), (-y, -x), (y, -x), (x, -y)):
-            pts.append((cx + sx, cy + sy))
-        y += 1
-        if d < 0:
-            d += 2 * y + 1
+    r = radius + 1
+    data = [[0, 0] for _ in range(r)]
+    x, y, err, i = 0, radius, 0, 0
+    while True:
+        if i < r:
+            data[i][0], data[i][1] = x, y
+        i += 1
+        err_r = err + 2 * x + 1
+        err_d = err - 2 * y + 1
+        if abs(err_d) < abs(err_r):
+            y -= 1
+            err = err_d
         else:
-            x -= 1
-            d += 2 * (y - x) + 1
-    return np.unique(np.asarray(pts, dtype=np.int64), axis=0)
+            x += 1
+            err = err_r
+        if not x <= y:
+            break
+
+    pts = [[0, 0] for _ in range(r * 8)]
+    for i in range(r):
+        x, y = data[i]
+        pts[i] = [x + cx, y + cy]
+        pts[r * 4 - i - 1] = [x + cx, -y + cy]
+        pts[r * 8 - i - 1] = [-x + cx, y + cy]
+        pts[r * 4 + i] = [-x + cx, -y + cy]
+        pts[r * 2 - i - 1] = [y + cx, x + cy]
+        pts[r * 2 + i] = [y + cx, -x + cy]
+        pts[r * 6 + i] = [-y + cx, x + cy]
+        pts[r * 6 - i - 1] = [-y + cx, -x + cy]
+
+    out = []
+    for i, (px, py) in enumerate(pts):
+        if (i + 1) % r != 0 and 0 <= px < w and 0 <= py < h:
+            out.append((px, py))
+    return out
 
 
-def count_intersections(fg, cx, cy, r_px, how='midpoint', group='8'):
+_STAIR = (
+    # Each clause: indices that must be lit, indices that must be dark, in
+    # the 8-neighbour order ImageParser2D builds:
+    #   0 (x-1,y+1)  1 (x,y+1)  2 (x+1,y+1)
+    #   3 (x-1,y)               4 (x+1,y)
+    #   5 (x-1,y-1)  6 (x,y-1)  7 (x+1,y-1)
+    ((0, 1, 3), (4, 6, 7)),
+    ((1, 2, 4), (3, 5, 6)),
+    ((4, 6, 7), (0, 1, 3)),
+    ((3, 5, 6), (1, 2, 4)),
+)
+
+_NEIGH = ((-1, 1), (0, 1), (1, 1), (-1, 0), (1, 0), (-1, -1), (0, -1), (1, -1))
+
+
+def is_stair(fg, x, y):
+    """One of the four diagonal staircase patterns SNT treats as an artifact.
+
+    A lone lit pixel on the ring that sits on a diagonal edge is an artifact
+    of rasterising that edge, not a crossing, so SNT drops it. Leaving this
+    out is what made the port count one too many at most radii.
+    """
+    h, w = fg.shape
+    px = []
+    for dx, dy in _NEIGH:
+        nx, ny = x + dx, y + dy
+        px.append(bool(fg[ny, nx]) if (0 <= nx < w and 0 <= ny < h) else False)
+    for lit, dark in _STAIR:
+        if all(px[i] for i in lit) and not any(px[i] for i in dark):
+            return True
+    return False
+
+
+def count_intersections(fg, cx, cy, r_px, how='snt', group='8',
+                        spike_suppression=True):
     """How many separate times the cell crosses one circle.
 
-    A process is several pixels wide where it meets the circle, so the lit
-    pixels have to be grouped or every crossing is counted several times.
-    'group' chooses how close two lit pixels must be to count as one
-    crossing: '8' for touching including diagonally, '4' for touching
-    edge-on only, 'r2'/'r3'/'r4' for a gap of up to that many pixels, and
-    'none' to count every lit pixel separately.
+    SNT groups the lit ring pixels by Chebyshev distance of one -- that is,
+    touching, diagonals included -- then drops any group of a single pixel
+    that sits on a diagonal staircase. Both halves matter: the grouping
+    alone counts one too many on most radii.
     """
-    pts = circle_points(cx, cy, r_px, how)
     h, w = fg.shape
-    ok = ((pts[:, 0] >= 0) & (pts[:, 0] < w)
-          & (pts[:, 1] >= 0) & (pts[:, 1] < h))
-    pts = pts[ok]
-    if len(pts) == 0:
+    radius = int(r_px) if isinstance(r_px, int) else int(round(r_px))
+    if radius < 1:
         return 0
-    lit = pts[fg[pts[:, 1], pts[:, 0]]]
-    if len(lit) == 0:
+    pts = snt_circumference(cx, cy, radius, h, w)
+    lit = [(px, py) for px, py in pts if fg[py, px]]
+    if not lit:
         return 0
     if group == 'none':
-        return int(len(lit))
+        return len(lit)
 
-    # Union-find over the lit points alone -- the circle is a thin ring, so
-    # there are few of them and this stays cheap even at large radii.
-    #
-    # How far apart two lit pixels can be and still count as one crossing is
-    # the open question. Touching (reach 1) is the obvious reading and comes
-    # out one group too many on most radii, which is what a merge rule wider
-    # than touching would do. r2 and r3 are that, with the gap stated in
-    # pixels.
     reach = {'8': 1, '4': 1, 'r2': 2, 'r3': 3, 'r4': 4}.get(group, 1)
     parent = list(range(len(lit)))
 
@@ -145,14 +182,10 @@ def count_intersections(fg, cx, cy, r_px, how='midpoint', group='8'):
             i = parent[i]
         return i
 
-    def union(i, j):
-        a, b = find(i), find(j)
-        if a != b:
-            parent[b] = a
-
-    index = {(int(p[0]), int(p[1])): i for i, p in enumerate(lit)}
-    for i, p in enumerate(lit):
-        px, py = int(p[0]), int(p[1])
+    index = {}
+    for i, pt in enumerate(lit):
+        index.setdefault(pt, i)
+    for i, (px, py) in enumerate(lit):
         for dx in range(-reach, reach + 1):
             for dy in range(-reach, reach + 1):
                 if dx == 0 and dy == 0:
@@ -161,12 +194,25 @@ def count_intersections(fg, cx, cy, r_px, how='midpoint', group='8'):
                     continue
                 j = index.get((px + dx, py + dy))
                 if j is not None:
-                    union(i, j)
-    return len({find(i) for i in range(len(lit))})
+                    a, b = find(i), find(j)
+                    if a != b:
+                        parent[b] = a
+
+    members = {}
+    for i in range(len(lit)):
+        members.setdefault(find(i), []).append(i)
+    n = len(members)
+    if spike_suppression:
+        for root, group_members in members.items():
+            if len(group_members) == 1:
+                px, py = lit[group_members[0]]
+                if is_stair(fg, px, py):
+                    n -= 1
+    return n
 
 
 def profile(cell_mask, soma_mask, pixel_size, step_um=0.0,
-            how='midpoint', group='8'):
+            how='snt', group='8', spike=True):
     """Radii in microns and the intersection count at each.
 
     Returns (radii, counts, start_radius, soma_area). Radii that no part of
@@ -186,8 +232,13 @@ def profile(cell_mask, soma_mask, pixel_size, step_um=0.0,
     n = int((end_rad - start_rad) / step)
     radii = start_rad + np.arange(n + 1) * step
     cx, cy = centre
+    # SNT: intRadius = round(radius / voxelSize + nSpans / 2), and nSpans is
+    # clamped to at least 1, so a half pixel is added before rounding even
+    # when no span was asked for. Rounding the plain ratio, as this did,
+    # lands a pixel short on about half the radii.
     counts = np.array([
-        count_intersections(fg, cx, cy, r / pixel_size, how, group)
+        count_intersections(fg, cx, cy, int(round(r / pixel_size + 0.5)),
+                            how, group, spike)
         for r in radii], dtype=np.int64)
     return radii, counts, start_rad, soma_area
 
