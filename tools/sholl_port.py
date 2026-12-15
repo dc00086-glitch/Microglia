@@ -273,8 +273,23 @@ def linear_stats(radii, counts):
     # points rather than a weighted mean -- which is what SNT's centroid is.
     out['centroid_radius'] = float(r.mean())
     out['centroid_value'] = mean
-    sd = float(c.std(ddof=0))
-    if sd > 0:
-        out['skewness_sampled'] = float((((c - mean) / sd) ** 3).mean())
-        out['kurtosis_sampled'] = float((((c - mean) / sd) ** 4).mean() - 3.0)
+    # SNT computes these with Apache Commons Math's Skewness and Kurtosis,
+    # which are the bias-corrected SAMPLE statistics -- a sample standard
+    # deviation and an n-dependent factor on each. The population moments
+    # used here before are a different quantity, close enough to look like
+    # a profile mismatch: on a cell whose profile matched SNT exactly, they
+    # gave 0.308475 and -0.416354 against SNT's 0.312265 and -0.383650.
+    # These formulas reproduce both to six decimals.
+    nn = len(c)
+    sd = float(c.std(ddof=1)) if nn > 1 else 0.0
+    if sd > 0 and nn > 2:
+        d3 = float((((c - mean) ** 3).sum()))
+        out['skewness_sampled'] = (nn / ((nn - 1.0) * (nn - 2.0))
+                                   * d3 / sd ** 3)
+    if sd > 0 and nn > 3:
+        d4 = float((((c - mean) ** 4).sum()))
+        out['kurtosis_sampled'] = (
+            nn * (nn + 1.0) / ((nn - 1.0) * (nn - 2.0) * (nn - 3.0))
+            * d4 / sd ** 4
+            - 3.0 * (nn - 1.0) ** 2 / ((nn - 2.0) * (nn - 3.0)))
     return out
