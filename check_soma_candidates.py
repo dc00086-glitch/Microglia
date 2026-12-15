@@ -518,6 +518,18 @@ def main():
                          'range is wrong, the tolerance is too tight, or the '
                          'detector is simply not finding cells.')
     a = ap.parse_args()
+
+    # Which copy of this file is running. A stale copy in Downloads produces
+    # a full, plausible-looking table from the previous method, and nothing
+    # in the output says so -- this line does.
+    try:
+        import hashlib
+        _fp = hashlib.sha1(
+            open(os.path.abspath(__file__), 'rb').read()).hexdigest()[:8]
+        print(f"check_soma_candidates {_fp}  ({os.path.abspath(__file__)})")
+    except Exception:
+        pass
+
     _MODE[0] = a.thresh_mode
     _PCT[0], _PCT[1] = a.dapi_pct, a.stain_pct
 
@@ -603,6 +615,12 @@ def main():
         print(f"  pick at the recall you need. Merging should cut the count")
         print(f"  with little loss -- where it costs recall, it is collapsing")
         print(f"  cells that genuinely sit that close together.")
+        if a.diagnose:
+            print(f"\n  --diagnose does not apply to a sweep: it measures "
+                  f"your somas\n  and the distance from each pick to the "
+                  f"nearest candidate, which\n  needs one setting, not "
+                  f"twenty. Run the same command without\n  --sweep to get "
+                  f"it.")
         return
 
     total_picks = total_found = total_cands = 0
