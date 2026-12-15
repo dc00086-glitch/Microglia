@@ -183,6 +183,60 @@ def _fmt(v):
     return "%.4f" % f if abs(f - round(f)) > 1e-9 else "%.0f" % f
 
 
+def read_snt_profile(output_dir, mask_file):
+    """SNT's own profile for a cell, if the Fiji run wrote one.
+
+    The Fiji script now saves radius and intersection count per cell
+    alongside its results. Where that file exists the comparison stops
+    being inferential: the two profiles can be lined up radius by radius
+    and the first row where they part company named outright.
+    """
+    import re as _re
+    stem = _re.sub(r'\.tiff?$', '', mask_file)
+    for sub in ('sholl_results', '.', 'sholl'):
+        cand = os.path.join(output_dir, sub, stem + '_profile.csv')
+        if os.path.exists(cand):
+            try:
+                with open(cand, newline='') as f:
+                    rows = list(csv.DictReader(f))
+                r = np.array([float(x['radius_um']) for x in rows])
+                c = np.array([float(x['intersections']) for x in rows])
+                return r, c
+            except Exception:
+                return None
+    return None
+
+
+def compare_profiles(snt, mine, step):
+    """Where two profiles first disagree, and by how much overall."""
+    sr, sc = snt
+    mr, mc = mine
+    print("\n  SNT's profile: %d radii, %.4f to %.4f"
+          % (len(sr), sr[0] if len(sr) else 0, sr[-1] if len(sr) else 0))
+    print("  ours         : %d radii, %.4f to %.4f"
+          % (len(mr), mr[0] if len(mr) else 0, mr[-1] if len(mr) else 0))
+    tol = step * 0.4
+    first = None
+    shown = 0
+    print("\n  %>10s %>10s %>10s".replace('>', '')
+          % ('radius', 'SNT', 'ours'))
+    for i, r in enumerate(sr):
+        j = int(np.argmin(np.abs(mr - r))) if len(mr) else -1
+        got = mc[j] if j >= 0 and abs(mr[j] - r) <= tol else None
+        if got is None or got != sc[i]:
+            if first is None:
+                first = r
+            if shown < 12:
+                print("  %10.4f %10.0f %10s   <-- differs"
+                      % (r, sc[i], '-' if got is None else '%.0f' % got))
+                shown += 1
+    if first is None:
+        print("  every radius agrees.")
+    else:
+        print("\n  first disagreement at radius %.4f (%.1f steps in)"
+              % (first, (first - sr[0]) / step if step else 0))
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Find the intersection-counting rule that matches SNT.")
@@ -258,6 +312,21 @@ def main():
 
         if a.cell:
             dump_cell(cell, soma, row, a.pixel_size, a.step, combos)
+            snt_prof = read_snt_profile(a.output_dir, mask_file)
+            if snt_prof is not None:
+                mr, mc, _s, _x = sholl_port.profile(
+                    cell, soma, a.pixel_size, a.step,
+                    how='midpoint', group='8')
+                nz = np.nonzero(mc)[0]
+                if len(nz):
+                    mr, mc = mr[nz[0]:nz[-1] + 1], mc[nz[0]:nz[-1] + 1]
+                compare_profiles(snt_prof, (mr, mc),
+                                 a.step if a.step > 0 else a.pixel_size)
+            else:
+                print("\n  No SNT profile file for this cell. The Fiji "
+                      "script now writes one\n  per cell; re-run the Sholl "
+                      "analysis with the current MMPS to get\n  a radius-by-"
+                      "radius comparison instead of this one.")
 
         snt_enc = as_float(row.get('enclosing_radius'))
         if snt_enc is not None and snt_enc == snt_enc:

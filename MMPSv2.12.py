@@ -7908,6 +7908,25 @@ def analyzeOneSholl(maskPath, centroid, startRad, stepSize, pixelSize, saveLoc, 
 
     profile.trimZeroCounts()
     lStats = LinearProfileStats(profile)
+
+    # Write the profile itself, radius by radius. Every figure below is
+    # arithmetic on these two columns, so without them a disagreement
+    # between SNT and any other implementation can only be guessed at from
+    # the totals -- which is how the ported version was chasing its tail.
+    # One small file per cell, and the thing that makes the comparison
+    # exact instead of inferential.
+    try:
+        xs = lStats.getXvalues()
+        ys = lStats.getYvalues()
+        profPath = os.path.join(saveLoc, cellName + "_profile.csv")
+        pf = open(profPath, "w")
+        pf.write("radius_um,intersections\n")
+        for pi in range(len(xs)):
+            pf.write(str(xs[pi]) + "," + str(ys[pi]) + "\n")
+        pf.close()
+    except Exception as e:
+        print("  WARNING: could not write Sholl profile: " + str(e))
+
     nStatsSemiLog = NormalizedProfileStats(profile, ShollStats.AREA, 128)
     nStatsLogLog = NormalizedProfileStats(profile, ShollStats.AREA, 256)
 
