@@ -7074,7 +7074,26 @@ def getPixelSize(imageName):
 # ============================================================================
 
 def openImageQuiet(path):
-    """Open an image without the Bio-Formats options dialog."""
+    """Open an image, without any reader putting a dialog on screen.
+
+    ImageJ's own reader is tried first. Everything this script opens is a
+    single-plane TIFF that MMPS wrote, which ImageJ reads directly and
+    faster, and Bio-Formats is only needed for the formats it cannot.
+
+    The order used to be the other way round, which broke on Fiji builds
+    where loci.plugins.in is not reachable by attribute: "in" is a Python
+    keyword, so it has to be fetched with getattr, and when that fails
+    Jython raises something "except Exception" does not catch, so the
+    fallback never ran and the whole run stopped on the first mask.
+    Both arms catch bare now, since what comes back from a Java package
+    is not always a Python exception.
+    """
+    try:
+        imp = IJ.openImage(path)
+        if imp is not None:
+            return imp
+    except:
+        pass
     try:
         from loci.plugins import BF
         import loci.plugins
@@ -7085,9 +7104,9 @@ def openImageQuiet(path):
         imps = BF.openImagePlus(opts)
         if imps and len(imps) > 0:
             return imps[0]
-        return None
-    except Exception:
-        return IJ.openImage(path)
+    except:
+        pass
+    return None
 
 
 def parseMaskInfo(maskFilename):
