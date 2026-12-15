@@ -167,58 +167,73 @@ def count_intersections(fg, cx, cy, r_px, how='snt', group='8',
                         spike_suppression=True, bounds=None):
     """How many separate times the cell crosses one circle.
 
-    SNT groups the lit ring pixels by Chebyshev distance of one -- that is,
-    touching, diagonals included -- then drops any group of a single pixel
-    that sits on a diagonal staircase. Both halves matter: the grouping
-    alone counts one too many on most radii.
+    This follows groupPositionsLegacy line by line rather than taking the
+    number of connected components, because the two are not the same.
+
+    SNT keeps a set of surviving indices and removes one each time it
+    merges a pair. That does give the component count -- but afterwards it
+    compares the FIRST and LAST lit points in ring order and, if they are
+    adjacent, removes index 0 again, whether or not the merge loop had
+    already joined them. When it had, the count drops by one more than the
+    geometry warrants. Whether that happens depends on the mask being lit
+    where the ring's walk begins and ends, which is why it shows on some
+    cells and not others.
+
+    Then any group of a single pixel sitting on a diagonal staircase is
+    dropped as a rasterisation artifact.
+
+    Reproducing a double-decrement is not an endorsement of it. The numbers
+    in the CSVs were produced this way, and a port that quietly fixes it
+    would disagree with every figure already published from this software.
     """
     h, w = fg.shape
     radius = int(r_px) if isinstance(r_px, int) else int(round(r_px))
     if radius < 1:
         return 0
-    pts = snt_circumference(cx, cy, radius, h, w, bounds)
-    lit = [(px, py) for px, py in pts if fg[py, px]]
-    if not lit:
+    ring = snt_circumference(cx, cy, radius, h, w, bounds)
+    pts = [(px, py) for px, py in ring if fg[py, px]]
+    n = len(pts)
+    if n == 0:
         return 0
     if group == 'none':
-        return len(lit)
+        return n
 
     reach = {'8': 1, '4': 1, 'r2': 2, 'r3': 3, 'r4': 4}.get(group, 1)
-    parent = list(range(len(lit)))
 
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
+    def near(a, b):
+        dx, dy = abs(a[0] - b[0]), abs(a[1] - b[1])
+        if group == '4':
+            return dx + dy <= 1
+        return max(dx, dy) <= reach
 
-    index = {}
-    for i, pt in enumerate(lit):
-        index.setdefault(pt, i)
-    for i, (px, py) in enumerate(lit):
-        for dx in range(-reach, reach + 1):
-            for dy in range(-reach, reach + 1):
-                if dx == 0 and dy == 0:
-                    continue
-                if group == '4' and dx != 0 and dy != 0:
-                    continue
-                j = index.get((px + dx, py + dy))
-                if j is not None:
-                    a, b = find(i), find(j)
-                    if a != b:
-                        parent[b] = a
+    grouping = list(range(1, n + 1))
+    positions = set(range(n))
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                continue
+            if near(pts[i], pts[j]) and grouping[i] != grouping[j]:
+                source, target = grouping[i], grouping[j]
+                for k in range(n):
+                    if grouping[k] == target:
+                        grouping[k] = source
+                positions.discard(j)
 
-    members = {}
-    for i in range(len(lit)):
-        members.setdefault(find(i), []).append(i)
-    n = len(members)
+    # The seam check, exactly as written: unconditional on already merged.
+    if n > 1 and near(pts[0], pts[n - 1]):
+        positions.discard(0)
+
     if spike_suppression:
-        for root, group_members in members.items():
-            if len(group_members) == 1:
-                px, py = lit[group_members[0]]
-                if is_stair(fg, px, py):
-                    n -= 1
-    return n
+        counts = {}
+        for g in grouping:
+            counts[g] = counts.get(g, 0) + 1
+        for i in range(n):
+            if counts[grouping[i]] != 1:
+                continue
+            if is_stair(fg, pts[i][0], pts[i][1]):
+                positions.discard(i)
+
+    return len(positions)
 
 
 def profile(cell_mask, soma_mask, pixel_size, step_um=0.0,
