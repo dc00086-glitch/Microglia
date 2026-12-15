@@ -108,6 +108,73 @@ def as_float(v):
         return None
 
 
+def dump_hull(mask, row, pixel_size, modes):
+    """Everything behind the hull numbers for one cell.
+
+    Printed when a column disagrees on only a handful of cells, where the
+    summary cannot say why. The span ratio is the usual suspect: its
+    numerator is the longest distance between two hull vertices and its
+    denominator is the width measured at right angles to THAT pair, so the
+    ratio can move while the span itself does not -- which points at the
+    vertex set or at which pair won, not at the arithmetic.
+    """
+    import math as _m
+    print("\n%s" % ("=" * 74))
+    print("cell: %s" % (row.get('cell_name') or row.get('mask_file')))
+    print("%s" % ("=" * 74))
+    print("  mask pixels: %d" % int(np.asarray(mask).sum()))
+    for mode in modes:
+        hull = ij_port._pixel_corner_hull(np.asarray(mask) > 0) \
+            if mode == 'corners' else None
+        if hull is None and mode != 'corners':
+            from scipy import ndimage as ndi
+            fg = np.asarray(mask) > 0
+            interior = ndi.binary_erosion(
+                fg, structure=np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], bool),
+                border_value=0)
+            ys, xs = np.nonzero(fg & ~interior)
+            hull = ij_port._graham(np.stack([xs, ys], 1).astype(float))
+        if hull is None:
+            print("  [%s] no hull" % mode)
+            continue
+        hx, hy = hull[:, 0], hull[:, 1]
+        best, bi, bj = 0.0, 0, 0
+        ties = []
+        for i in range(len(hull)):
+            for j in range(i + 1, len(hull)):
+                d = _m.hypot(hx[j] - hx[i], hy[j] - hy[i])
+                if d > best:
+                    best, bi, bj = d, i, j
+        for i in range(len(hull)):
+            for j in range(i + 1, len(hull)):
+                d = _m.hypot(hx[j] - hx[i], hy[j] - hy[i])
+                if best - d < 1e-6 * max(best, 1.0) and (i, j) != (bi, bj):
+                    ties.append(((i, j), d))
+        ax, ay = hx[bj] - hx[bi], hy[bj] - hy[bi]
+        L = _m.hypot(ax, ay)
+        proj = (hx - hx[bi]) * (-ay / L) + (hy - hy[bi]) * (ax / L)
+        width = float(proj.max() - proj.min())
+        print("  [%s] %d hull vertices" % (mode, len(hull)))
+        print("        span %.6f px between vertex %d (%.1f, %.1f) "
+              "and %d (%.1f, %.1f)"
+              % (best, bi, hull[bi][0], hull[bi][1],
+                 bj, hull[bj][0], hull[bj][1]))
+        print("        perpendicular width %.6f px" % width)
+        print("        span ratio %.6f" % (best / width if width else float('nan')))
+        if ties:
+            print("        %d other pair(s) within 1e-6 of the same span:"
+                  % len(ties))
+            for pair, d in ties[:4]:
+                print("          %s  %.6f" % (pair, d))
+        else:
+            print("        no other pair comes within 1e-6 of that span")
+    print("\n  what Fiji recorded:")
+    for k in ('hull_max_span_px', 'hull_span_ratio', 'hull_area_px',
+              'hull_perimeter_px'):
+        if row.get(k):
+            print("        %-22s %s" % (k, row[k]))
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Compare the numpy port against Fiji's own output.")
@@ -180,6 +247,9 @@ def main():
             missing += 1
             continue
         done += 1
+
+        if a.cell:
+            dump_hull(mask, row, a.pixel_size, modes)
 
         # A row may carry the pixel size the Fiji run used; prefer it over
         # the one passed in, since getting it wrong silently rescales every
