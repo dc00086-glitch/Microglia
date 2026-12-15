@@ -19,8 +19,8 @@ software.
 | fractal dimension, lacunarity | **exact** | 187 cells, every column |
 | convex hull (9 measures) | **exact** | 187 cells, every column |
 | Sholl **profile** and the statistics drawn from it | **exact** | 4 cells, every column, worst 2.5e-14 |
-| Sholl regressions (semi-log, log-log, P10–P90) | not attempted | — |
-| Sholl polynomial fit, critical value and radius | not attempted | — |
+| Sholl regressions (semi-log, log-log, P10–P90) | **exact** | 4 cells, worst 3.0e-14 |
+| Sholl polynomial fit | **not matched** — see below | 3 of 4 cells agree there is no fit; the fourth disagrees on degree |
 | skeleton (AnalyzeSkeleton graph measures) | not attempted | — |
 
 "Exact" means identical to the precision the CSV was written at, on every
@@ -121,14 +121,41 @@ mismatch rather than a formula one.
 
 ## What is not done, and what it would take
 
-**The Sholl regressions** — semi-log and log-log slopes and intercepts,
-and their P10–P90 restricted forms. These are `NormalizedProfileStats`
-with `ShollStats.AREA` normalisation. Ordinary arithmetic on a profile
-that is now exact, so this is the next thing to do and should be short.
+**The polynomial fit** — this is the one part that is implemented and
+does not match, and the reason is worth stating plainly.
 
-**The polynomial fit** — `findBestFit(1, 30, 0.7, 0.05)` searches degrees
-with its own acceptance criteria, then `getPolynomialMaxima` yields the
-critical value and radius. The search criteria are the work here.
+`findBestFit(1, 30, 0.7, 0.05)` fits every degree from 1 to 30 and keeps
+the one with the highest adjusted R squared that also passes a two-sample
+K-S test. The search logic is ported and is not in doubt. What differs is
+the fit underneath it: SNT uses Apache's `PolynomialCurveFitter`, which
+is Levenberg-Marquardt in the raw coefficient basis, and this uses a
+singular value decomposition.
+
+At the degrees this search reaches — twenty and above, over a radius
+range of a few microns — those are not the same computation. The
+Vandermonde matrix is so ill-conditioned that the two solvers find
+materially different coefficients, and the adjusted R squared differs
+enough to change which degree wins. On the one cell where SNT produced a
+fit, it chose degree 22 and this chooses 28; the four figures drawn from
+the fit then differ by 0.2% to 13%.
+
+Three proxies for Apache's numerics were tried and none reproduced it: a
+scaled domain gives degree 30, rank-truncating the raw Vandermonde at
+any threshold from 1e-16 to 1e-6 gives no acceptable fit at all, and the
+plain raw basis gives 28. Tuning until 22 appears would be fitting a
+parameter to the answer, which is the one mistake this port has already
+made once.
+
+Matching it means implementing Levenberg-Marquardt with Apache's default
+convergence settings and its QR ranking threshold. That is a day's work
+and fragile: it reproduces a number that is an artifact of a solver
+rather than a property of the cell.
+
+Worth knowing either way: a degree-22 polynomial over a hundred-odd
+points is not a meaningful description of a Sholl profile, and the
+degree it lands on is not stable under small changes to the data. If
+these columns matter for an analysis, that is worth weighing before the
+effort of matching them.
 
 **The skeleton** — `AnalyzeSkeleton`'s branch, junction, endpoint, triple
 and quadruple counts. The upstream thinning is Lee et al. 1994, which
