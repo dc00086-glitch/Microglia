@@ -369,6 +369,20 @@ to make it propose *less* junk, and none worked:
   difference, slightly worse. The same result as section 9 records for
   outlining, for the same reason, found again by not reading section 9.
 
+- *Hessian blobness instead of brightness.* A difference-of-Gaussians filter
+  answers whether something is a bright spot; the Hessian answers whether it
+  is blob-shaped, and a process is a tube. On synthetic fields it does exactly
+  that -- an isolated process fires DoG 5 times in 8 and blobness once -- but
+  on the real images it is strictly worse at every matched candidate count:
+  85.6% recall at 6.8 per pick against DoG's 91.3% at 6.5.
+
+  That failure is the most informative result of the four. Blobness rejects
+  elongated structure and nothing else, so if processes were the bulk of the
+  junk it would have won. They are not. What survives is crossings, debris and
+  texture -- bright, round, and genuinely soma-shaped. No hand-built filter
+  separates those from a soma, because there is no geometric property that
+  does.
+
 Raising the detector threshold does cut the count -- 0.04 gives 6.5 candidates
 per pick against 11.0 at 0.02, for one point of recall. But it removes the
 EASY negatives, so prevalence rose from 12.7% to 17.0% while AUC fell from
@@ -389,11 +403,18 @@ so one cell in nine is missed. Tightening the threshold trades that for worse
 recall: precision never passes 51%, so the proposal count never approaches the
 pick count.
 
-**What would have to change.** Not tuning -- a better proposal step. A
-purpose-built cell detector (Cellpose, StarDist) would likely propose about
-two candidates per cell at high recall rather than six, which is the regime
-where a classifier of this quality starts to pay. That is a dependency and a
-different project, not an adjustment to this one.
+**What would have to change.** Not tuning, and not another filter. Four
+proposal methods were tried and the blobness result says why they all fail:
+the false candidates are bright round objects, which is what a soma is. The
+difference between a soma and a bright round piece of debris is not a
+geometric property, so no filter built by hand expresses it.
+
+That is exactly the case for a learned detector. Cellpose takes a
+cytoplasm-plus-nucleus pair, which is what IBA1 and DAPI are, and would likely
+propose about two candidates per cell rather than six -- the regime where a
+classifier of this quality starts to pay. The cost is a PyTorch dependency of
+a couple of gigabytes and a considerably harder PyInstaller bundle, so it is
+a different project rather than an adjustment to this one.
 
 **The other possibility is a ceiling.** The unpicked candidates are not
 labelled rejections; they are cells that were not picked, which may include
