@@ -95,6 +95,35 @@ def load_channel(path, channel):
     return a[:, :, channel - 1].astype(np.float64)
 
 
+def threshold_for(ch, mode='otsu3', pct=88.0):
+    """A threshold that survives these images, chosen by the caller.
+
+    Measured on eight of them, no global Otsu works. Two classes assumes the
+    histogram has two humps and a tissue section has three, so the split lands
+    between whichever pair dominates: 46.1, 14.4, 48.1 and 122.5 across four
+    consecutive images, the last passing 0.0% of pixels. Three classes moves
+    the problem rather than fixing it -- the upper threshold then passed 1.5%,
+    1.8%, 5.8% and 0.0%, so a real soma sat on no stain at all.
+
+    A percentile cannot do that. "The brightest 12%" is the same instruction
+    whatever the exposure, and always yields a mask of a known size. It gives
+    up Otsu's claim to find a natural split, which is a claim these histograms
+    do not support anyway.
+    """
+    pos = ch[ch > 0]
+    if pos.size < 256 or float(pos.min()) == float(pos.max()):
+        return float(pos.max()) if pos.size else 0.0
+    if mode == 'percentile':
+        return float(np.percentile(pos, pct))
+    from skimage.filters import threshold_multiotsu, threshold_otsu
+    if mode == 'otsu2':
+        return float(threshold_otsu(pos))
+    try:
+        return float(threshold_multiotsu(pos, classes=3)[-1])
+    except Exception:
+        return float(threshold_otsu(pos))
+
+
 def otsu_level(ch, classes=3, level=-1):
     """An Otsu threshold that survives a three-population image.
 
@@ -117,6 +146,13 @@ def otsu_level(ch, classes=3, level=-1):
         return float(threshold_otsu(pos))
 
 
+# Set once from the command line; the proposal signature is shared with the
+# other methods and threading two more arguments through every call site to
+# carry a setting would obscure more than it explains.
+_MODE = ['otsu3']
+_PCT = [88.0, 88.0]          # nuclear, stain
+
+
 def propose_coloc(sig, dapi, pixel_size_um, nuc_min_um, nuc_max_um,
                   coverage, soma_um, classes=3, explain=None):
     """Candidates where a nucleus coincides with the microglia stain.
@@ -135,8 +171,8 @@ def propose_coloc(sig, dapi, pixel_size_um, nuc_min_um, nuc_max_um,
     from scipy import ndimage as _ndi
     E = explain if explain is not None else {}
 
-    t_d = otsu_level(dapi, classes)
-    t_s = otsu_level(sig, classes)
+    t_d = threshold_for(dapi, _MODE[0], _PCT[0])
+    t_s = threshold_for(sig, _MODE[0], _PCT[1])
     dm, sm = dapi > t_d, sig > t_s
     E.update(dapi_thr=t_d, dapi_frac=float(dm.mean()),
              stain_thr=t_s, stain_frac=float(sm.mean()))
@@ -387,6 +423,16 @@ def main():
     ap.add_argument('--coverage', type=float, default=0.35,
                     help='fraction of a soma-sized disc around the nucleus '
                          'that must be stained (coloc)')
+    ap.add_argument('--thresh-mode', default='otsu3',
+                    choices=('otsu2', 'otsu3', 'percentile'),
+                    help='how each channel is thresholded. otsu2 and otsu3 '
+                         'both land unusably on about a third of these '
+                         'images; percentile keeps the brightest N%% whatever '
+                         'the exposure')
+    ap.add_argument('--dapi-pct', type=float, default=92.0,
+                    help='percentile kept as nuclei (percentile mode)')
+    ap.add_argument('--stain-pct', type=float, default=85.0,
+                    help='percentile kept as stain (percentile mode)')
     ap.add_argument('--otsu-classes', type=int, default=3,
                     help='populations Otsu splits the histogram into. Two '
                          'assumes background and signal; a tissue section '
@@ -429,6 +475,8 @@ def main():
                          'range is wrong, the tolerance is too tight, or the '
                          'detector is simply not finding cells.')
     a = ap.parse_args()
+    _MODE[0] = a.thresh_mode
+    _PCT[0], _PCT[1] = a.dapi_pct, a.stain_pct
 
     tol_px = a.tolerance_um / a.pixel_size
     if a.sweep:
@@ -740,10 +788,16 @@ def main():
         print("  Too low to build on: the detector is missing cells you took,")
         print("  and no classifier can get them back. Worth checking the size")
         print("  range against a real soma before changing anything else.")
-    print(f"  Per-pick candidate count matters too: at "
-          f"{total_cands / max(total_picks, 1):.1f} per pick the classifier")
-    print(f"  must reject {100 * (1 - total_picks / max(total_cands, 1)):.0f}% "
-          f"of what it sees.")
+    per_pick = total_cands / max(total_picks, 1)
+    print(f"  Per-pick candidate count matters too: at {per_pick:.1f} per pick")
+    if total_cands >= total_picks:
+        print(f"  the classifier must reject "
+              f"{100 * (1 - total_picks / max(total_cands, 1)):.0f}% of what "
+              f"it sees.")
+    else:
+        print(f"  there are fewer candidates than picks, so most cells are "
+              f"not being\n  proposed at all and no classifier is the "
+              f"missing piece.")
 
 
 if __name__ == '__main__':
