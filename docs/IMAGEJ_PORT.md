@@ -20,7 +20,8 @@ software.
 | convex hull (9 measures) | **exact** | 187 cells, every column |
 | Sholl **profile** and the statistics drawn from it | **exact** | 4 cells, every column, worst 2.5e-14 |
 | Sholl regressions (semi-log, log-log, P10–P90) | **exact** | 4 cells, worst 3.0e-14 |
-| Sholl polynomial fit | **not matched** — see below | 3 of 4 cells agree there is no fit; the fourth disagrees on degree |
+| Sholl polynomial fit — degree, mean value, ramification index | **matched** | degree exact; the other two within 0.13% |
+| Sholl polynomial fit — `kurtosis_fit` | **within 4.4%**, accepted | see below; not reproducible in Fiji either |
 | skeleton (AnalyzeSkeleton graph measures) | not attempted | — |
 
 "Exact" means identical to the precision the CSV was written at, on every
@@ -121,48 +122,41 @@ mismatch rather than a formula one.
 
 ## What is not done, and what it would take
 
-**The polynomial fit** — this is the one part that is implemented and
-does not match, and the reason is worth stating plainly.
+**The polynomial fit** — matched except for one column, and the reason
+that column cannot be matched is worth stating.
 
 `findBestFit(1, 30, 0.7, 0.05)` fits every degree from 1 to 30 and keeps
 the one with the highest adjusted R squared that also passes a two-sample
-K-S test. The search logic is ported and is not in doubt. What differs is
-the fit underneath it: SNT uses Apache's `PolynomialCurveFitter`, which
-is Levenberg-Marquardt in the raw coefficient basis, and this uses a
-singular value decomposition.
+K-S test. The search is ported, and so is the fit beneath it:
+`tools/apache_lm.py` is Apache's `LevenbergMarquardtOptimizer`
+translated, since SNT fits through that rather than by solving least
+squares, and at these degrees the two are different answers. A
+decomposition picked degree 28 where SNT picked 22, because the trust
+region in Apache's optimizer never reaches the enormous coefficients an
+exact solve finds.
 
-At the degrees this search reaches — twenty and above, over a radius
-range of a few microns — those are not the same computation. The
-Vandermonde matrix is so ill-conditioned that the two solvers find
-materially different coefficients, and the adjusted R squared differs
-enough to change which degree wins. On the one cell where SNT produced a
-fit, it chose degree 22 and this chooses 28; the four figures drawn from
-the fit then differ by 0.2% to 13%.
+With that, the degree agrees exactly and `mean_value` and
+`ramification_index_fit` agree to about a part in a thousand.
+`kurtosis_fit` is 4.4% out, and stays there.
 
-Three proxies for Apache's numerics were tried and none reproduced it: a
-scaled domain gives degree 30, rank-truncating the raw Vandermonde at
-any threshold from 1e-16 to 1e-6 gives no acceptable fit at all, and the
-plain raw basis gives 28. Tuning until 22 appears would be fitting a
-parameter to the answer, which is the one mistake this port has already
-made once.
+That residue is not a difference in method. The design matrix at degree
+22 has a condition number of 3e33, where double precision carries about
+1e16, so the fit has no significant digits left. Evaluating the SAME
+coefficients by Horner's method rather than as a dot product moves the
+fitted values by up to 0.19 on data whose counts run 0 to 8. The order
+the arithmetic happens in decides the answer, and that order differs
+between Java and numpy -- and would differ between two Java builds.
 
-Matching it means implementing Levenberg-Marquardt with Apache's default
-convergence settings and its QR ranking threshold. That is a day's work
-and fragile: it reproduces a number that is an artifact of a solver
-rather than a property of the cell.
+So this column is not reproducible in Fiji either. The same analysis on
+another machine would likely give a different `kurtosis_fit`, and the
+same goes for `critical_value` and `critical_radius`, which Fiji
+returned empty here because its root solver gave up on the same
+ill-conditioning.
 
-Worth knowing either way: a degree-22 polynomial over a hundred-odd
-points is not a meaningful description of a Sholl profile, and the
-degree it lands on is not stable under small changes to the data. If
-these columns matter for an analysis, that is worth weighing before the
-effort of matching them.
-
-**The skeleton** — `AnalyzeSkeleton`'s branch, junction, endpoint, triple
-and quadruple counts. The upstream thinning is Lee et al. 1994, which
-scikit-image implements as `skeletonize(method='lee')`, so the work is
-porting the graph analysis rather than matching a different skeleton.
-ImageJ's `Set Measurements` perimeter and shape descriptors use their own
-polygon tracing and would need the same treatment as the hull did.
+**Accepted as a tolerance, not left as a bug.** Closing it would mean
+reproducing one machine's rounding, which would prove nothing. Anyone
+reading a `kurtosis_fit` should know it is unstable whichever software
+produced it.
 
 ---
 
