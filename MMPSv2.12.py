@@ -9829,6 +9829,13 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
             'mask_max_volume': self.mask_max_volume,
             'soma_intensity_tolerance': self.soma_intensity_tolerance,
             'soma_max_radius_um': self.soma_max_radius_um,
+            # Automatic-mode choices. Without these the confidence level
+            # had to be picked again on every reopen, and the one chosen
+            # last time was not even the one preselected.
+            'mq_auto_apply': getattr(self, 'mq_auto_apply', True),
+            'mq_auto_frac': getattr(self, 'mq_auto_frac', 0.2),
+            'ml_accept_conf': getattr(self, '_ml_accept_conf', 0.80),
+            'ml_confidence_order': getattr(self, '_ml_confidence_order', False),
             'images': {}
         }
 
@@ -12211,6 +12218,11 @@ if __name__ == '__main__':
             self.coloc_channel_1 = session.get('coloc_channel_1', 0)
             self.coloc_channel_2 = session.get('coloc_channel_2', 1)
             self.grayscale_channel = session.get('grayscale_channel', 0)
+            self.mq_auto_apply = bool(session.get('mq_auto_apply', True))
+            self.mq_auto_frac = float(session.get('mq_auto_frac', 0.2))
+            self._ml_accept_conf = float(session.get('ml_accept_conf', 0.80))
+            self._ml_confidence_order = bool(
+                session.get('ml_confidence_order', False))
 
             pixel_size = session.get('pixel_size', '0.316')
             pixel_size_y = session.get('pixel_size_y', pixel_size)
@@ -19601,6 +19613,8 @@ if __name__ == '__main__':
 
         group = QButtonGroup(dlg)
         buttons = []
+        _want_frac = getattr(self, 'mq_auto_frac', 0.2)
+        _want_none = not getattr(self, 'mq_auto_apply', True)
         for r in (mq.conf_cal or []):
             if r.get('frac', 1.0) >= 1.0:
                 continue
@@ -19611,11 +19625,19 @@ if __name__ == '__main__':
             rb.setProperty('gate', float(r['threshold']))
             group.addButton(rb)
             lay.addWidget(rb)
+            rb.setProperty('frac', float(r.get('frac', 0)))
             buttons.append(rb)
-            if abs(r.get('frac', 0) - 0.2) < 1e-6:
+            # Start on whatever was chosen last, which the session restores,
+            # falling back to the top 20% the first time.
+            if abs(r.get('frac', 0) - _want_frac) < 1e-6:
                 rb.setChecked(True)
         if buttons and not any(b.isChecked() for b in buttons):
-            buttons[0].setChecked(True)
+            for rb in buttons:
+                if abs(rb.property('frac') - 0.2) < 1e-6:
+                    rb.setChecked(True)
+                    break
+            else:
+                buttons[0].setChecked(True)
         if not buttons:
             lay.addWidget(QLabel(
                 "<i>This model file has no accuracy figures saved with it, "
@@ -19626,7 +19648,7 @@ if __name__ == '__main__':
             "pre-sized")
         group.addButton(rb_none)
         lay.addWidget(rb_none)
-        if not buttons:
+        if not buttons or _want_none:
             rb_none.setChecked(True)
 
         lay.addWidget(QLabel(
@@ -19655,7 +19677,10 @@ if __name__ == '__main__':
 
         checked = group.checkedButton()
         if checked is rb_none or checked is None:
+            self.mq_auto_apply = False
             return float('inf'), False
+        self.mq_auto_apply = True
+        self.mq_auto_frac = float(checked.property('frac') or 0.2)
         return float(checked.property('gate')), True
 
     def _ml_mask_qa_dialog(self):
