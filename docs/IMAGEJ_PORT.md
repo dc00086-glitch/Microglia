@@ -396,12 +396,48 @@ mean 204 -> 204.5 -> Jython 205, Python 3 204
 mean 203 -> 203.5 -> both 204
 ```
 
-Same class of fault as the calibrated round trip, hitting the same
-columns on a different subset of cells. `_java_round` now stands in for
-every rounding on this path: the centroid, the per-circle `intRadius` and
-the bounds box.
+`_java_round` now stands in for every rounding on this path: the
+centroid, the per-circle `intRadius` and the bounds box.
 
-### What may still be wrong with Sholl
+**This changed nothing on the 187-cell set.** The run after it was
+identical to the run before -- same 9852 of 10580, same 1659 difference
+rows, same per-column counts. So no soma in that set has an exact whole
+number for its mean index, and this was a real difference in convention
+that happens not to be the live fault. It is kept because it is correct,
+not because it fixed anything, and it is written down here so the next
+person does not spend the same hour on it.
+
+### What is still wrong with Sholl: 37 cells
+
+After the centre and `trimZeroCounts` fixes, 150 of 187 cells agree on
+`sum_of_intersections` and `intersecting_radii`, and the SAME 150 agree
+on both -- one cause, not several. The worst cell is off by 3.
+
+The live clue is an asymmetry between two columns:
+
+| column | cells agreeing |
+|---|---|
+| `median_of_intersections` | 184 of 187 |
+| `mean_of_intersections` | 151 of 187 |
+
+A median is robust to a few extra or missing entries and a mean is not.
+The median being almost always right while the mean is often wrong says
+the profiles differ in HOW MANY entries they have rather than in the
+values at the radii they share -- which is the same shape of fault the
+centre fix addressed, now much smaller. `enclosing_radius` agreeing on
+152 points at the ends of the profile rather than its middle.
+
+Everything structural on that path has been read against SNT's source
+and matches: the radius list (`ShollUtils.getRadii`), the end-radius
+clamps in `setRadii`, `maxPossibleRadius`, the bounds box in
+`setHemiShells`, `intRadius`, the octant walk and eight-way mirroring in
+`getCircumferencePoints`, the index filter, `getPixels`,
+`targetGroupsPositionsLegacy`, `groupPositionsLegacy`,
+`removeSinglePixelsLegacy`, and `Calibration.getRawX`. Reading is spent.
+
+Settling it needs what settled the last one: a cell that DISAGREES, with
+both its mask and SNT's own profile for it, so the two can be diffed
+radius by radius.
 
 Not the counting rule, by the look of it, but where the profile STOPS.
 
