@@ -6363,8 +6363,12 @@ class MicrogliaAnalysisGUI(QMainWindow):
         mask_gen_action = cluster_menu.addAction("Generate Mask Generation Script...")
         mask_gen_action.setToolTip("Export a standalone Python script for mask generation on a compute cluster")
         mask_gen_action.triggered.connect(self.export_cluster_script)
-        imagej_action = cluster_menu.addAction("Generate ImageJ Analysis Script...")
-        imagej_action.setToolTip("Export Fiji scripts for Skeleton, Fractal/Hull, and Sholl analysis on a cluster")
+        # Named for what it does rather than for the one engine it used to
+        # use: the dialog behind it offers Python or the legacy Fiji route.
+        imagej_action = cluster_menu.addAction("Generate Analysis Script...")
+        imagej_action.setToolTip(
+            "Send the skeleton, fractal, hull and Sholl measurements to a "
+            "cluster. Python, or Fiji for an older run.")
         imagej_action.triggered.connect(self._open_imagej_cluster_dialog)
         spread_action = cluster_menu.addAction("Generate Spread Analysis Script...")
         spread_action.setToolTip("Export a Python script for cell spread / morphology analysis on a cluster")
