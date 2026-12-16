@@ -10313,6 +10313,7 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
     # --- Checklist CSV helpers for tracking progress ---
 
     TEMP_SUBDIR = "TEMP FILES"
+    SAVE_SUBDIR = "SAVE FILES"
 
     def _temp_dir(self, create=True):
         """The folder for files MMPS keeps for itself between steps.
@@ -10332,6 +10333,47 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
                 # stop a run: fall back to where these used to live.
                 return self.output_dir
         return d
+
+    def _save_dir(self, create=True):
+        """Where session files live.
+
+        A saved session is not a working file: it is the thing you reopen
+        to carry on, and burying it among checklists and autosave scratch
+        makes it harder to find exactly when it matters.
+        """
+        if not self.output_dir:
+            return None
+        d = os.path.join(self.output_dir, self.SAVE_SUBDIR)
+        if create:
+            try:
+                os.makedirs(d, exist_ok=True)
+            except OSError:
+                return self.output_dir
+        return d
+
+    def _save_path(self, name):
+        """A session file's path, moving one left by an older run.
+
+        Earlier versions put the autosave in the working-files folder and
+        before that beside the results. Both are checked, so reopening an
+        older output folder finds its autosave instead of silently
+        starting from nothing.
+        """
+        d = self._save_dir()
+        if d is None:
+            return None
+        new = os.path.join(d, name)
+        if os.path.exists(new):
+            return new
+        for older in (os.path.join(self.output_dir, self.TEMP_SUBDIR, name),
+                      os.path.join(self.output_dir, name)):
+            if older != new and os.path.exists(older):
+                try:
+                    os.replace(older, new)
+                    return new
+                except OSError:
+                    return older
+        return new
 
     def _temp_path(self, name):
         """Where a working file lives, moving one left by an older run."""
@@ -10577,7 +10619,13 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
         """Save the entire project state to a JSON file"""
         ext = '.mmps_session'
         filt = f"Session Files (*{ext});;All Files (*)"
-        path, _ = QFileDialog.getSaveFileName(self, "Save Session", "", filt)
+        # Offer the save folder, so sessions collect in one place by
+        # default instead of wherever the file dialog happened to be.
+        _start = self._save_dir() or ""
+        if _start:
+            _start = os.path.join(_start, "session" + ext)
+        path, _ = QFileDialog.getSaveFileName(self, "Save Session", _start,
+                                              filt)
         if not path:
             return
 
@@ -12707,7 +12755,7 @@ if __name__ == '__main__':
         if not self.output_dir or not self.images:
             return
         try:
-            path = self._temp_path("autosave.mmps_session")
+            path = self._save_path("autosave.mmps_session")
             session = self._build_session_dict(session_file_path=path)
             with open(path, 'w') as f:
                 json.dump(session, f, separators=(',', ':'))
@@ -12717,7 +12765,7 @@ if __name__ == '__main__':
     def load_session(self):
         """Restore a previously saved session"""
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load Session", "",
+            self, "Load Session", self._save_dir() or "",
             "Session Files (*.mmps_session *.mmps3d_session);;All Files (*)"
         )
         if not path:
@@ -16018,6 +16066,11 @@ if __name__ == '__main__':
         Returns (outlined, auto-accepted, [(queue index, confidence)] to review).
         """
         done, auto_ok, needs_review = 0, 0, []
+        # Every outline this pass produces, kept per image so touching
+        # somas can be separated once they are all known. The model sees
+        # one soma at a time and cannot do this itself.
+        produced = {}
+        shapes = {}
         for n, (qi, (img_name, soma_idx)) in enumerate(todo):
             if progress is not None and progress.wasCanceled():
                 break
@@ -16052,7 +16105,11 @@ if __name__ == '__main__':
                 pass
             done += 1
             self._record_ml_confidence(img_name, soma_idx, conf)
+            shapes.setdefault(img_name, outline_img.shape[:2])
             c = -1.0 if conf is None else conf
+            produced.setdefault(img_name, []).append(
+                (qi, soma_idx, list(points),
+                 ml_threshold is not None and c >= ml_threshold))
             if ml_threshold is not None and c >= ml_threshold:
                 # Accepted without review, so commit it now.
                 if self._store_outline(img_name, soma_idx, list(points)) is None:
@@ -16067,7 +16124,48 @@ if __name__ == '__main__':
                 # left to review.
                 self.auto_outlined_points[qi] = list(points)
                 needs_review.append((qi, c))
+
+        self._apply_overlap_resolution(produced, shapes)
         return done, auto_ok, needs_review
+
+    def _apply_overlap_resolution(self, produced, shapes):
+        """Separate any somas that came out overlapping, image by image."""
+        total = 0
+        for img_name, entries in produced.items():
+            shape = shapes.get(img_name)
+            img_data = self.images.get(img_name)
+            if shape is None or img_data is None or len(entries) < 2:
+                continue
+            somas = img_data.get('somas') or []
+            items = []
+            for qi, soma_idx, points, accepted in entries:
+                if soma_idx >= len(somas):
+                    continue
+                items.append((qi, points, somas[soma_idx]))
+            if len(items) < 2:
+                continue
+            try:
+                changed = self._resolve_outline_overlaps(items, shape)
+            except Exception as exc:
+                self.log(f"   ⚠ Could not separate overlapping somas in "
+                         f"{img_name}: {exc}")
+                continue
+            if not changed:
+                continue
+            by_qi = {qi: (soma_idx, accepted)
+                     for qi, soma_idx, _p, accepted in entries}
+            for qi, pts in changed.items():
+                soma_idx, accepted = by_qi[qi]
+                if accepted:
+                    # Already committed with the overlapping shape; commit
+                    # the separated one over the top.
+                    self._store_outline(img_name, soma_idx, list(pts))
+                else:
+                    self.auto_outlined_points[qi] = list(pts)
+                total += 1
+        if total:
+            self.log(f"   Separated {total} overlapping soma"
+                     f"{'' if total == 1 else 's'}")
 
     # The two sliders are percentages because that is what they mean to the
     # person moving them. The model works in a probability cut and a
@@ -16280,6 +16378,97 @@ if __name__ == '__main__':
         # both have to be expressible, and the threshold for the first of
         # them is None, which is also what cancel would have returned.
         return (True, self._ml_accept_conf) if res == 1 else (True, None)
+
+    def _resolve_outline_overlaps(self, outlines, shape, pixel_size=None):
+        """Split contested pixels between touching somas.
+
+        The model outlines each soma on its own, with no sight of its
+        neighbours, so two microglia whose cell bodies touch can both claim
+        the same pixels and come out overlapping. The DAPI route avoids
+        this by growing every soma at once from a shared queue; this does
+        the equivalent after the fact.
+
+        Every pixel claimed by more than one soma goes to the soma whose
+        seed centre is nearest, which is the same rule competitive growth
+        converges to when all seeds start together and advance at the same
+        rate. Pixels only one soma claims are left exactly as they were, so
+        a cell with no neighbour touching it is untouched.
+
+        `outlines` is a list of (key, points, centre) with centre in (row,
+        col). Returns {key: new points} for the ones that changed, and the
+        caller decides what to do with them.
+        """
+        from skimage import measure as _measure
+
+        if len(outlines) < 2:
+            return {}
+        h, w = shape[:2]
+
+        masks, centres, keys = [], [], []
+        for key, points, centre in outlines:
+            if points is None or len(points) < 3:
+                continue
+            m = self._polygon_to_mask(points, (h, w)) > 0
+            if not m.any():
+                continue
+            masks.append(m)
+            centres.append((float(centre[0]), float(centre[1])))
+            keys.append(key)
+        if len(masks) < 2:
+            return {}
+
+        # Where do claims collide at all? Usually nowhere, and then there
+        # is nothing to do and nothing to pay for.
+        claims = np.zeros((h, w), np.uint8)
+        for m in masks:
+            claims += m.astype(np.uint8)
+        contested = claims > 1
+        if not contested.any():
+            return {}
+
+        ys, xs = np.nonzero(contested)
+        # Nearest seed centre, in pixels. Squared distance is enough: the
+        # ordering is the same and it avoids a square root per pixel.
+        best = None
+        owner = np.zeros(len(ys), np.int32)
+        for i, (cy, cx) in enumerate(centres):
+            d = (ys - cy) ** 2 + (xs - cx) ** 2
+            # A soma that never claimed this pixel cannot win it, or a
+            # distant cell would annex territory it never grew into.
+            d = np.where(masks[i][ys, xs], d, np.inf)
+            if best is None:
+                best = d
+                owner[:] = i
+            else:
+                take = d < best
+                owner[take] = i
+                best = np.where(take, d, best)
+
+        changed = {}
+        for i, key in enumerate(keys):
+            lose = contested.copy()
+            lose[ys, xs] = (owner != i)
+            trimmed = masks[i] & ~lose
+            if trimmed.sum() == masks[i].sum():
+                continue
+            if not trimmed.any():
+                # Entirely swallowed by a neighbour: leave the original
+                # rather than hand back an empty outline.
+                continue
+            # Keep the largest piece: trimming can in principle pinch a
+            # mask into two, and a soma is one blob.
+            lab, n = ndimage.label(trimmed)
+            if n > 1:
+                sizes = ndimage.sum(trimmed, lab, range(1, n + 1))
+                trimmed = lab == (int(np.argmax(sizes)) + 1)
+            cont = _measure.find_contours(trimmed.astype(float), 0.5)
+            if not cont:
+                continue
+            c = max(cont, key=len)
+            if len(c) < 3:
+                continue
+            changed[key] = [(float(pt[0]), float(pt[1])) for pt in c]
+        return changed
 
     def _run_ml_outline_all(self):
         """Outline every queued soma with the trained model, then review.
