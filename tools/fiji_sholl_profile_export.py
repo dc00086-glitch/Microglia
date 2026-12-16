@@ -23,7 +23,12 @@ import csv
 import math
 
 # ---------------------------------------------------------------------
-# SETTINGS -- edit these two
+# SETTINGS
+#
+# Either edit these, or set MMPS_OUTPUT_DIR / MMPS_IMAGE_NAME /
+# MMPS_PIXEL_SIZE in the environment, which is how the wrapper script
+# tools/collect_sholl_evidence.sh drives this without editing anything.
+# Environment wins where it is set.
 # ---------------------------------------------------------------------
 
 # The MMPS Output folder: the one holding masks/ and somas/.
@@ -36,6 +41,14 @@ IMAGE_NAME = "YR_13-1_V_1d__Slice_1"
 
 # Microns per pixel.
 PIXEL_SIZE = 0.104
+
+OUTPUT_DIR = os.environ.get("MMPS_OUTPUT_DIR", OUTPUT_DIR)
+if "MMPS_IMAGE_NAME" in os.environ:
+    IMAGE_NAME = os.environ["MMPS_IMAGE_NAME"]
+try:
+    PIXEL_SIZE = float(os.environ.get("MMPS_PIXEL_SIZE", PIXEL_SIZE))
+except ValueError:
+    pass
 
 # ---------------------------------------------------------------------
 
