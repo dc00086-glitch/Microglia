@@ -435,9 +435,61 @@ clamps in `setRadii`, `maxPossibleRadius`, the bounds box in
 `targetGroupsPositionsLegacy`, `groupPositionsLegacy`,
 `removeSinglePixelsLegacy`, and `Calibration.getRawX`. Reading is spent.
 
-Settling it needs what settled the last one: a cell that DISAGREES, with
-both its mask and SNT's own profile for it, so the two can be diffed
-radius by radius.
+SNT's UNTRIMMED profile, exported for 42 cells, settles two things and
+leaves one open.
+
+**Settled: the radius list is identical.** SNT reported 108 radii from
+3.939584 to 15.067584 for the worst cell, exactly what this port builds,
+and `int((end - start) / step) + 1` reproduces its own radius counts on
+every cell checked (345, 166, 60). The outer radii where the two differ
+hold an explicit ZERO in SNT's profile; they are not absent. So the end
+radius, which three earlier guesses blamed, is ruled out.
+
+**Settled: it is three radii per cell, at a thin tip.** Comparing the two
+untrimmed profiles radius by radius: 105 of 108 identical, and the three
+that differ are consecutive, at intRadius 131, 132 and 133, where the
+circle crosses a one-pixel-wide process tip:
+
+```
+ 967 ......#......
+ 968 ......#......
+ 969 ......#......
+ 970 ......##.....
+ 971 .....####....
+```
+
+**Open: why SNT counts nothing there.** Every step has now been read
+against the source and checked by hand for that exact pixel. The octant
+walk produces the relative point (6, 131) at index 6; the eight-way
+mirror puts it at ring index 521; `(521 + 1) % 132` is 126, so the
+duplicate filter keeps it; the bounds box is x 758..1048, y 955..1245 and
+the pixel is at (909, 969); the threshold is 1..255 and the pixel is 255;
+the group is a single pixel so the stair test applies, and the
+neighbourhood matches none of the four patterns; with `nSpans == 1` the
+sample passes through as `counts = binSamples[0]`. By every one of those
+SNT should count 1. It records 0.
+
+Four hypotheses have been wrong here -- the end radius, the calibrated
+round trip for the end radius, the rounding convention, and the stair
+patterns. Reading is spent, and so is guessing.
+
+### What the residual actually costs
+
+Measured rather than asserted, over 187 cells:
+
+| | |
+|---|---|
+| cells affected | 37 of 187 |
+| `sum_of_intersections` | off by 1 to 3 crossings out of totals in the hundreds |
+| relative, on affected cells | median 0.25%, 90th percentile 0.58%, worst 1.67% |
+| relative, across all 187 | mean 0.07% |
+| `mean_of_intersections`, `centroid_*` | median 0.5 to 0.7%, worst 2.4% |
+| `skewness_sampled` | median 1.7%, worst 28% |
+| the eight regressions | median 0.5 to 3%, worst a few percent on a handful |
+| `kurtosis_fit`, `critical_value` | already outside tolerance for the separate polynomial reason |
+
+Everything outside the Sholl distribution statistics is exact on all 187
+cells.
 
 Not the counting rule, by the look of it, but where the profile STOPS.
 
