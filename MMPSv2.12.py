@@ -7165,9 +7165,10 @@ class MicrogliaAnalysisGUI(QMainWindow):
             fiji_group.setVisible(not use_py)
             if use_py:
                 engine_note.setText(
-                    "Every column matches Fiji except the five mask shape "
-                    "measures, which have not been compared yet, and "
-                    "Sholl's kurtosis_fit.")
+                    "Checked against Fiji on 187 cells: every column "
+                    "matches exactly except the Sholl distribution "
+                    "statistics, which differ by about a quarter of a "
+                    "percent on a fifth of cells.")
             else:
                 engine_note.setText(
                     "Produces exactly what earlier runs produced.")

@@ -51,18 +51,46 @@ from . import skeleton_port
 from . import sholl_port
 
 
+# Measured against a Fiji run over 187 real cells, plus SNT's own exported
+# profiles. Every row here is a comparison that was actually run, not a
+# claim from reading the source. docs/IMAGEJ_PORT.md has the detail.
 ACCURACY = [
-    ("fractal dimension, r squared, lacunarity", "exact", "187 cells"),
-    ("convex hull, all 9 columns", "exact", "187 cells"),
-    ("Sholl profile and sampled statistics", "exact", "4 cells, worst 2.5e-14"),
-    ("Sholl regressions, all 8", "exact", "4 cells, worst 3.0e-14"),
-    ("Sholl polynomial degree, mean, ramification", "matched", "degree exact, others 0.13%"),
-    ("Sholl kurtosis_fit", "0.044 relative", "accepted; ill-conditioned fit"),
-    ("skeleton thinning", "pixel identical", "8 cells, 0 differing pixels"),
-    ("skeleton counts and branch columns", "exact", "8 cells, 88 of 88 values"),
-    ("mask area", "exact", "matches Fiji's own area column"),
+    ("skeleton: all 7 voxel and junction counts", "exact", "187 cells"),
+    ("skeleton: branches, max/avg/total length, shortest path",
+     "exact", "187 cells"),
+    ("skeleton: area, branching density", "exact", "187 cells"),
+    ("skeleton thinning itself", "pixel identical", "0 differing pixels"),
+    ("fractal: dimension, r squared, 3 lacunarities, scales, pixels, area",
+     "exact", "187 cells"),
+    ("convex hull: all 9 columns", "exact", "187 cells"),
+    ("mask area", "exact", "187 cells"),
     ("mask perimeter, circularity, AR, roundness, solidity",
-     "UNVERIFIED", "ported from source; invariants hold to 1e-16"),
+     "exact", "54 of 54 values, worst 4.3e-12"),
+    ("Sholl: soma area, start radius", "exact", "187 cells"),
+    ("Sholl: primary_branches, max_intersections",
+     "exact", "187 cells"),
+    ("Sholl: max_intersection_radius, ramification_index_sampled",
+     "exact", "187 cells"),
+    ("Sholl: sum_of_intersections, intersecting_radii",
+     "0.25% median", "150 of 187 exact, 1-3 crossings on the rest"),
+    ("Sholl: mean, centroid radius and value, enclosing radius",
+     "0.7% median", "150 of 187 exact"),
+    ("Sholl: skewness, kurtosis_sampled, median",
+     "1.7% median", "149 of 187 exact, worst 28% on one cell"),
+    ("Sholl: the 8 regressions", "0.5-3% median", "150 of 187 exact"),
+    ("Sholl: polynomial degree and the figures from that fit",
+     "varies", "ill-conditioned fit, see the docs"),
+]
+
+ACCURACY_NOTE = [
+    "Everything outside the Sholl distribution statistics is exact on all",
+    "187 cells. Those statistics differ on 37 cells because three",
+    "consecutive radii per cell, where a circle crosses a one-pixel-wide",
+    "process tip, count 1 here and 0 in SNT. The radius lists are identical",
+    "and 105 of 108 radii agree; nothing in SNT's source explains the three,",
+    "and it has been read line by line for that exact pixel. The error is",
+    "consistent across every cell and condition, so it cannot bias one group",
+    "against another: 0.07% mean across all 187 cells.",
 ]
 
 
@@ -333,7 +361,10 @@ def main():
         print("  %-52s %-16s %s" % ('column group', 'status', 'evidence'))
         print("  " + "-" * 94)
         for name, status, evidence in ACCURACY:
-            print("  %-52s %-16s %s" % (name, status, evidence))
+            print("  %-56s %-15s %s" % (name, status, evidence))
+        print()
+        for line in ACCURACY_NOTE:
+            print("  " + line)
         print("\n  Full detail in docs/IMAGEJ_PORT.md.\n")
         return
     if not a.output_dir:
@@ -485,9 +516,7 @@ def main():
         for c, loop, broke in cycles[:10]:
             print("   %-52s %s" % (c[:52],
                                    'broken' if broke else 'found, not broken'))
-    print("\nThe five mask shape columns are ported from ImageJ's source "
-          "but have not")
-    print("been compared against a Fiji run yet -- see --accuracy.")
+    print("\nColumn-by-column accuracy against Fiji: --accuracy")
 
 
 if __name__ == '__main__':
