@@ -3587,7 +3587,6 @@ def calculate_imagej_metrics(cell_mask, soma_mask, pixel_size,
             out['skeleton_area_um2'] = skel_area
             out['branching_density'] = (skel_area / mask_area
                                         if mask_area > 0 else 0)
-            out['skeleton_has_loop'] = bool(g.get('has_cycle'))
         except Exception as exc:
             problems.append('skeleton: %s' % exc)
 
@@ -22631,16 +22630,11 @@ if __name__ == '__main__':
                 approved_masks = [approved_masks[i] for i in keep_indices]
 
             self.log("=" * 50)
-            if ij_analyses:
-                self.log("Measuring morphology for %d cell%s, detailed "
-                         "measurements included."
-                         % (len(approved_masks),
-                            '' if len(approved_masks) == 1 else 's'))
-            else:
-                self.log("Measuring morphology for %d cell%s, quick "
-                         "parameters only."
-                         % (len(approved_masks),
-                            '' if len(approved_masks) == 1 else 's'))
+            _n = len(approved_masks)
+            _what = ("detailed measurements included" if ij_analyses
+                     else "quick parameters only")
+            self.log("Measuring morphology for %d mask%s, %s."
+                     % (_n, '' if _n == 1 else 's', _what))
             self.log("=" * 50)
 
             self.progress_bar.setVisible(True)
@@ -22802,8 +22796,18 @@ if __name__ == '__main__':
         dlg.setWindowTitle("Measure Morphology")
         lay = QVBoxLayout(dlg)
 
-        head = QLabel("<b>%d cell%s ready to measure.</b>"
-                      % (n_all, '' if n_all == 1 else 's'))
+        # A cell has several masks, one per target area, and the two
+        # numbers are not interchangeable: 102 masks from 40 cells was
+        # being announced as "102 cells".
+        n_cells = n_largest
+        if n_all == n_cells:
+            _head = ("<b>%d cell%s ready to measure.</b>"
+                     % (n_all, '' if n_all == 1 else 's'))
+        else:
+            _head = ("<b>%d mask%s from %d cell%s ready to measure.</b>"
+                     % (n_all, '' if n_all == 1 else 's',
+                        n_cells, '' if n_cells == 1 else 's'))
+        head = QLabel(_head)
         lay.addWidget(head)
 
         detail = QCheckBox("Include the detailed measurements "
@@ -22864,7 +22868,7 @@ if __name__ == '__main__':
                 count = n_largest
             if not detail.isChecked():
                 estimate.setText(
-                    "%d cell%s, quick parameters only \u2014 under a minute."
+                    "%d mask%s, quick parameters only \u2014 under a minute."
                     % (count, '' if count == 1 else 's'))
                 return
             if per_cell[0] is None:
@@ -22872,14 +22876,21 @@ if __name__ == '__main__':
                 return
             serial = per_cell[0] * count
             parallel = serial / cores
+            if n_largest < n_all and scope.currentIndex() == 0:
+                _other = ("Measuring every mask instead would take about %s."
+                          % _format_duration(per_cell[0] * n_all / cores))
+            elif n_largest < n_all:
+                _other = ("Measuring only the largest mask per cell would "
+                          "take about %s."
+                          % _format_duration(per_cell[0] * n_largest / cores))
+            else:
+                _other = ""
             estimate.setText(
                 "About <b>%s</b> on this computer, measured at %.1f s per "
-                "cell across %d core%s.<br>"
-                "Measuring every mask instead of the largest only would "
-                "take about %s."
+                "mask across %d core%s.%s"
                 % (_format_duration(parallel), per_cell[0], cores,
                    '' if cores == 1 else 's',
-                   _format_duration(per_cell[0] * n_all / cores)))
+                   ("<br>" + _other) if _other else ""))
 
         detail.stateChanged.connect(lambda _s: refresh())
         scope.currentIndexChanged.connect(lambda _i: refresh())
@@ -23010,32 +23021,32 @@ if __name__ == '__main__':
                 img_data['status'] = 'analyzed'
                 self._update_file_list_item(img_name)
 
+        # MMPS measures everything itself now, so there is no next step to
+        # send anyone to. This used to end by telling the user to go and
+        # run an ImageJ macro that is no longer part of the work.
         self.log("=" * 50)
-        self.log(f"✓ Simple characteristics calculated for {len(all_results)} cells")
+        self.log(f"✓ Morphology calculated for {len(all_results)} masks")
         if self.colocalization_mode:
             coloc_ok = len({(r.get('image_name'), r.get('soma_id'))
                             for r in all_results
                             if r.get('coloc_status') == 'ok'})
             self.log(f"✓ Colocalization metrics calculated for {coloc_ok} cells")
         self.log(f"✓ Masks exported to: {self.masks_dir}")
-        self.log("")
-        self.log("NEXT STEP: Run ImageJ batch analysis")
-        self.log("  1. Open Fiji/ImageJ")
-        self.log("  2. Run imagej_batch_analysis.ijm macro")
-        self.log("  3. Select the masks folder when prompted")
         self.log("=" * 50)
         self._auto_save()
 
-        success_msg = f"Simple characteristics calculated for {len(all_results)} cells!\n\n"
+        _cells = len({(r.get('image_name'), r.get('soma_id'))
+                      for r in all_results})
+        success_msg = (f"Calculation complete — {len(all_results)} masks "
+                       f"from {_cells} cells.\n\n")
         if self.colocalization_mode:
             coloc_ok = len({(r.get('image_name'), r.get('soma_id'))
                             for r in all_results
                             if r.get('coloc_status') == 'ok'})
             success_msg += f"Colocalization metrics: {coloc_ok} cells\n\n"
-        success_msg += f"Masks exported to:\n{self.masks_dir}\n\n"
-        success_msg += "NEXT STEP:\nRun the ImageJ macro (imagej_batch_analysis.ijm)\nto calculate Sholl & Skeleton parameters."
+        success_msg += f"Masks exported to:\n{self.masks_dir}"
 
-        QMessageBox.information(self, "Success", success_msg)
+        QMessageBox.information(self, "Calculation Complete", success_msg)
 
     def _on_morph_error(self, error_msg):
         """Handle errors during morphology calculation"""
@@ -23400,7 +23411,7 @@ if __name__ == '__main__':
         # hard enough to read without num_branches sitting between
         # nearest_neighbor_um and perimeter.
         ij_order = (imagej_columns(('skeleton', 'fractal', 'sholl'))
-                    + ['skeleton_has_loop', 'imagej_error'])
+                    + ['imagej_error'])
         ij_present = [k for k in ij_order if k in morph_keys]
         plain_morph = sorted(k for k in morph_keys if k not in ij_present)
         ordered_keys = id_keys + plain_morph + ij_present + coloc_present
