@@ -1669,10 +1669,48 @@ def _bbb_load_checkpoint_mask(out_dir, payload):
         return None
 
 
+RESULTS_CSV = "MicrogliaMorphologyResults.csv"
+#: What the results sheet was called before. Every reader still accepts it,
+#: so an output folder from an earlier run keeps working, and the first
+#: write renames it rather than leaving two sheets that disagree.
+LEGACY_RESULTS_CSV = "combined_morphology_results.csv"
+
+
+def results_csv_path(out_dir):
+    """The results sheet in `out_dir`, under whichever name it has."""
+    if not out_dir:
+        return None
+    new = os.path.join(out_dir, RESULTS_CSV)
+    if os.path.exists(new):
+        return new
+    old = os.path.join(out_dir, LEGACY_RESULTS_CSV)
+    if os.path.exists(old):
+        return old
+    return new
+
+
+def results_csv_for_writing(out_dir):
+    """Where to write the sheet, moving an older one across first.
+
+    Writing the new name while an old one sits beside it would leave two
+    sheets, one of them quietly stale, and nothing to say which is which.
+    """
+    if not out_dir:
+        return None
+    new = os.path.join(out_dir, RESULTS_CSV)
+    old = os.path.join(out_dir, LEGACY_RESULTS_CSV)
+    if os.path.exists(old) and not os.path.exists(new):
+        try:
+            os.replace(old, new)
+        except OSError:
+            return old
+    return new
+
+
 def _attach_bbb_columns(rows, fieldnames, out_dir, morphology_path):
     """Carry the per-cell BBB columns into a merge that did not read them.
 
-    The BBB columns are written into combined_morphology_results.csv, or into
+    The BBB columns are written into the results sheet, or into
     bbb_microglia_exposure.csv when that master did not exist yet. The ImageJ
     merge reads ONE morphology CSV -- whichever was picked in its dialog -- so
     choosing a simple-characteristics export, or having BBB fall back to the
@@ -1697,7 +1735,7 @@ def _attach_bbb_columns(rows, fieldnames, out_dir, morphology_path):
         return []
 
     here = os.path.abspath(morphology_path or '')
-    for cand in ('combined_morphology_results.csv',
+    for cand in (RESULTS_CSV, LEGACY_RESULTS_CSV,
                  'bbb_microglia_exposure.csv'):
         path = os.path.join(out_dir, cand)
         if not os.path.exists(path) or os.path.abspath(path) == here:
@@ -1776,7 +1814,7 @@ def _bbb_adopt_prior_csv(out_dir, already_done):
 
     A run that predates ``bbb_progress/`` still left its results on disk: one
     row per image in bbb_vessel_leakage.csv, and the per-cell BBB columns in
-    combined_morphology_results.csv. That is enough to know the image is done
+    the results sheet. That is enough to know the image is done
     and to carry its numbers forward, which is the whole point -- the user
     should not re-review 50 vessels because the app changed underneath them.
 
@@ -1822,7 +1860,7 @@ def _bbb_adopt_prior_csv(out_dir, already_done):
     # columns belong to the master and must not be written back from here.
     for cpath, only_bbb in (
             (os.path.join(out_dir, 'bbb_microglia_exposure.csv'), False),
-            (os.path.join(out_dir, 'combined_morphology_results.csv'), True)):
+            (results_csv_path(out_dir), True)):
         if not os.path.exists(cpath):
             continue
         try:
@@ -4870,7 +4908,7 @@ class CSVMergeDialog(QDialog):
         found = {}
         if not base_dir or not os.path.isdir(base_dir):
             return found
-        simple = os.path.join(base_dir, "combined_morphology_results.csv")
+        simple = results_csv_path(base_dir)
         if os.path.isfile(simple):
             found['simple'] = simple
         # Check for ImageJ_Combined_Results.csv (in output root)
@@ -12448,19 +12486,19 @@ if __name__ == '__main__':
             for k in r:
                 if k not in _skip_merge and k not in bbb_cols:
                     bbb_cols.append(k)
-        master_csv = os.path.join(out_dir, 'combined_morphology_results.csv')
+        master_csv = results_csv_path(out_dir)
         if cell_rows and os.path.exists(master_csv):
             matched = _merge_bbb_into_morphology(master_csv, cell_rows, bbb_cols)
             if matched >= 0:
                 merged_msg = (f"Merged BBB columns into {matched} rows of "
-                              f"combined_morphology_results.csv")
+                              f"{RESULTS_CSV}")
             else:
                 _write(os.path.join(out_dir, 'bbb_microglia_exposure.csv'), cell_rows)
                 merged_msg = ("morphology CSV lacked image_name/soma_id; wrote "
                               "bbb_microglia_exposure.csv instead")
         elif cell_rows:
             _write(os.path.join(out_dir, 'bbb_microglia_exposure.csv'), cell_rows)
-            merged_msg = ("no combined_morphology_results.csv yet; wrote "
+            merged_msg = (f"no {RESULTS_CSV} yet; wrote "
                           "bbb_microglia_exposure.csv (run morphology first to "
                           "merge into the master)")
         progress.close()
@@ -13608,7 +13646,7 @@ if __name__ == '__main__':
             self.log(f"  Fractal/Hull total: {len(fractal_data)} cells")
 
         # Read simple morphology results (user-selected or auto-detected)
-        morphology_path = simple_path or os.path.join(self.output_dir, "combined_morphology_results.csv")
+        morphology_path = simple_path or results_csv_path(self.output_dir)
         morphology_rows = []
         morph_fieldnames = []
         if os.path.exists(morphology_path):
@@ -13621,7 +13659,7 @@ if __name__ == '__main__':
             except Exception as e:
                 self.log(f"  ERROR reading morphology results: {e}")
 
-        # The BBB columns live in combined_morphology_results.csv (or in
+        # The BBB columns live in the results sheet (or in
         # bbb_microglia_exposure.csv when that master did not exist at the
         # time). This merge reads ONE morphology CSV, so picking a
         # simple-characteristics export used to drop them without a word.
@@ -23378,7 +23416,7 @@ if __name__ == '__main__':
                 result['timepoint'] = ''
 
         # Combined results file
-        combined_path = os.path.join(self.output_dir, "combined_morphology_results.csv")
+        combined_path = results_csv_for_writing(self.output_dir)
 
         # Collect all keys across all results (some may have coloc fields, others not)
         all_keys_set = set()
