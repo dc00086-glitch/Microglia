@@ -14,7 +14,9 @@ fail independently:
 2. `AnalyzeSkeleton_` turns the skeleton into a graph and counts its
    parts. The voxel classification and the junction, triple and
    quadruple counts are here and come straight from the plugin's source.
-   Branch counts and lengths need its traversal and are not done yet.
+   They hold only while nothing is pruned, because pruning rewrites them;
+   `skeleton_graph.py` has the traversal, the pruning and the branch
+   lengths, and is what `compare_skeleton.py` now uses.
 
 3. `Set Measurements` measures the MASK, not the skeleton: perimeter,
    circularity, aspect ratio, roundness, solidity. ImageJ traces its own

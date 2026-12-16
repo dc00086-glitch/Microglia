@@ -7247,7 +7247,14 @@ def analyzeSkeleton(maskPath, pixelSize, outputDirPath):
 
     analyzer = AnalyzeSkeleton_()
     analyzer.setup("", skel)
-    result = analyzer.run(AnalyzeSkeleton_.SHORTEST_BRANCH, True, True, None, True, False)
+    # The second argument is a LENGTH, not a flag. AnalyzeSkeleton declares
+    # two six-argument run methods, one taking `boolean pruneEnds` and one
+    # taking `double thresholdLength`, and Jython has been resolving True to
+    # the second -- so every run so far has pruned terminal branches of 1.0
+    # micron or less, and that is what the published numbers describe.
+    # Written as 1.0 it keeps those numbers and stops a different Jython from
+    # picking the boolean method, which prunes EVERY terminal branch.
+    result = analyzer.run(AnalyzeSkeleton_.SHORTEST_BRANCH, 1.0, True, None, True, False)
 
     branches = result.getBranches()
     junctions = result.getJunctions()

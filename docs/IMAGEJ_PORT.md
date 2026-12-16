@@ -23,8 +23,8 @@ software.
 | Sholl polynomial fit — degree, mean value, ramification index | **matched** | degree exact; the other two within 0.13% |
 | Sholl polynomial fit — `kurtosis_fit` | **within 4.4%**, accepted | see below; not reproducible in Fiji either |
 | skeleton — the thinning | **exact** | pixel for pixel, every cell checked |
-| skeleton — voxel and junction counts | **exact where nothing is pruned** | 3 of 4 cells on one image, 1 of 4 on another |
-| skeleton — branch counts and lengths | not attempted | needs the plugin's graph traversal |
+| skeleton — voxel and junction counts | **exact** | 8 cells, pruning included |
+| skeleton — branch counts and lengths | **exact** | 8 cells, 11 columns, 88 of 88 values |
 
 "Exact" means identical to the precision the CSV was written at, on every
 cell tested, with nothing excluded.
@@ -176,20 +176,90 @@ voxels, junction voxels, junctions, triple and quadruple points all
 match exactly on cells where Fiji's figures account for every skeleton
 pixel.
 
-**What differs is pruning.** The script calls `run(..., pruneEnds=True,
-...)`, and AnalyzeSkeleton removes some terminal branches before
-counting. Fiji's numbers then do not add up to its own skeleton: one
-cell had 409 skeleton pixels and Fiji accounted for 397. The missing 12
-were exactly its two shortest terminal branches -- 4 and 6 slab voxels
-plus their end points. Every other cell's shortest terminal branch was
-10 slabs or more and nothing was pruned.
+**The branch figures are exact too**, through `skeleton_graph.py`: 8
+cells across two images, 11 columns each, 88 of 88 values matching to
+the last digit on the first run -- branch count, maximum and average
+branch length, total length, the longest shortest path, and the voxel
+counts with pruning applied.
 
-So there is a length below which a terminal branch is discarded, and
-the source's `pruneEndBranches` does not obviously contain one: the
-variant the six-argument `run` reaches takes an ROI, not a threshold,
-and that ROI is null here. Finding where the threshold comes from is
-the next question, and the graph traversal that branch counts and
-lengths need is the same piece of work.
+### The second argument to run() is a length, not a flag
+
+This is the discovery the skeleton work turned on, and it is a bug in
+the Fiji script that has been silently doing something sensible.
+
+The script called:
+
+```python
+analyzer.run(AnalyzeSkeleton_.SHORTEST_BRANCH, True, True, None, True, False)
+```
+
+meaning the second `True` as "prune ends". But AnalyzeSkeleton declares
+TWO six-argument `run` methods:
+
+```java
+run(int pruneIndex, boolean pruneEnds,      boolean shortPath, ImagePlus origIP, boolean silent, boolean verbose)
+run(int pruneIndex, double thresholdLength, boolean shortPath, ImagePlus origIP, boolean silent, boolean verbose)
+```
+
+and Jython resolved `True` to the **double** one, where it becomes
+`thresholdLength = 1.0`. The two take different code paths:
+
+* the boolean variant prunes **every** terminal branch, with no length
+  test at all (`pruneEndBranches(stack, tagged, Roi)`, line 735);
+* the double variant prunes a single-branch vertex only when its branch
+  is **no longer than the threshold** (line 855).
+
+So every run has been discarding terminal branches of 1.0 µm or less.
+That is why one cell's figures accounted for 397 of its 409 skeleton
+pixels: the missing 12 were its two shortest terminal branches, 4 and 6
+slab voxels plus their end points, and every other cell's shortest was
+10 slabs or more — at 0.104 µm per pixel, 10 steps is 1.04 µm, just
+over the limit. Sweeping the threshold in the port confirms it: 0.5
+fails, 2.0 fails, 1.0 and 1.2 are exact, which brackets the real value
+around the 1.0 the overload supplies.
+
+The script now passes `1.0` written out. The numbers do not change — it
+is the same method with the same argument — but a Jython that resolved
+the call the other way would have pruned every terminal branch in the
+study and said nothing.
+
+### Pruning does not update the branch figures
+
+`pruneEndBranches` decrements the end-point and slab counts in place and
+leaves `numberOfBranches`, `averageBranchLength` and
+`maximumBranchLength` untouched. The branch columns therefore describe
+the skeleton BEFORE pruning while the voxel columns describe it after,
+in the same row. Triple and quadruple points are counted after pruning,
+from the tagged image pruning has zeroed but the unpruned list of
+junction groups — so a junction that loses a branch stops being a triple
+point while staying a junction. All three behaviours are reproduced
+because they are what the plugin does, not because they are right.
+
+### A branch length is not a voxel count
+
+The length is the sum of the calibrated steps along the branch, so a
+diagonal step contributes √2 pixels. On top of that, when a branch lands
+on a junction GROUP the plugin adds a straight-line hop from the voxel
+it arrived at to the group's first voxel (`visitBranch`, line 2243) —
+not a step along the path. A bar with a spur on it has four junction
+voxels in one group, and because the group's first voxel is its
+leftmost, the bar's two arms measure 0.936 and 1.144 µm although the
+shape is symmetric. `tools/test_skeleton_graph.py` case 4 pins that.
+
+### getNextUnvisitedVoxel returns the LAST match, not the first
+
+It scans the 3×3×3 neighbourhood and `break`s out of the innermost loop
+only, so every later match overwrites the assignment. Reading it as
+"first match" gives a different walk, and different lengths, on any
+voxel with two unvisited neighbours.
+
+### Still not handled: cycles
+
+When a tree holds a loop the plugin prunes the cycle and re-runs the
+whole analysis. The port detects the loop and reports `has_cycle`
+instead, and `compare_skeleton.py` names those cells and says their rows
+are unported rather than agreeing. All 8 cells checked so far are
+loop-free.
 
 ---
 

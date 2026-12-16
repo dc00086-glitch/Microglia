@@ -9,12 +9,17 @@ the first is settled:
    thinning differs, every count downstream differs and there is no
    point looking at them.
 
-2. Are the COUNTS the same? End points, slab and junction voxels,
-   junctions, triple and quadruple points -- the parts of
-   AnalyzeSkeleton that are implemented.
+2. Are the NUMBERS the same? End points, slab and junction voxels,
+   junctions, triple and quadruple points, branch count, maximum and
+   average branch length, total length and the longest shortest path --
+   everything AnalyzeSkeleton reports through this script.
 
-Branch counts and lengths, and the mask shape descriptors, are not
-implemented yet and are not compared.
+The mask shape descriptors are measured by Set Measurements rather than
+by AnalyzeSkeleton, are not ported yet, and are not compared.
+
+`--prune-threshold` is the length limit below which a terminal branch is
+discarded. It defaults to 1.0 micron, which is what the Fiji script ends
+up passing; see `docs/IMAGEJ_PORT.md`.
 
     python3 compare_skeleton.py --output-dir "/path/to/Output"
 """
@@ -34,9 +39,14 @@ except ImportError:
     sys.exit("Missing packages.  pip install numpy tifffile scikit-image")
 
 import skeleton_port as sk
+import skeleton_graph as sg
 
 COUNT_COLS = ['num_end_points', 'num_slab_voxels', 'num_junction_voxels',
-              'num_junctions', 'num_triple_points', 'num_quadruple_points']
+              'num_junctions', 'num_triple_points', 'num_quadruple_points',
+              'num_branches']
+LENGTH_COLS = ['max_branch_length_um', 'avg_branch_length_um',
+               'total_skeleton_length_um', 'longest_shortest_path_um']
+ALL_COLS = COUNT_COLS + LENGTH_COLS
 
 
 def find_csv(output_dir):
@@ -73,6 +83,9 @@ def main():
     ap.add_argument('--csv', default=None)
     ap.add_argument('--pixel-size', type=float, default=0.104)
     ap.add_argument('--limit', type=int, default=0)
+    ap.add_argument('--prune-threshold', type=float, default=1.0,
+                    help='terminal branches no longer than this are '
+                         'discarded, in microns (default 1.0)')
     a = ap.parse_args()
 
     csv_path = a.csv or find_csv(a.output_dir)
@@ -94,8 +107,9 @@ def main():
 
     pix_same = pix_diff = pix_missing = 0
     worst_pix = []
-    stats = {c: [0, 0, []] for c in COUNT_COLS}
+    stats = {c: [0, 0, [], 0.0] for c in ALL_COLS}
     done = 0
+    cycles = []
 
     for row in rows:
         if a.limit and done >= a.limit:
@@ -134,19 +148,29 @@ def main():
         else:
             pix_missing += 1
 
-        # 2. the counts
-        got = sk.counts(mine)
-        for col in COUNT_COLS:
+        # 2. the numbers
+        got = sg.analyze(mine, a.pixel_size,
+                         prune_threshold=a.prune_threshold)
+        if got.get('has_cycle'):
+            cycles.append(row.get('cell_name') or mask_file)
+        for col in ALL_COLS:
             want = as_float(row.get(col))
             if want is None or want != want:
                 continue
             st = stats[col]
             st[0] += 1
-            if abs(want - got[col]) < 0.5:
+            d = abs(want - float(got[col]))
+            if col in COUNT_COLS:
+                good = d < 0.5
+            else:
+                rel = d / abs(want) if want else d
+                st[3] = max(st[3], rel)
+                good = rel < 1e-9
+            if good:
                 st[1] += 1
             elif len(st[2]) < 5:
                 st[2].append((row.get('cell_name') or mask_file,
-                              want, got[col]))
+                              want, float(got[col])))
         if done % 25 == 0:
             print("  %d cells" % done)
 
@@ -170,16 +194,27 @@ def main():
         print("\n   The thinning differs, so the counts below cannot match")
         print("   and are not worth reading yet.")
 
-    print("\ncounts from AnalyzeSkeleton:")
-    print("%-26s %>8s %>8s" .replace('>', '') % ('column', 'cells', 'exact'))
-    for col in COUNT_COLS:
-        n, ok, bad = stats[col]
+    print("\nAnalyzeSkeleton, prune threshold %g um:" % a.prune_threshold)
+    print("%-26s %8s %8s %12s" % ('column', 'cells', 'exact', 'worst rel'))
+    for col in ALL_COLS:
+        n, ok, bad, worst = stats[col]
         if not n:
             continue
-        print("%-26s %8d %8d%s" % (col, n, ok,
-                                   '' if ok == n else '   <-- differs'))
+        print("%-26s %8d %8d %12s%s"
+              % (col, n, ok, ('%.1e' % worst) if col in LENGTH_COLS else '',
+                 '' if ok == n else '   <-- differs'))
         for cell, want, got in bad:
-            print("      %-40s Fiji %-6g ours %-6g" % (cell[:40], want, got))
+            print("      %-38s Fiji %-14.10g ours %-14.10g"
+                  % (cell[:38], want, got))
+
+    if cycles:
+        print("\n%d cell(s) hold a loop. The plugin prunes the cycle and "
+              "re-runs the" % len(cycles))
+        print("whole analysis; this port does not, so those rows are "
+              "unported rather")
+        print("than agreeing, whatever they say above:")
+        for c in cycles[:5]:
+            print("      %s" % c[:60])
 
 
 if __name__ == '__main__':
