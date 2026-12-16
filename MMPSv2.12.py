@@ -11,7 +11,7 @@ from PyQt5.QtWidgets import (
     QPushButton, QLabel, QFileDialog, QListWidget, QSlider, QSpinBox,
     QGroupBox, QMessageBox, QTextEdit, QLineEdit, QFormLayout, QTabWidget,
     QProgressBar, QListWidgetItem, QDialog, QScrollArea, QTableWidget, QTableWidgetItem, QHeaderView,
-    QCheckBox, QComboBox
+    QCheckBox, QComboBox, QRadioButton
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QPoint, QEvent
 from PyQt5.QtGui import (QPixmap, QPainter, QPen, QColor, QImage, QBrush,
@@ -35,6 +35,24 @@ import csv
 import math
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+
+# The ImageJ and SNT measurements, ported to Python. Same modules the
+# comparison scripts under tools/ test against, so the app and the tests
+# cannot drift apart. If the package is missing -- an old checkout, or a
+# build that forgot to bundle it -- the app still runs and simply offers
+# no ImageJ columns.
+try:
+    from mmps_ij import (ij_port as _ij_port, shape_port as _shape_port,
+                         skeleton_port as _skeleton_port,
+                         skeleton_graph as _skeleton_graph,
+                         sholl_port as _sholl_port)
+    IJ_METRICS_AVAILABLE = True
+    IJ_METRICS_ERROR = ''
+except Exception as _ij_exc:                      # pragma: no cover
+    _ij_port = _shape_port = _skeleton_port = None
+    _skeleton_graph = _sholl_port = None
+    IJ_METRICS_AVAILABLE = False
+    IJ_METRICS_ERROR = str(_ij_exc)
 
 
 # --- Global exception hook: prevent PyQt5 from silently swallowing crashes ---
@@ -3456,6 +3474,180 @@ class MorphologyCalculator:
 
 
 
+# ---------------------------------------------------------------------
+# The measurements that used to need Fiji
+# ---------------------------------------------------------------------
+def _format_duration(seconds):
+    """A duration a person can read, from seconds to hours.
+
+    The morphology detail takes seconds per cell, so a real run is hours,
+    not the minutes the old mm:ss timer could show.
+    """
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        return "?"
+    if seconds != seconds or seconds < 0:        # NaN or nonsense
+        return "?"
+    seconds = int(round(seconds))
+    h, rem = divmod(seconds, 3600)
+    m, sec = divmod(rem, 60)
+    if h:
+        return "%d:%02d:%02d" % (h, m, sec)
+    return "%d:%02d" % (m, sec)
+
+
+
+# Column order for the CSV, grouped the way the Fiji scripts grouped it.
+IJ_SHAPE_COLUMNS = ['mask_perimeter_um', 'mask_circularity',
+                    'mask_aspect_ratio', 'mask_roundness', 'mask_solidity']
+IJ_SKELETON_COLUMNS = [
+    'num_branches', 'num_junctions', 'num_end_points',
+    'num_junction_voxels', 'num_slab_voxels', 'num_triple_points',
+    'num_quadruple_points', 'max_branch_length_um', 'avg_branch_length_um',
+    'longest_shortest_path_um', 'total_skeleton_length_um',
+    'skeleton_area_um2', 'branching_density']
+IJ_FRACTAL_COLUMNS = [
+    'fractal_dimension', 'fractal_r_squared', 'fractal_lacunarity_mean',
+    'fractal_lacunarity_small', 'fractal_lacunarity_large',
+    'fractal_num_scales', 'fractal_foreground_pixels',
+    'fractal_foreground_area_um2',
+    'hull_area_px', 'hull_area_um2', 'hull_perimeter_px',
+    'hull_perimeter_um', 'hull_circularity', 'hull_density',
+    'hull_max_span_px', 'hull_max_span_um', 'hull_span_ratio']
+IJ_SHOLL_COLUMNS = [
+    'primary_branches', 'intersecting_radii', 'sum_of_intersections',
+    'mean_of_intersections', 'median_of_intersections', 'skewness_sampled',
+    'kurtosis_sampled', 'max_intersections', 'max_intersection_radius',
+    'ramification_index_sampled', 'centroid_radius', 'centroid_value',
+    'enclosing_radius', 'regression_coeff_semi_log',
+    'regression_coeff_log_log', 'regression_intercept_semi_log',
+    'regression_intercept_log_log', 'regression_coeff_semi_log_p10_p90',
+    'regression_coeff_log_log_p10_p90',
+    'regression_intercept_semi_log_p10_p90',
+    'regression_intercept_log_log_p10_p90', 'polynomial_degree',
+    'kurtosis_fit', 'ramification_index_fit', 'mean_value',
+    'critical_value', 'critical_radius']
+
+
+def imagej_columns(analyses):
+    """Every column a given set of analyses produces, in CSV order."""
+    cols = []
+    if 'skeleton' in analyses:
+        cols += IJ_SHAPE_COLUMNS + IJ_SKELETON_COLUMNS
+    if 'fractal' in analyses:
+        cols += IJ_FRACTAL_COLUMNS
+    if 'sholl' in analyses:
+        cols += IJ_SHOLL_COLUMNS
+    return cols
+
+
+def calculate_imagej_metrics(cell_mask, soma_mask, pixel_size,
+                             analyses=('skeleton', 'fractal', 'sholl'),
+                             prune_threshold=1.0):
+    """The measurements that used to be done in Fiji, done here instead.
+
+    `cell_mask` and `soma_mask` are boolean arrays; `soma_mask` may be
+    None, in which case the Sholl columns are skipped because SNT centres
+    its circles on the soma. `prune_threshold` is the terminal-branch
+    length limit AnalyzeSkeleton is actually run with -- see
+    docs/IMAGEJ_PORT.md for why it is 1.0 micron and not a flag.
+
+    Returns a flat dict of columns. A failure in one analysis leaves that
+    group's columns out and records the reason under `imagej_error`
+    rather than losing the whole cell.
+    """
+    if not IJ_METRICS_AVAILABLE:
+        return {'imagej_error': 'mmps_ij package not available: %s'
+                                % IJ_METRICS_ERROR}
+    mask = np.asarray(cell_mask) > 0
+    out = {}
+    problems = []
+
+    if 'skeleton' in analyses:
+        try:
+            out.update(_shape_port.shape_descriptors(mask, pixel_size))
+            skel = _skeleton_port.skeletonize_lee(mask)
+            g = _skeleton_graph.analyze(skel, pixel_size,
+                                        prune_threshold=prune_threshold)
+            for k in IJ_SKELETON_COLUMNS:
+                if k in g:
+                    out[k] = g[k]
+            skel_area = g['skeleton_pixels'] * (pixel_size ** 2)
+            mask_area = out.get('mask_area_um2', 0.0)
+            out['skeleton_area_um2'] = skel_area
+            out['branching_density'] = (skel_area / mask_area
+                                        if mask_area > 0 else 0)
+            out['skeleton_has_loop'] = bool(g.get('has_cycle'))
+        except Exception as exc:
+            problems.append('skeleton: %s' % exc)
+
+    if 'fractal' in analyses:
+        try:
+            frac = _ij_port.fractal_metrics(mask, pixel_size)
+            if frac:
+                out.update(frac)
+            hull = _ij_port.hull_metrics(mask, pixel_size)
+            if hull:
+                out.update(hull)
+        except Exception as exc:
+            problems.append('fractal: %s' % exc)
+
+    if 'sholl' in analyses and soma_mask is not None:
+        try:
+            soma = np.asarray(soma_mask) > 0
+            radii, counts, _start, _area = _sholl_port.profile(
+                mask, soma, pixel_size)
+            radii, counts = _sholl_port.trim_zero_counts(radii, counts)
+            if len(radii):
+                out.update(_sholl_port.linear_stats(radii, counts))
+                out.update(_sholl_port.normalized_stats(radii, counts))
+                out.update(_sholl_port.normalized_stats(
+                    radii, counts, percentile=(10, 90)))
+                out.update(_sholl_port.polynomial_stats(radii, counts))
+        except Exception as exc:
+            problems.append('sholl: %s' % exc)
+
+    # Always emit every column the chosen analyses advertise, blank where
+    # there is no value. SNT legitimately finds no polynomial for some
+    # profiles -- `polynomial_degree` comes back -1 and the columns that
+    # depend on the fit have nothing to report. The Fiji script took its
+    # CSV header from the FIRST row, so one such cell at the top of a run
+    # dropped those columns for every cell behind it. Filling them in
+    # keeps the sheet the same shape whatever order the cells arrive in,
+    # and changes no value that exists.
+    for col in imagej_columns(analyses):
+        out.setdefault(col, '')
+
+    if problems:
+        out['imagej_error'] = '; '.join(problems)
+    return out
+
+
+def _imagej_metrics_worker(task):
+    """One cell's ImageJ metrics, for a worker process.
+
+    Takes file paths rather than arrays so the parent does not have to
+    pickle a 1920x1440 mask per cell, which costs more than the analysis
+    on the smaller cells.
+    """
+    index, mask_path, soma_path, pixel_size, analyses, prune = task
+    try:
+        mask = safe_tiff_read(mask_path)
+        if mask is None:
+            return index, {'imagej_error': 'could not read mask'}
+        mask = np.squeeze(np.asarray(mask)) > 0
+        soma = None
+        if soma_path and os.path.exists(soma_path):
+            arr = safe_tiff_read(soma_path)
+            if arr is not None:
+                soma = np.squeeze(np.asarray(arr)) > 0
+        return index, calculate_imagej_metrics(
+            mask, soma, pixel_size, analyses, prune)
+    except Exception as exc:
+        return index, {'imagej_error': '%s: %s' % (type(exc).__name__, exc)}
+
+
 class MorphologyCalculationThread(QThread):
     """Thread for calculating morphology parameters in the background.
 
@@ -3466,7 +3658,7 @@ class MorphologyCalculationThread(QThread):
     finished = pyqtSignal(list)  # list of results
     error_occurred = pyqtSignal(str)
 
-    def __init__(self, approved_masks, pixel_size, use_imagej, images, output_dir=None, pixel_size_map=None, masks_dir=None, soma_group_map=None, processed_dir=None):
+    def __init__(self, approved_masks, pixel_size, use_imagej, images, output_dir=None, pixel_size_map=None, masks_dir=None, soma_group_map=None, processed_dir=None, imagej_analyses=(), imagej_jobs=None, prune_threshold=1.0):
         super().__init__()
         self.approved_masks = approved_masks
         self.pixel_size = pixel_size
@@ -3477,6 +3669,16 @@ class MorphologyCalculationThread(QThread):
         self.pixel_size_map = pixel_size_map or {}
         self.masks_dir = masks_dir
         self.soma_group_map = soma_group_map or {}
+        # Which of the measurements that used to need Fiji to run here.
+        # Empty means none, which is how it behaved before.
+        self.imagej_analyses = tuple(imagej_analyses or ())
+        self.imagej_jobs = imagej_jobs
+        self.prune_threshold = prune_threshold
+        self._cancelled = False
+
+    def cancel(self):
+        """Ask the run to stop at the next cell."""
+        self._cancelled = True
 
     def run(self):
         import sys
@@ -3603,6 +3805,12 @@ class MorphologyCalculationThread(QThread):
                         f"Processing ({completed}/{total}) [{speed:.1f}/s {eta_str}]"
                     )
 
+            # Second phase: the measurements that used to need Fiji.
+            # These cost seconds per cell rather than milliseconds, so
+            # unlike the first phase they really are spread across cores.
+            if self.imagej_analyses and not self._cancelled:
+                self._run_imagej_phase(all_results, task_metadata, batch_start)
+
             # Filter out None entries (skipped masks)
             all_results = [r for r in all_results if r is not None]
 
@@ -3619,6 +3827,91 @@ class MorphologyCalculationThread(QThread):
             if sys.stderr != old_stderr:
                 sys.stderr.close()
                 sys.stderr = old_stderr
+
+    def _imagej_task_list(self, all_results, task_metadata):
+        """One (index, mask path, soma path, ...) per cell to measure."""
+        somas_dir = (os.path.join(self.output_dir, "somas")
+                     if self.output_dir else None)
+        want_sholl = 'sholl' in self.imagej_analyses
+        tasks = []
+        for i, flat_data in enumerate(self.approved_masks):
+            if all_results[i] is None or not self.masks_dir:
+                continue
+            mask_data = flat_data['mask_data']
+            img_basename = os.path.splitext(flat_data['image_name'])[0]
+            soma_id = mask_data['soma_id']
+            area_um2 = mask_data.get('target_area_um2',
+                                     mask_data.get('area_um2', 0))
+            mask_path = os.path.join(
+                self.masks_dir,
+                _mask_tif_name(img_basename, soma_id, area_um2))
+            if not os.path.exists(mask_path):
+                continue
+            soma_path = None
+            if want_sholl and somas_dir:
+                cand = os.path.join(somas_dir,
+                                    f"{img_basename}_{soma_id}_soma.tif")
+                soma_path = cand if os.path.exists(cand) else None
+            ps = self.pixel_size_map.get(flat_data['image_name'],
+                                         self.pixel_size)
+            if isinstance(ps, (list, tuple)):
+                ps = math.sqrt(ps[0] * ps[1])
+            tasks.append((i, mask_path, soma_path, ps,
+                          self.imagej_analyses, self.prune_threshold))
+        return tasks
+
+    def _run_imagej_phase(self, all_results, task_metadata, batch_start):
+        tasks = self._imagej_task_list(all_results, task_metadata)
+        if not tasks:
+            return
+        total = len(tasks)
+        workers = self.imagej_jobs or max(1, multiprocessing.cpu_count() - 1)
+        workers = max(1, min(workers, total))
+        phase_start = time.time()
+        done = 0
+
+        def _merge(index, metrics):
+            if all_results[index] is not None and metrics:
+                all_results[index].update(metrics)
+
+        def _report():
+            elapsed = time.time() - phase_start
+            rate = done / max(elapsed, 1e-6)
+            remaining = (total - done) / max(rate, 1e-6)
+            self.progress.emit(
+                int(done / total * 100),
+                "Morphology detail (%d/%d) [%s elapsed, %s left]"
+                % (done, total, _format_duration(elapsed),
+                   _format_duration(remaining)))
+
+        if workers > 1:
+            try:
+                with ProcessPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(_imagej_metrics_worker, t)
+                               for t in tasks]
+                    for fut in as_completed(futures):
+                        if self._cancelled:
+                            for f in futures:
+                                f.cancel()
+                            break
+                        index, metrics = fut.result()
+                        _merge(index, metrics)
+                        done += 1
+                        _report()
+                return
+            except Exception:
+                # A pool that will not start (frozen app, restricted
+                # sandbox) is not a reason to lose the analysis.
+                done = 0
+                phase_start = time.time()
+
+        for t in tasks:
+            if self._cancelled:
+                break
+            index, metrics = _imagej_metrics_worker(t)
+            _merge(index, metrics)
+            done += 1
+            _report()
 
 
 #: Below this radius the exact rolling ball is cheap enough to just run.
@@ -6808,13 +7101,41 @@ class MicrogliaAnalysisGUI(QMainWindow):
         layout = QVBoxLayout(container)
 
         desc = QLabel(
-            "Generate a self-contained Jython script and SLURM array job to run\n"
-            "Skeleton, Fractal/Hull, and Sholl analyses on an HPC cluster using\n"
-            "headless Fiji. One SLURM task per image, all submitted at once."
+            "Send the detailed measurements to a compute cluster instead of "
+            "running them here. One job per image, all submitted at once.\n\n"
+            "MMPS now measures everything itself, so this is only worth it "
+            "for a large batch on a machine with a cluster behind it."
         )
         desc.setWordWrap(True)
         desc.setStyleSheet("color: palette(dark); padding-bottom: 8px;")
         layout.addWidget(desc)
+
+        # --- Which program does the measuring on the cluster ---
+        engine_group = QGroupBox("Run the measurements with")
+        engine_layout = QVBoxLayout()
+        self.cluster_engine_python = QRadioButton(
+            "Python  (the same code MMPS uses here)")
+        self.cluster_engine_python.setChecked(True)
+        self.cluster_engine_python.setAccessibleName("Cluster engine: Python")
+        self.cluster_engine_python.setToolTip(
+            "Ships the measurement code with the job. Needs Python and "
+            "numpy, scipy, scikit-image and tifffile on the cluster, and "
+            "no Fiji or Java at all.")
+        engine_layout.addWidget(self.cluster_engine_python)
+        self.cluster_engine_fiji = QRadioButton(
+            "Fiji plugins  (legacy)")
+        self.cluster_engine_fiji.setAccessibleName("Cluster engine: Fiji")
+        self.cluster_engine_fiji.setToolTip(
+            "The original route: a Jython script run by headless Fiji. "
+            "Needs Fiji and Java 21+ on the cluster. Kept so a run can be "
+            "reproduced exactly as it was done before.")
+        engine_layout.addWidget(self.cluster_engine_fiji)
+        engine_note = QLabel("")
+        engine_note.setWordWrap(True)
+        engine_note.setStyleSheet("color: palette(dark); padding-top: 4px;")
+        engine_layout.addWidget(engine_note)
+        engine_group.setLayout(engine_layout)
+        layout.addWidget(engine_group)
 
         # --- Fiji Path ---
         fiji_group = QGroupBox("Fiji Installation")
@@ -6825,6 +7146,34 @@ class MicrogliaAnalysisGUI(QMainWindow):
         fiji_layout.addWidget(self.cluster_fiji_path)
         fiji_group.setLayout(fiji_layout)
         layout.addWidget(fiji_group)
+
+        py_group = QGroupBox("Python on the cluster")
+        py_layout = QVBoxLayout()
+        py_layout.addWidget(QLabel("Command that runs Python:"))
+        self.cluster_python_cmd = QLineEdit("python3")
+        self.cluster_python_cmd.setAccessibleName("Python command")
+        self.cluster_python_cmd.setToolTip(
+            "Whatever the cluster calls Python once its modules are "
+            "loaded, e.g. python3, or the path to a virtual environment.")
+        py_layout.addWidget(self.cluster_python_cmd)
+        py_group.setLayout(py_layout)
+        layout.addWidget(py_group)
+
+        def _engine_changed():
+            use_py = self.cluster_engine_python.isChecked()
+            py_group.setVisible(use_py)
+            fiji_group.setVisible(not use_py)
+            if use_py:
+                engine_note.setText(
+                    "Every column matches Fiji except the five mask shape "
+                    "measures, which have not been compared yet, and "
+                    "Sholl's kurtosis_fit.")
+            else:
+                engine_note.setText(
+                    "Produces exactly what earlier runs produced.")
+        self.cluster_engine_python.toggled.connect(
+            lambda _c: _engine_changed())
+        _engine_changed()
 
         # --- Analysis Selection ---
         analysis_group = QGroupBox("Analyses to Run")
@@ -6908,6 +7257,198 @@ class MicrogliaAnalysisGUI(QMainWindow):
             QMessageBox.critical(self, "Error",
                 f"Failed to generate cluster scripts:\n{e}\n\nSee log for details.")
 
+    def _export_python_cluster_scripts(self, pixel_size, sholl_step,
+                                       largest_only, analyses):
+        """Write a cluster job that measures with Python instead of Fiji.
+
+        Ships the measurement code with the job rather than asking the
+        cluster to have MMPS installed: the `mmps_ij` package is copied
+        next to the SLURM script, so the job is `python3 -m mmps_ij.runner`
+        from that directory and nothing else has to be in place. The CSVs
+        it writes carry the same names as the Fiji route's, so the
+        existing merge step reads either one.
+        """
+        import shutil
+
+        # Find the source files. In a built app `__file__` can point into
+        # the archive rather than at a real directory, so the bundled copy
+        # under _MEIPASS is checked too -- the spec puts the .py files
+        # there for exactly this.
+        candidates = []
+        try:
+            import mmps_ij as _pkg
+            candidates.append(os.path.dirname(os.path.abspath(_pkg.__file__)))
+        except Exception:
+            pass
+        meipass = getattr(sys, '_MEIPASS', None)
+        if meipass:
+            candidates.append(os.path.join(meipass, 'mmps_ij'))
+        candidates.append(os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), 'mmps_ij'))
+
+        pkg_dir = None
+        for cand in candidates:
+            if os.path.isdir(cand) and any(
+                    n.endswith('.py') for n in os.listdir(cand)):
+                pkg_dir = cand
+                break
+        if pkg_dir is None:
+            QMessageBox.warning(
+                self, "Not available",
+                "The measurement code could not be found as files, so it "
+                "cannot be copied to a cluster.\n\nUse the Fiji option "
+                "instead, or run the measurements here.")
+            return
+
+        python_cmd = (self.cluster_python_cmd.text().strip()
+                      if getattr(self, 'cluster_python_cmd', None) is not None
+                      else 'python3') or 'python3'
+        partition = self.cluster_partition.text().strip() or "comm_small_day"
+        wall_time = self.cluster_time.text().strip() or "24:00:00"
+        mem = self.cluster_mem.text().strip() or "8G"
+        cpus = self.cluster_cpus.text().strip() or "1"
+        job_name = self.cluster_job_name.text().strip() or "mmps_morphology"
+        module_load = self.cluster_module_load.text().strip()
+
+        parent_dir = QFileDialog.getExistingDirectory(
+            self, "Where should the cluster scripts go?")
+        if not parent_dir:
+            return
+        save_dir = os.path.join(parent_dir, "Python cluster")
+        os.makedirs(save_dir, exist_ok=True)
+
+        # Copy the package, source files only.
+        dest_pkg = os.path.join(save_dir, 'mmps_ij')
+        if os.path.isdir(dest_pkg):
+            shutil.rmtree(dest_pkg)
+        os.makedirs(dest_pkg)
+        copied = 0
+        for name in sorted(os.listdir(pkg_dir)):
+            if name.endswith('.py'):
+                shutil.copy2(os.path.join(pkg_dir, name),
+                             os.path.join(dest_pkg, name))
+                copied += 1
+        if not copied:
+            QMessageBox.warning(self, "Not available",
+                                "No measurement code was found to copy.")
+            return
+
+        images = sorted(os.path.splitext(n)[0] for n in self.images.keys())
+        n_images = max(1, len(images))
+        script = self._build_python_cluster_sbatch(
+            python_cmd, analyses, pixel_size, sholl_step, largest_only,
+            int(cpus) if cpus.isdigit() else 1, images,
+            partition, wall_time, mem, cpus, job_name, module_load)
+        sbatch_path = os.path.join(save_dir, "run_morphology.sh")
+        with open(sbatch_path, 'w') as f:
+            f.write(script)
+        try:
+            os.chmod(sbatch_path, 0o755)
+        except OSError:
+            pass
+
+        readme = os.path.join(save_dir, "README.txt")
+        with open(readme, 'w') as f:
+            f.write(
+                "Measuring morphology on a cluster, without Fiji\n"
+                "==============================================\n\n"
+                "Copy this whole folder to the cluster, next to the MMPS\n"
+                "Output folder, then:\n\n"
+                "    sbatch run_morphology.sh /path/to/Output\n\n"
+                "It submits one task per image (%d here) and each writes\n"
+                "into Output/skeleton_results, fractal_results and\n"
+                "sholl_results, under the same file names the Fiji route\n"
+                "used, so the existing merge step reads them unchanged.\n\n"
+                "Needs on the cluster: Python 3 with numpy, scipy,\n"
+                "scikit-image and tifffile. No Fiji and no Java.\n\n"
+                "To check one image first, without SLURM:\n\n"
+                "    %s -m mmps_ij.runner --output-dir /path/to/Output \\\n"
+                "        --image %s --jobs %s\n\n"
+                "How far each column has been checked against Fiji:\n\n"
+                "    %s -m mmps_ij.runner --accuracy\n"
+                % (n_images, python_cmd,
+                   images[0] if images else "<image name>", cpus, python_cmd))
+
+        self.log("=" * 50)
+        self.log(f"Python cluster scripts written to: {save_dir}")
+        self.log(f"  - run_morphology.sh   (SLURM array, {n_images} task(s))")
+        self.log(f"  - mmps_ij/            ({copied} measurement modules)")
+        self.log("  - README.txt")
+        self.log("=" * 50)
+        QMessageBox.information(
+            self, "Scripts ready",
+            "Written to:\n%s\n\nCopy the folder to the cluster and run\n"
+            "    sbatch run_morphology.sh /path/to/Output\n\n"
+            "Needs Python with numpy, scipy, scikit-image and tifffile. "
+            "No Fiji, no Java." % save_dir)
+
+    def _build_python_cluster_sbatch(self, python_cmd, analyses, pixel_size,
+                                     sholl_step, largest_only, jobs, images,
+                                     partition, wall_time, mem, cpus,
+                                     job_name, module_load):
+        """The SLURM array script for the Python route."""
+        image_lines = "\n".join(
+            '  "%s"' % name.replace('"', '\\"') for name in images)
+        analyses_arg = ",".join(analyses) or "skeleton,fractal,sholl"
+        largest_flag = " --largest-only" if largest_only else ""
+        last = max(0, len(images) - 1)
+        modules = module_load if module_load else "# (no modules to load)"
+        return f"""#!/bin/bash
+#SBATCH --job-name={job_name}
+#SBATCH --partition={partition}
+#SBATCH --time={wall_time}
+#SBATCH --mem={mem}
+#SBATCH --cpus-per-task={cpus}
+#SBATCH --array=0-{last}
+#SBATCH --output=%x_%A_%a.out
+#SBATCH --error=%x_%A_%a.err
+
+# Measure microglia morphology without Fiji. One array task per image.
+# Written by MMPS; the measurement code travels with this script in the
+# mmps_ij/ directory beside it.
+#
+#   sbatch run_morphology.sh /path/to/Output
+
+set -euo pipefail
+
+OUTPUT_DIR="${{1:-}}"
+if [ -z "$OUTPUT_DIR" ]; then
+  echo "Usage: sbatch $0 /path/to/Output" >&2
+  exit 2
+fi
+if [ ! -d "$OUTPUT_DIR/masks" ]; then
+  echo "No masks/ folder in $OUTPUT_DIR -- expected the MMPS Output folder." >&2
+  exit 2
+fi
+
+IMAGES=(
+{image_lines}
+)
+
+IDX="${{SLURM_ARRAY_TASK_ID:-}}"
+if [ -z "$IDX" ]; then
+  IMAGE="all"
+else
+  IMAGE="${{IMAGES[$IDX]}}"
+fi
+
+{modules}
+
+# Run from this script's own directory so `mmps_ij` is importable.
+cd "$(dirname "$(readlink -f "$0")")"
+
+echo "image: $IMAGE"
+echo "output: $OUTPUT_DIR"
+
+{python_cmd} -m mmps_ij.runner \\
+  --output-dir "$OUTPUT_DIR" \\
+  --image "$IMAGE" \\
+  --pixel-size {pixel_size} \\
+  --sholl-step {sholl_step} \\
+  --analyses {analyses_arg} \\
+  --jobs {cpus}{largest_flag}
+"""
+
     def _export_imagej_cluster_scripts_impl(self):
         """Internal implementation for generating ImageJ cluster scripts."""
         do_skeleton = self.cluster_do_skeleton.isChecked()
@@ -6926,6 +7467,16 @@ class MicrogliaAnalysisGUI(QMainWindow):
             return
 
         largest_only = self.cluster_largest_only.isChecked()
+
+        if getattr(self, 'cluster_engine_python', None) is not None \
+                and self.cluster_engine_python.isChecked():
+            analyses = [n for n, on in (('skeleton', do_skeleton),
+                                        ('fractal', do_fractal),
+                                        ('sholl', do_sholl)) if on]
+            self._export_python_cluster_scripts(
+                pixel_size, sholl_step, largest_only, analyses)
+            return
+
         fiji_path = self.cluster_fiji_path.text().strip()
 
         # Warn if Fiji path looks like a directory instead of an executable
@@ -9289,9 +9840,13 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
         """Update the timer display during processing"""
         if self.process_start_time is not None:
             elapsed = time.time() - self.process_start_time
-            minutes = int(elapsed // 60)
-            seconds = int(elapsed % 60)
-            self.timer_label.setText(f"{minutes:02d}:{seconds:02d}")
+            text = _format_duration(elapsed)
+            # Keep the familiar zero-padded mm:ss under an hour, and roll
+            # over to h:mm:ss beyond it rather than counting to 180:00.
+            if elapsed < 3600:
+                text = "%02d:%02d" % (int(elapsed // 60), int(elapsed % 60))
+            eta = getattr(self, '_morph_eta_text', '')
+            self.timer_label.setText(text + (("  " + eta) if eta else ""))
 
     def start_timer(self):
         """Start the processing timer"""
@@ -9299,6 +9854,7 @@ echo "Cancel with:   scancel $ARRAY_JOB_ID $MERGE_JOB_ID"
         self.timer_running = True
         self.timer_label.setVisible(True)
         self.timer_label.setText("00:00")
+        self._morph_eta_text = ''
         self.process_timer.start(1000)  # Update every second
 
     def stop_timer(self):
@@ -21905,9 +22461,24 @@ if __name__ == '__main__':
                     f"all_masks_flat: {len(self.all_masks_flat)} entries")
                 return
 
+            plan = self._morphology_plan_dialog(approved_masks)
+            if plan is None:
+                return
+            ij_analyses, keep_indices, ij_jobs = plan
+            if len(keep_indices) < len(approved_masks):
+                approved_masks = [approved_masks[i] for i in keep_indices]
+
             self.log("=" * 50)
-            self.log("Calculating simple characteristics (Python)...")
-            self.log("Note: Sholl & Skeleton analysis will be done in ImageJ")
+            if ij_analyses:
+                self.log("Measuring morphology for %d cell%s, detailed "
+                         "measurements included."
+                         % (len(approved_masks),
+                            '' if len(approved_masks) == 1 else 's'))
+            else:
+                self.log("Measuring morphology for %d cell%s, quick "
+                         "parameters only."
+                         % (len(approved_masks),
+                            '' if len(approved_masks) == 1 else 's'))
             self.log("=" * 50)
 
             self.progress_bar.setVisible(True)
@@ -21936,7 +22507,9 @@ if __name__ == '__main__':
                 approved_masks, pixel_size, use_imagej=False, images=self.images,
                 output_dir=self.output_dir, pixel_size_map=pixel_size_map,
                 masks_dir=self.masks_dir, soma_group_map=soma_group_map,
-                processed_dir=getattr(self, 'processed_dir', None)
+                processed_dir=getattr(self, 'processed_dir', None),
+                imagej_analyses=ij_analyses, imagej_jobs=ij_jobs,
+                prune_threshold=getattr(self, 'skeleton_prune_um', 1.0)
             )
 
             self.morph_thread.progress.connect(self._on_morph_progress)
@@ -21956,6 +22529,241 @@ if __name__ == '__main__':
         """Update progress bar and status during morphology calculation"""
         self.progress_bar.setValue(percentage)
         self.progress_status_label.setText(status)
+        # The thread puts "[... , H:MM:SS left]" on the end; lift it onto
+        # the timer so the time remaining is visible without reading the
+        # status line.
+        eta = ''
+        if '[' in status and status.rstrip().endswith(']'):
+            inner = status[status.rfind('[') + 1:-1]
+            for part in inner.split(','):
+                part = part.strip()
+                if part.endswith('left'):
+                    eta = part
+                    break
+        self._morph_eta_text = eta
+
+    # -- how long the detailed measurements will take ------------------
+
+    def _imagej_seconds_per_cell(self, mask_paths, pixel_size, analyses):
+        """Measure the machine, rather than guess at it.
+
+        Times the real analyses on a few of the user's own masks, so the
+        estimate reflects both this computer and these cells -- cost
+        depends heavily on how large and how branched a cell is, and a
+        figure measured on someone else's data would be worthless.
+        The result is cached for the session.
+        """
+        key = (tuple(sorted(analyses)), round(float(pixel_size), 6))
+        cache = getattr(self, '_imagej_rate_cache', None)
+        if cache is None:
+            cache = self._imagej_rate_cache = {}
+        if key in cache:
+            return cache[key]
+        if not mask_paths:
+            return None
+
+        # Sample across the size range rather than the first few, which
+        # in a sorted list are all from one image.
+        sizes = []
+        for path in mask_paths:
+            try:
+                sizes.append((os.path.getsize(path), path))
+            except OSError:
+                continue
+        if not sizes:
+            return None
+        sizes.sort()
+        picks = {sizes[len(sizes) // 2][1]}
+        picks.add(sizes[0][1])
+        picks.add(sizes[-1][1])
+        picks = list(picks)[:3]
+
+        elapsed = 0.0
+        measured = 0
+        for path in picks:
+            try:
+                arr = safe_tiff_read(path)
+                if arr is None:
+                    continue
+                mask = np.squeeze(np.asarray(arr)) > 0
+                soma = None
+                if 'sholl' in analyses and self.output_dir:
+                    stem = os.path.basename(path)
+                    stem = re.sub(r'_area\d+_mask\.tif$', '', stem)
+                    cand = os.path.join(self.output_dir, 'somas',
+                                        stem + '_soma.tif')
+                    if os.path.exists(cand):
+                        sarr = safe_tiff_read(cand)
+                        if sarr is not None:
+                            soma = np.squeeze(np.asarray(sarr)) > 0
+                t0 = time.time()
+                calculate_imagej_metrics(mask, soma, pixel_size, analyses)
+                elapsed += time.time() - t0
+                measured += 1
+            except Exception:
+                continue
+        if not measured:
+            return None
+        per_cell = elapsed / measured
+        cache[key] = per_cell
+        return per_cell
+
+    def _imagej_mask_paths(self, approved_masks):
+        """The mask file for every approved cell that has one on disk."""
+        paths = []
+        if not self.masks_dir:
+            return paths
+        for flat in approved_masks:
+            md = flat['mask_data']
+            basename = os.path.splitext(flat['image_name'])[0]
+            area = md.get('target_area_um2', md.get('area_um2', 0))
+            path = os.path.join(
+                self.masks_dir,
+                _mask_tif_name(basename, md['soma_id'], area))
+            if os.path.exists(path):
+                paths.append(path)
+        return paths
+
+    def _morphology_plan_dialog(self, approved_masks):
+        """Ask what to measure, having first measured how long it takes.
+
+        Returns (analyses, indices, jobs) or None if the user cancels.
+        `analyses` is empty when only the quick parameters are wanted.
+        """
+        n_all = len(approved_masks)
+        largest = self._largest_mask_subset(approved_masks)
+        n_largest = len(largest)
+        cores = max(1, multiprocessing.cpu_count() - 1)
+        analyses = ('skeleton', 'fractal', 'sholl')
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Measure Morphology")
+        lay = QVBoxLayout(dlg)
+
+        head = QLabel("<b>%d cell%s ready to measure.</b>"
+                      % (n_all, '' if n_all == 1 else 's'))
+        lay.addWidget(head)
+
+        detail = QCheckBox("Include the detailed measurements "
+                           "(skeleton, branching, fractal, Sholl)")
+        detail.setChecked(IJ_METRICS_AVAILABLE)
+        detail.setEnabled(IJ_METRICS_AVAILABLE)
+        detail.setAccessibleName("Include detailed measurements")
+        detail.setToolTip("Skeleton and branch measures, fractal "
+                          "dimension, convex hull and Sholl analysis. "
+                          "These used to require Fiji.")
+        lay.addWidget(detail)
+        if not IJ_METRICS_AVAILABLE:
+            warn = QLabel("The detailed measurements are unavailable in "
+                          "this build.")
+            warn.setStyleSheet("color: #b35c00;")
+            lay.addWidget(warn)
+
+        scope = QComboBox()
+        scope.setAccessibleName("Which masks to measure")
+        scope.setToolTip("Several masks are made per cell at different "
+                         "target areas. Measuring only the largest is "
+                         "the usual choice.")
+        lay.addWidget(QLabel("Masks to measure"))
+        lay.addWidget(scope)
+
+        estimate = QLabel("Timing this computer\u2026")
+        estimate.setWordWrap(True)
+        estimate.setStyleSheet("padding: 6px 0;")
+        lay.addWidget(estimate)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel = QPushButton("Cancel")
+        run = QPushButton("Measure")
+        run.setDefault(True)
+        buttons.addWidget(cancel)
+        buttons.addWidget(run)
+        lay.addLayout(buttons)
+        cancel.clicked.connect(dlg.reject)
+        run.clicked.connect(dlg.accept)
+
+        per_cell = [None]
+
+        def refresh():
+            scope.blockSignals(True)
+            current = scope.currentIndex()
+            scope.clear()
+            if n_largest < n_all:
+                scope.addItem("Largest mask per cell  (%d)" % n_largest)
+                scope.addItem("Every mask  (%d)" % n_all)
+            else:
+                scope.addItem("Every mask  (%d)" % n_all)
+            scope.setCurrentIndex(max(0, min(current, scope.count() - 1)))
+            scope.blockSignals(False)
+
+            count = n_all
+            if n_largest < n_all and scope.currentIndex() == 0:
+                count = n_largest
+            if not detail.isChecked():
+                estimate.setText(
+                    "%d cell%s, quick parameters only \u2014 under a minute."
+                    % (count, '' if count == 1 else 's'))
+                return
+            if per_cell[0] is None:
+                estimate.setText("Timing this computer\u2026")
+                return
+            serial = per_cell[0] * count
+            parallel = serial / cores
+            estimate.setText(
+                "About <b>%s</b> on this computer, measured at %.1f s per "
+                "cell across %d core%s.<br>"
+                "Measuring every mask instead of the largest only would "
+                "take about %s."
+                % (_format_duration(parallel), per_cell[0], cores,
+                   '' if cores == 1 else 's',
+                   _format_duration(per_cell[0] * n_all / cores)))
+
+        detail.stateChanged.connect(lambda _s: refresh())
+        scope.currentIndexChanged.connect(lambda _i: refresh())
+        refresh()
+
+        # Time the machine on the user's own masks before showing a number.
+        if IJ_METRICS_AVAILABLE:
+            QApplication.processEvents()
+            paths = self._imagej_mask_paths(approved_masks)
+            ps = self.pixel_size
+            try:
+                ps = float(ps)
+            except (TypeError, ValueError):
+                ps = 0.104
+            per_cell[0] = self._imagej_seconds_per_cell(paths, ps, analyses)
+            if per_cell[0] is None:
+                estimate.setText("Could not time this computer; the run "
+                                 "will report progress as it goes.")
+            else:
+                refresh()
+
+        if dlg.exec_() != QDialog.Accepted:
+            return None
+        want = analyses if (detail.isChecked() and IJ_METRICS_AVAILABLE) else ()
+        if n_largest < n_all and scope.currentIndex() == 0:
+            indices = largest
+        else:
+            indices = list(range(n_all))
+        return want, indices, cores
+
+    @staticmethod
+    def _largest_mask_subset(approved_masks):
+        """One cell per soma, keeping the largest area ring.
+
+        Several masks are generated per soma at different target areas.
+        Measuring only the largest is the usual choice and cuts the work
+        by however many variants there are.
+        """
+        best = {}
+        for idx, flat in enumerate(approved_masks):
+            md = flat['mask_data']
+            key = (flat['image_name'], md['soma_id'])
+            area = md.get('target_area_um2', md.get('area_um2', 0)) or 0
+            if key not in best or area > best[key][0]:
+                best[key] = (area, idx)
+        return sorted(v[1] for v in best.values())
 
     def _on_morph_finished(self, all_results):
         """Handle completion of morphology calculations"""
@@ -22424,7 +23232,16 @@ if __name__ == '__main__':
         if has_groups:
             id_keys.append('soma_group')
         id_keys.extend(['soma_id', 'soma_idx'])
-        ordered_keys = id_keys + sorted(morph_keys) + coloc_present
+        # Keep the detailed measurements in their own block, in the order
+        # the documentation lists them, instead of letting them scatter
+        # alphabetically through MMPS's own columns. 60-odd columns are
+        # hard enough to read without num_branches sitting between
+        # nearest_neighbor_um and perimeter.
+        ij_order = (imagej_columns(('skeleton', 'fractal', 'sholl'))
+                    + ['skeleton_has_loop', 'imagej_error'])
+        ij_present = [k for k in ij_order if k in morph_keys]
+        plain_morph = sorted(k for k in morph_keys if k not in ij_present)
+        ordered_keys = id_keys + plain_morph + ij_present + coloc_present
 
         with open(combined_path, 'w', newline='') as f:
             writer = csv.DictWriter(f, fieldnames=ordered_keys, extrasaction='ignore')

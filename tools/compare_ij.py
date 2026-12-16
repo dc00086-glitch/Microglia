@@ -23,7 +23,8 @@ import math
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))
 
 try:
     import numpy as np
@@ -31,7 +32,7 @@ try:
 except ImportError:
     sys.exit("Missing packages.  pip install numpy tifffile")
 
-import ij_port
+from mmps_ij import ij_port
 
 FRACTAL_COLS = [
     'fractal_dimension', 'fractal_r_squared', 'fractal_lacunarity_mean',

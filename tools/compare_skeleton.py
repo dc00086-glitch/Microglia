@@ -30,7 +30,8 @@ import glob
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))
 
 try:
     import numpy as np
@@ -38,8 +39,8 @@ try:
 except ImportError:
     sys.exit("Missing packages.  pip install numpy tifffile scikit-image")
 
-import skeleton_port as sk
-import skeleton_graph as sg
+from mmps_ij import skeleton_port as sk
+from mmps_ij import skeleton_graph as sg
 
 COUNT_COLS = ['num_end_points', 'num_slab_voxels', 'num_junction_voxels',
               'num_junctions', 'num_triple_points', 'num_quadruple_points',

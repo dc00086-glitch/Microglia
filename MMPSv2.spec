@@ -49,12 +49,42 @@ else:
     print('spec: no mask_qa_model.joblib found — automatic mask sizing and '
           'the full pipeline will be unavailable')
 
+
+# The ported ImageJ/SNT measurements. These go in as SOURCE FILES, not only
+# as imported modules, for two reasons: the app imports them to measure
+# morphology, and the cluster export copies the .py files out of the bundle
+# to ship to a cluster. A bundle that held only the compiled form would run
+# fine and then refuse to export, which is the sort of failure that shows up
+# only on someone else's deadline.
+if os.path.isdir('mmps_ij'):
+    _n = 0
+    for _f in sorted(os.listdir('mmps_ij')):
+        if _f.endswith('.py'):
+            datas.append((os.path.join('mmps_ij', _f), 'mmps_ij'))
+            _n += 1
+    print(f"  bundling mmps_ij: {_n} measurement modules")
+else:
+    print("  WARNING: mmps_ij/ not found -- the app will offer no detailed "
+          "measurements")
+
 a = Analysis(
     [SCRIPT],
     pathex=[],
     binaries=[],
     datas=datas,
     hiddenimports=[
+        # the ported measurements, imported by name at start-up
+        'mmps_ij',
+        'mmps_ij.ij_port',
+        'mmps_ij.shape_port',
+        'mmps_ij.skeleton_port',
+        'mmps_ij.skeleton_graph',
+        'mmps_ij.sholl_port',
+        'mmps_ij.apache_lm',
+        'mmps_ij.runner',
+        # scipy.ndimage labels junction groups; skimage does the thinning
+        'scipy.ndimage',
+        'skimage.morphology',
         # trained soma-outlining model
         'joblib',
         'sklearn',

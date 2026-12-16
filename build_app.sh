@@ -79,6 +79,31 @@ print('All dependencies found (scikit-learn ' + sklearn.__version__ + ')')
     exit 1
 }
 
+# The ported ImageJ measurements must import, and must agree with the ports
+# the tests pin. A build whose mmps_ij is broken still launches and simply
+# offers no detailed measurements, which is a silent downgrade rather than an
+# error -- so check it here, where it is loud.
+python3 -c "
+import sys
+try:
+    from mmps_ij import (ij_port, shape_port, skeleton_port,
+                         skeleton_graph, sholl_port, runner)
+except Exception as e:
+    print('  mmps_ij FAILED TO IMPORT: %s: %s' % (type(e).__name__, e))
+    print('  The app would build without any of the detailed measurements')
+    print('  (skeleton, branching, fractal, Sholl) and say nothing about it.')
+    sys.exit(1)
+import numpy as np
+mask = np.zeros((40, 40), bool)
+mask[18:22, 5:35] = True
+d = shape_port.shape_descriptors(mask, 0.104)
+if not (0.0 < d['mask_solidity'] <= 1.0):
+    print('  mmps_ij imported but gives nonsense: solidity %r'
+          % d['mask_solidity'])
+    sys.exit(1)
+print('  mmps_ij loads and measures')
+" || exit 1
+
 # Check the models actually load HERE before spending ten minutes bundling
 # them. A random-forest pickle does not survive every scikit-learn upgrade --
 # it fails inside a Cython constructor with a message that names no model --

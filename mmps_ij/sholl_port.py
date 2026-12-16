@@ -519,7 +519,7 @@ def _polyfit(radii, counts, degree):
     of 100, never reaches the enormous coefficients an exact solve finds.
     Fitting by decomposition picked degree 28 where SNT picked 22.
 
-    tools/apache_lm.py is that optimizer, translated. Three details of
+    mmps_ij/apache_lm.py is that optimizer, translated. Three details of
     how it is called matter as much as the optimizer itself:
 
     - the parameters run constant first, as PolynomialFunction.Parametric
@@ -538,7 +538,7 @@ def _polyfit(radii, counts, degree):
     if degree == 0:
         m = float(np.mean(counts))
         return np.array([m]), np.full(len(radii), m)
-    import apache_lm
+    from . import apache_lm
     V = np.vander(radii, degree + 1, increasing=True)
     coef_asc = apache_lm.optimize(lambda q: counts - V @ q,
                                   lambda q: V,

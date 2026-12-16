@@ -164,14 +164,34 @@ produced it.
 
 ## Running it without Fiji
 
+The measurements live in the `mmps_ij` package, which MMPS imports and
+the tests under `tools/` check, so the app and the tests cannot drift
+apart. There are three ways to run them.
+
+**Inside MMPS.** Measure Morphology now computes everything in one pass.
+Before it starts it times the real analyses on a few of your own masks
+and shows what the run will cost on this machine, with the option to
+measure only the largest mask per cell; the timer counts in hours and
+carries the time remaining.
+
+**From the command line.** `python3 -m mmps_ij.runner`, or
+`tools/mmps_morphology.py`, which is a wrapper around it.
+
+**On a cluster.** Tools, Generate Cluster Scripts offers Python or the
+legacy Fiji route. The Python option copies the package next to a SLURM
+array script, so the job is `python3 -m mmps_ij.runner` from that folder
+and the cluster needs no Fiji and no Java -- only Python with numpy,
+scipy, scikit-image and tifffile. Either route writes the same CSV names,
+so the existing merge step reads both.
+
 `tools/mmps_morphology.py` replaces the generated Fiji script. It reads
 the same folders, writes the same CSVs under the same names, and the
 existing merge step picks them up unchanged:
 
 ```
-python3 tools/mmps_morphology.py --output-dir "/path/to/Output"
-python3 tools/mmps_morphology.py --output-dir ... --jobs 8
-python3 tools/mmps_morphology.py --accuracy
+python3 -m mmps_ij.runner --output-dir "/path/to/Output"
+python3 -m mmps_ij.runner --output-dir ... --jobs 8
+python3 -m mmps_ij.runner --accuracy
 ```
 
 `--accuracy` prints how far each column has been checked, which is the

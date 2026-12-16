@@ -15,8 +15,9 @@ import sys
 
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import skeleton_graph as sg
+sys.path.insert(0, os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))
+from mmps_ij import skeleton_graph as sg
 
 P = 0.104          # the study's pixel size, microns
 SQ2 = float(np.sqrt(2.0))

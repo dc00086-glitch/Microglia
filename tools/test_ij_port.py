@@ -19,12 +19,12 @@ import re
 import sys
 import math
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
 
-import ij_port
+from mmps_ij import ij_port
 
 MMPS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                     'MMPSv2.12.py')
