@@ -265,6 +265,76 @@ whose masks are available closes it.
 
 ---
 
+## Checked against 187 real cells
+
+The 1d TREM2 set, measured in Python and compared column by column to the
+Fiji run that produced it. 208 seconds on 8 cores.
+
+**Exact on all 187 cells, 33 columns:**
+
+* every skeleton count -- branches, junctions, end points, junction
+  voxels, slab voxels, triple and quadruple points
+* every skeleton length -- maximum, average, total, longest shortest
+  path -- plus skeleton area and branching density
+* mask area
+* all 8 fractal columns and all 9 convex hull columns
+* soma area and Sholl start radius
+
+168 of the 187 cells had a LOOP in the skeleton, and 127 of those loops
+were broken and re-analysed. The skeleton columns are exact anyway, which
+is the strongest evidence the cycle port is right -- it was exercised on
+nearly every cell here rather than on none of the eight checked before.
+
+**Not exact: the Sholl profile, on 51 of 187 cells.** Every remaining
+disagreement is a Sholl column; nothing else differs at all.
+
+### The verification script had a tolerance bug
+
+The first report named all 187 cells as differing on `fractal_dimension`
+at 4e-07, and similarly for every fractal and hull column. That was the
+script, not the port. Fiji's CSV writer rounds: it prints `1.500721`
+whatever the double behind it was, and Python's `1.5007208245276822`
+agrees with every digit printed. Comparing a six-decimal number at one
+part in a billion asks of a file more precision than it holds.
+`compare_ij.py` had always read the precision out of the value itself;
+`verify_against_fiji.py` now does too, judging agreement against
+whichever is looser -- the stated relative tolerance, or half a unit in
+the last printed place. With that corrected, all 17 fractal and hull
+columns are exact on all 187 cells, which is what the earlier 187-cell
+comparison had found.
+
+### What is wrong with Sholl
+
+Not the counting rule, by the look of it, but where the profile STOPS.
+
+* On 31 of the 51 disagreeing cells, `sum_of_intersections` and
+  `intersecting_radii` are each higher by exactly one. One extra radius,
+  carrying exactly one intersection.
+* `enclosing_radius` is larger in Python on 38 of the 43 cells where it
+  differs, by one or two pixel steps.
+
+Together those say the Python profile reaches one or two radii further
+out than SNT's, and the outermost circles clip a pixel SNT's never
+reach. `trimZeroCounts` hides this whenever the extra radius happens to
+catch nothing, which is why four cells checked radius-by-radius against
+SNT's own exported profiles all agreed: the fault is invisible unless
+the extra circle lands on something.
+
+The suspect is `end_radius`, which takes the furthest corner of the
+bounding box, and the radius-to-step conversion around it. The soma
+centroid needed exactly this treatment once already -- ImageJ puts a
+pixel's centre at `x + 0.5`, and getting that wrong moved every circle.
+
+A dozen further cells disagree the other way, Python counting FEWER, by
+up to 21. That is a second and separate thing and has not been
+characterised.
+
+Settling either needs SNT's own profile for cells that disagree, the way
+the first round of Sholl work was settled. `YR_13-1_V_1d__Slice_1` holds
+seven of them including the worst.
+
+---
+
 ## Where the skeleton stands
 
 **The thinning is settled.** `Skeletonize (2D/3D)` and scikit-image's

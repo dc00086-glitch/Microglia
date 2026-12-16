@@ -120,6 +120,28 @@ PREFIX_CONSTANTS = {
 }
 
 
+def printed_tolerance(text, value):
+    """Half a unit in the last place Fiji actually printed.
+
+    The CSV writer rounds: a fractal dimension comes out as `1.500721`
+    whatever the double behind it was. Comparing that to a full-precision
+    Python value at one part in a billion marks an exact agreement as a
+    failure -- the first run of this script reported all 187 cells as
+    differing on `fractal_dimension` at 4e-07, which is precisely the
+    rounding quantum of six decimal places. No comparison can be tighter
+    than the file it reads.
+    """
+    s = str(text).strip()
+    if not s:
+        return 0.0
+    if 'e' in s.lower() or 'E' in s:
+        return abs(value) * 1e-12
+    if '.' in s:
+        decimals = len(s.split('.')[-1])
+        return 0.5 * (10.0 ** -decimals)
+    return 0.5
+
+
 def as_float(v):
     if v is None:
         return None
@@ -403,9 +425,13 @@ def main():
                 good = abs(want - mine) < 0.5
                 rel = abs(want - mine)
             else:
-                rel = (abs(want - mine) / abs(want) if want
-                       else abs(want - mine))
-                good = rel <= tol
+                absdiff = abs(want - mine)
+                # Agreement is judged against whichever is looser: the
+                # stated relative tolerance, or the precision Fiji wrote.
+                allowed = max(tol * abs(want),
+                              printed_tolerance(r.get(col), want))
+                good = absdiff <= allowed
+                rel = absdiff / abs(want) if want else absdiff
             if rel > st['worst']:
                 st['worst'] = rel
                 st['worst_cell'] = cell
@@ -460,7 +486,8 @@ def main():
         w("")
 
     section("Counts, which must match exactly", {'count'})
-    section("Lengths, areas and statistics, to 1 part in 1e9", {'tight'})
+    section("Lengths, areas and statistics, to 1 part in 1e9 or to the "
+            "precision Fiji printed", {'tight'})
     section("Columns from SNT's ill-conditioned polynomial fit "
             "(allowance stated)", {'loose'})
 
