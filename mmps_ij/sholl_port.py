@@ -281,19 +281,29 @@ def profile(cell_mask, soma_mask, pixel_size, step_um=0.0,
 
 
 def trim_zero_counts(radii, counts):
-    """SNT's `Profile.trimZeroCounts`: drop leading and trailing zeros.
+    """SNT's `Profile.trimZeroCounts`: drop EVERY radius whose count is zero.
+
+        profile.removeIf(entry -> entry.radius == 0 || entry.count == 0);
+
+    The name says trim and the method filters. It does not shorten the
+    profile at the ends, it deletes every zero wherever it sits, so the
+    radii that survive are not an arithmetic run and a profile can have
+    holes in the middle. Reading it as "trim the ends" leaves the interior
+    zeros in, and every statistic that divides by the number of entries --
+    the mean, the median, the skewness, the kurtosis, the centroid, the
+    regressions -- then comes out low, by exactly the fraction of radii
+    that should not have been there.
+
+    Confirmed against SNT's own exported profiles: of nine, none contains
+    a single zero count, and one spans 100 radius slots in 98 rows.
 
     The Fiji script calls this before anything reads the profile, so the
-    profile CSV it exports is the TRIMMED one. A port that writes the
-    untrimmed profile has more radii at the ends and the two cannot be
-    lined up, even when every statistic agrees.
+    CSV it exports is already filtered.
     """
     radii = np.asarray(radii, dtype=np.float64)
     counts = np.asarray(counts, dtype=np.float64)
-    nz = np.nonzero(counts)[0]
-    if len(nz) == 0:
-        return radii[:0], counts[:0]
-    return radii[nz[0]:nz[-1] + 1], counts[nz[0]:nz[-1] + 1]
+    keep = counts != 0
+    return radii[keep], counts[keep]
 
 
 def linear_stats(radii, counts):
@@ -303,13 +313,9 @@ def linear_stats(radii, counts):
     computed on what is left. The regressions and the polynomial fit are
     deliberately absent -- see the module docstring.
     """
-    radii = np.asarray(radii, dtype=np.float64)
-    counts = np.asarray(counts, dtype=np.float64)
-    nz = np.nonzero(counts)[0]
-    if len(nz) == 0:
+    r, c = trim_zero_counts(radii, counts)
+    if len(c) == 0:
         return {}
-    lo, hi = nz[0], nz[-1] + 1
-    r, c = radii[lo:hi], counts[lo:hi]
 
     total = float(c.sum())
     mean = float(c.mean())
@@ -327,7 +333,9 @@ def linear_stats(radii, counts):
         'max_intersections': float(c.max()),
         'max_intersection_radius': float(r[int(np.argmax(c))]),
         'intersecting_radii': int(np.count_nonzero(c)),
-        'enclosing_radius': float(r[int(nz[-1] - lo)]) if len(r) else 0.0,
+        # The outermost radius still in the profile. Since every zero has
+        # been removed, that is simply its last entry.
+        'enclosing_radius': float(r[-1]) if len(r) else 0.0,
     }
     # Centroid of the profile, treating it as a set of (radius, count)
     # points rather than a weighted mean -- which is what SNT's centroid is.
@@ -437,13 +445,9 @@ def normalized_stats(radii, counts, percentile=None):
     legacy convention rather than numpy's, which puts the cut elsewhere on
     most profiles.
     """
-    radii = np.asarray(radii, dtype=np.float64)
-    counts = np.asarray(counts, dtype=np.float64)
-    nz = np.nonzero(counts)[0]
-    if len(nz) == 0:
+    r, c = trim_zero_counts(radii, counts)
+    if len(c) == 0:
         return {}
-    lo, hi = nz[0], nz[-1] + 1
-    r, c = radii[lo:hi], counts[lo:hi]
 
     with np.errstate(divide='ignore', invalid='ignore'):
         area = math.pi * r * r
@@ -582,11 +586,9 @@ def polynomial_stats(radii, counts, from_degree=1, to_degree=30,
     """
     radii = np.asarray(radii, dtype=np.float64)
     counts = np.asarray(counts, dtype=np.float64)
-    nz = np.nonzero(counts)[0]
-    if len(nz) == 0:
+    r, c = trim_zero_counts(radii, counts)
+    if len(c) == 0:
         return {}
-    lo, hi = nz[0], nz[-1] + 1
-    r, c = radii[lo:hi], counts[lo:hi]
     n = len(r)
     if n < 3:
         return {}

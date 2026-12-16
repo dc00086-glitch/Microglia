@@ -208,7 +208,7 @@ honest answer to "is this the same as Fiji":
 | skeleton thinning | pixel identical | 8 cells, 0 differing pixels |
 | skeleton counts and branch columns | exact | 8 cells, 88 of 88 values |
 | mask area | exact | matches Fiji's own column |
-| the five mask shape descriptors | **unverified** | ported from source, invariants hold |
+| the five mask shape descriptors | **exact** | 9 masks, 54 of 54 values |
 
 End to end on the cells where Fiji's own output is available, the runner
 reproduces 28 of 28 skeleton columns exactly and both Sholl profiles
@@ -303,7 +303,39 @@ the last printed place. With that corrected, all 17 fractal and hull
 columns are exact on all 187 cells, which is what the earlier 187-cell
 comparison had found.
 
-### What is wrong with Sholl
+### The shape descriptors are exact after all
+
+Settled by running the fixed Fiji script over nine masks of one image:
+all 54 values match, worst 4.3e-12, which is the CSV's own printing. The
+corner-polygon outline trace with its staircase correction, the
+moment-based ellipse fitter and the hull-based solidity are all right.
+Nothing in the study's existing CSVs could have shown this, because every
+one of them carries the pre-fix constant.
+
+### trimZeroCounts does not trim
+
+```java
+public void trimZeroCounts() {
+    profile.removeIf(entry -> entry.radius == 0 || entry.count == 0);
+}
+```
+
+The name says trim and the method filters. It deletes EVERY zero-count
+radius wherever it sits, not just the ones at the ends, so a surviving
+profile need not be an arithmetic run and can have holes in the middle.
+This port read it as "trim the ends", which left the interior zeros in --
+and every statistic that divides by the number of entries then came out
+low by exactly the fraction of radii that should not have been there: the
+mean, the median, the skewness, the kurtosis, the centroid, both
+regressions.
+
+It hid because it is invisible on a profile that has no interior zeros,
+and both cells that had been checked radius-by-radius against SNT's own
+profiles were of that kind. Of nine SNT profiles since examined, not one
+holds a single zero count, and one spans 100 radius slots in 98 rows.
+`tools/test_sholl_trim.py` pins it.
+
+### What is still wrong with Sholl
 
 Not the counting rule, by the look of it, but where the profile STOPS.
 
