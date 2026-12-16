@@ -336,13 +336,33 @@ only, so every later match overwrites the assignment. Reading it as
 "first match" gives a different walk, and different lengths, on any
 voxel with two unvisited neighbours.
 
-### Still not handled: cycles
+### Cycles
 
-When a tree holds a loop the plugin prunes the cycle and re-runs the
-whole analysis. The port detects the loop and reports `has_cycle`
-instead, and `compare_skeleton.py` names those cells and says their rows
-are unported rather than agreeing. All 8 cells checked so far are
-loop-free.
+Handled. `Graph.depthFirstSearch` and `pruneCycles` are ported: the loop
+is found by depth-first search, broken by deleting the MIDDLE slab of
+its shortest edge (shortest by slab count, not by length), and then the
+whole analysis is re-run, exactly as the plugin does. A circular tree
+with no junction instead loses its one recorded start slab.
+
+Two things about it are surprising and both are faithful:
+
+* **A rectangular ring is not a plain cycle.** The pixel beside each
+  corner sees three neighbours -- its two along the edge plus the
+  corner's diagonal -- so all four corners sit next to junctions. A 6x6
+  ring comes out as four junction vertices and eight edges, four of them
+  self loops, and the search returns FIVE back edges. Five voxels are
+  deleted, not one, and the ring falls into pieces.
+
+* **End pruning can hide a loop from the search.** `pruneEndBranches`
+  removes vertices from the graph but leaves its `root` pointing at one
+  of them. When the first end point's own branch is pruned, the search
+  starts from a vertex with no branches left and reports no loop, so the
+  loop survives into the results. Fiji does the same, so a cell in that
+  state still matches it. The port reports `has_cycle` and
+  `cycle_pruned` separately so those cells can be found.
+
+Nothing regressed: the 8 loop-free cells are still exact, 44 of 44 and
+28 of 28.
 
 ---
 

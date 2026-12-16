@@ -162,6 +162,7 @@ def run_skeleton(mask, pixel_size, prune_threshold, skel_dir, cell_name):
     row['branching_density'] = (skeleton_area / mask_area
                                 if mask_area > 0 else 0)
     row['_has_cycle'] = bool(g['has_cycle'])
+    row['_cycle_pruned'] = bool(g['cycle_pruned'])
     return row
 
 
@@ -444,8 +445,11 @@ def main():
             if r.get(key):
                 row = dict(ident)
                 row.update(r[key])
-                if key == 'skeleton' and row.pop('_has_cycle', False):
-                    cycles.append(r['cell_name'])
+                if key == 'skeleton':
+                    loop = row.pop('_has_cycle', False)
+                    broke = row.pop('_cycle_pruned', False)
+                    if loop or broke:
+                        cycles.append((r['cell_name'], loop, broke))
                 d[key].append(row)
 
     written = 0
@@ -472,13 +476,17 @@ def main():
         for cell, err in errors[:10]:
             print("   %-48s %s" % (cell[:48], err))
     if cycles:
-        print("\n%d cell(s) have a loop in the skeleton. AnalyzeSkeleton "
-              "would prune the" % len(cycles))
-        print("loop and re-run; this port does not, so their branch columns "
-              "are not")
-        print("guaranteed to match Fiji:")
-        for c in cycles[:10]:
-            print("   %s" % c[:64])
+        broken = sum(1 for _c, _l, b in cycles if b)
+        print("\n%d cell(s) have a loop in the skeleton; %d was/were broken "
+              "and re-analysed," % (len(cycles), broken))
+        print("as AnalyzeSkeleton does. Where a loop was found but not "
+              "broken, end pruning")
+        print("had already removed the vertex the search starts from -- "
+              "Fiji does the same,")
+        print("so those cells still match it.")
+        for c, loop, broke in cycles[:10]:
+            print("   %-52s %s" % (c[:52],
+                                   'broken' if broke else 'found, not broken'))
     print("\nThe five mask shape columns are ported from ImageJ's source "
           "but have not")
     print("been compared against a Fiji run yet -- see --accuracy.")

@@ -53,25 +53,33 @@ _SCAN = [(dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)
          if not (dx == 0 and dy == 0)]
 
 
+TREE, BACK, UNDEFINED = 0, 1, -1
+
+
 class _Vertex(object):
-    __slots__ = ('points', 'branches')
+    __slots__ = ('points', 'branches', 'visited', 'visit_order',
+                 'predecessor')
 
     def __init__(self):
         self.points = []
         self.branches = []
+        self.visited = False
+        self.visit_order = -1
+        self.predecessor = None
 
     def is_vertex_point(self, p):
         return p in self.points
 
 
 class _Edge(object):
-    __slots__ = ('v1', 'v2', 'slabs', 'length')
+    __slots__ = ('v1', 'v2', 'slabs', 'length', 'type')
 
     def __init__(self, v1, v2, slabs, length):
         self.v1 = v1
         self.v2 = v2
         self.slabs = slabs
         self.length = length
+        self.type = UNDEFINED
 
     def opposite(self, v):
         return self.v2 if self.v1 is v else self.v1
@@ -81,6 +89,7 @@ class _Graph(object):
     def __init__(self):
         self.vertices = []
         self.edges = []
+        self.root = None
 
     def add_vertex(self, v):
         # Graph.addVertex appends; the plugin re-adds junction vertices it
@@ -92,7 +101,46 @@ class _Graph(object):
     def add_edge(self, e):
         self.edges.append(e)
         e.v1.branches.append(e)
-        e.v2.branches.append(e)
+        if e.v1 is not e.v2:          # a self loop is one branch, not two
+            e.v2.branches.append(e)
+
+    def depth_first_search(self):
+        """The back edges of the graph: one per loop.
+
+        A translation of `Graph.depthFirstSearch`. It also leaves behind
+        what `pruneCycles` then reads: each vertex's visit order and the
+        edge it was reached by.
+        """
+        back_edges = []
+        if self.root is None:
+            return back_edges
+        for v in self.vertices:
+            v.visited = False
+            v.visit_order = -1
+            v.predecessor = None
+        for e in self.edges:
+            e.type = UNDEFINED
+        stack = [self.root]
+        visit_order = 0
+        while stack:
+            u = stack.pop()
+            if u.visited:
+                continue
+            if u.predecessor is not None:
+                u.predecessor.type = TREE
+            u.visited = True
+            u.visit_order = visit_order
+            visit_order += 1
+            for e in u.branches:
+                if e.type == UNDEFINED:
+                    ov = e.opposite(u)
+                    if not ov.visited:
+                        stack.append(ov)
+                        ov.predecessor = e
+                    else:
+                        e.type = BACK
+                        back_edges.append(e)
+        return back_edges
 
 
 class _Skeleton(object):
@@ -359,6 +407,8 @@ class _Skeleton(object):
             v1 = _Vertex()
             v1.points.append(end_coord)
             g.add_vertex(v1)
+            if i == 0:
+                g.root = v1
 
             self.slab_list = []
             self.aux_point = None
@@ -401,6 +451,10 @@ class _Skeleton(object):
             branch_length += length
             if length > self.maximum_branch_length[t]:
                 self.maximum_branch_length[t] = length
+
+        # With no end points at all, the first junction is the root.
+        if (not self.end_points_tree[t]) and self.junction_voxel_tree[t]:
+            g.root = self.junction_vertex[t][0]
 
         # Branches that start at a junction.
         for jv in self.junction_vertex[t]:
@@ -555,13 +609,63 @@ class _Skeleton(object):
                 elif n_branch == 4:
                     self.number_of_quadruple_points[t] += 1
 
-    # -- cycle detection ------------------------------------------------
+    # -- pruneCycles ----------------------------------------------------
 
     def _has_cycle(self, t):
-        """Whether the tree holds a loop. The plugin would prune it and
-        re-run the whole analysis; this port says so instead of guessing."""
+        """Whether the tree holds a loop, by the graph's own reckoning."""
         g = self.graph[t]
-        return len(g.edges) >= len(g.vertices) and len(g.vertices) > 0
+        if g is None or not g.vertices:
+            return False
+        return len(g.depth_first_search()) > 0
+
+    def _prune_cycles(self):
+        """Break every loop, as `pruneCycles` does in SHORTEST_BRANCH mode.
+
+        A circular tree with no junction loses its one recorded start
+        slab. Any other loop is found by depth-first search and broken by
+        deleting the MIDDLE slab of its shortest edge -- shortest by slab
+        count, not by length. Returns whether anything was removed, which
+        is what decides whether the caller re-runs the analysis.
+
+        Note what the plugin does NOT do: end pruning has already run, and
+        it removes vertices from the graph without clearing `root`. If the
+        root was a pruned end point, the search starts from a vertex with
+        no branches left and finds nothing. That is reproduced rather than
+        fixed -- it is how the published numbers were produced.
+        """
+        pruned = False
+        for t in range(self.num_of_trees):
+            if len(self.starting_slab_tree[t]) == 1:
+                p = self.starting_slab_tree[t][0]
+                self.image[p[1], p[0]] = False
+                pruned = True
+                continue
+            g = self.graph[t]
+            if g is None:
+                continue
+            for e in g.depth_first_search():
+                min_edge = e
+                v1, v2 = e.v1, e.v2
+                if v1.visit_order < v2.visit_order:
+                    final_vertex, backtrack = v1, v2
+                else:
+                    final_vertex, backtrack = v2, v1
+                guard = len(g.edges) + 2
+                while backtrack is not final_vertex and guard > 0:
+                    guard -= 1
+                    pre = backtrack.predecessor
+                    if pre is None:
+                        break
+                    if len(pre.slabs) < len(min_edge.slabs):
+                        min_edge = pre
+                    backtrack = (pre.v2 if pre.v1 is backtrack else pre.v1)
+                if min_edge.slabs:
+                    cut = min_edge.slabs[len(min_edge.slabs) // 2]
+                else:
+                    cut = min_edge.v1.points[0]
+                self.image[cut[1], cut[0]] = False
+                pruned = True
+        return pruned
 
     # -- warshallAlgorithm ---------------------------------------------
 
@@ -606,7 +710,8 @@ class _Skeleton(object):
         return best
 
 
-def analyze(skel, calibration, prune_threshold=1.0, shortest_path=True):
+def analyze(skel, calibration, prune_threshold=1.0, shortest_path=True,
+            prune_cycles=True):
     """Run AnalyzeSkeleton over a binary skeleton.
 
     `prune_threshold` is the limit in calibrated units below which a
@@ -615,10 +720,14 @@ def analyze(skel, calibration, prune_threshold=1.0, shortest_path=True):
     actually runs with is 1.0 micron -- see `docs/IMAGEJ_PORT.md`.
     Pass None to skip pruning.
 
-    Returns a dict of per-tree lists plus the tree-0 figures the script
-    writes out, and `has_cycle`, which is True when a tree holds a loop
-    the plugin would prune and re-analyse. Nothing here handles that case,
-    so treat those cells as unported rather than as agreeing.
+    `has_cycle` says a loop was found before any pruning. `cycle_pruned`
+    says one was actually broken, which then triggers a full re-analysis.
+    The two can disagree, and faithfully so: end pruning removes vertices
+    from the graph without clearing its `root`, so when the first end
+    point's own branch is pruned the search starts from a vertex with no
+    branches left and reports no loop. Fiji behaves the same way, and a
+    cell in that state still matches it -- the pair is reported so such
+    cells can be found, not because they are wrong.
     """
     sk = _Skeleton(skel, calibration)
     sk._process()
@@ -627,15 +736,25 @@ def analyze(skel, calibration, prune_threshold=1.0, shortest_path=True):
                 'num_slab_voxels': 0, 'num_junction_voxels': 0,
                 'num_junctions': 0, 'num_triple_points': 0,
                 'num_quadruple_points': 0, 'skeleton_pixels': 0,
+                'cycle_pruned': False,
                 'max_branch_length_um': 0.0,
                 'avg_branch_length_um': 0.0,
                 'longest_shortest_path_um': 0.0,
                 'total_skeleton_length_um': 0.0, 'has_cycle': False}
 
-    cycles = any(sk._has_cycle(t) for t in range(sk.num_of_trees))
+    had_cycles = any(sk._has_cycle(t) for t in range(sk.num_of_trees))
 
+    # The plugin's order exactly: end branches first, then cycles, and a
+    # full re-analysis only if a cycle was actually broken. End pruning is
+    # NOT repeated afterwards, so a short terminal branch that cycle
+    # pruning creates survives into the results.
     if prune_threshold is not None:
         sk._prune_end_branches(float(prune_threshold))
+    cycle_pruned = False
+    if prune_cycles and sk._prune_cycles():
+        cycle_pruned = True
+        sk._reset_visited()
+        sk._process()
     sk._triple_and_quadruple()
 
     lsp = sk._warshall(0) if shortest_path else 0.0
@@ -663,6 +782,7 @@ def analyze(skel, calibration, prune_threshold=1.0, shortest_path=True):
         'avg_branch_length_um': avg,
         'longest_shortest_path_um': lsp,
         'total_skeleton_length_um': total,
-        'has_cycle': cycles,
+        'has_cycle': had_cycles,
+        'cycle_pruned': cycle_pruned,
         '_skeleton': sk,
     }

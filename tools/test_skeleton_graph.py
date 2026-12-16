@@ -121,13 +121,70 @@ check("total = avg * branches",
       r['total_skeleton_length_um'],
       r['avg_branch_length_um'] * r['num_branches'])
 
-print("\n6. a ring is a cycle, and the port says so rather than guessing")
-ring = grid(['####',
-             '#  #',
-             '#  #',
-             '####'])
-r = sg.analyze(ring, P, prune_threshold=None)
-check("has_cycle", 1.0 if r['has_cycle'] else 0.0, 1.0)
+print("\n6. a loop is found, broken, and the analysis re-run")
+# A rectangular ring is NOT a plain cycle, which is the trap here. The
+# pixel beside each corner sees three neighbours -- its two along the
+# edge plus the corner's diagonal -- so all four corners sit next to
+# junctions. The graph comes out with four junction vertices and eight
+# edges, four of them self loops, and the depth-first search returns five
+# back edges rather than one. AnalyzeSkeleton then deletes the middle
+# slab of each, so five voxels go, not one, and the ring falls into
+# pieces. That is Fiji's behaviour, not an artefact of this port.
+ring = grid(['######',
+             '#    #',
+             '#    #',
+             '#    #',
+             '#    #',
+             '######'])
+found = sg.analyze(ring, P, prune_threshold=None, prune_cycles=False)
+check("loop detected", 1.0 if found['has_cycle'] else 0.0, 1.0)
+check("five back edges, one per corner self loop plus the ring",
+      len(found['_skeleton'].graph[0].depth_first_search()), 5)
+opened = sg.analyze(ring, P, prune_threshold=None, prune_cycles=True)
+check("loop broken", 1.0 if opened['cycle_pruned'] else 0.0, 1.0)
+check("one voxel removed per back edge", opened['skeleton_pixels'],
+      int(ring.sum()) - 5)
+check("nothing loops any more",
+      1.0 if sg.analyze(opened['_skeleton'].image, P, prune_threshold=None,
+                        prune_cycles=False)['has_cycle'] else 0.0, 0.0)
+
+print("\n6b. a figure of eight has two loops, and both are broken")
+eight = grid(['#######',
+              '#     #',
+              '#######',
+              '#     #',
+              '#######'])
+r8 = sg.analyze(eight, P, prune_threshold=None, prune_cycles=True)
+check("cycle_pruned", 1.0 if r8['cycle_pruned'] else 0.0, 1.0)
+check("no loop survives",
+      1.0 if sg.analyze(
+          r8['_skeleton'].image, P,
+          prune_threshold=None, prune_cycles=False)['has_cycle'] else 0.0,
+      0.0)
+
+print("\n6c. end pruning can hide a loop from the search, as it does in Fiji")
+# The graph's root is the first end point. End pruning removes that
+# vertex but leaves `root` pointing at it, so the depth-first search
+# starts somewhere with no branches and reports nothing. The loop
+# survives. This is reproduced deliberately: Fiji does it too, so a cell
+# in this state still matches Fiji.
+tailed = grid(['######   ',
+               '#    #   ',
+               '#    #   ',
+               '#    #   ',
+               '######   ',
+               '   #     ',
+               '   #     ',
+               '   #     '])
+hidden = sg.analyze(tailed, P, prune_threshold=1.0, prune_cycles=True)
+check("loop still reported as present",
+      1.0 if hidden['has_cycle'] else 0.0, 1.0)
+check("but not broken, because the root was pruned",
+      1.0 if hidden['cycle_pruned'] else 0.0, 0.0)
+# With no end pruning the root survives and the loop is broken normally.
+shown = sg.analyze(tailed, P, prune_threshold=None, prune_cycles=True)
+check("broken once end pruning is off",
+      1.0 if shown['cycle_pruned'] else 0.0, 1.0)
 
 print("\n7. two separate lines are two trees")
 r = sg.analyze(grid(['####    ',
