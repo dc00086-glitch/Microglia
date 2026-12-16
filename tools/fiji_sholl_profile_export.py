@@ -197,15 +197,34 @@ def shollProfile(maskPath, centroid, startRad, pixelSize):
     profile = parser.getProfile()
     if profile is None or profile.isEmpty():
         imp.close()
-        return None, None
+        return None, None, None
+
+    # The UNTRIMMED profile first. This is the one that settles arguments:
+    # it shows every radius SNT actually evaluated, zeros included, so a
+    # disagreement about WHICH RADII were sampled can be told apart from a
+    # disagreement about the COUNT at a shared radius. The trimmed profile
+    # cannot distinguish "SNT counted zero here" from "SNT never looked
+    # here", and that ambiguity has cost three wrong guesses.
+    raw = []
+    try:
+        for entry in profile.entries():
+            raw.append((entry.radius, entry.count))
+    except:
+        try:
+            rx = profile.radii()
+            rc = profile.counts()
+            for i in range(len(rx)):
+                raw.append((rx[i], rc[i]))
+        except:
+            raw = []
+
     profile.trimZeroCounts()
     lStats = LinearProfileStats(profile)
     xs = lStats.getXvalues()
     ys = lStats.getYvalues()
     imp.close()
-    # Also report the parameters, so a disagreement in the radii themselves
-    # can be told apart from a disagreement in the counting.
-    return (list(xs), list(ys)), (startRad, effectiveStep, endRad, cx, cy)
+    return (list(xs), list(ys)), (startRad, effectiveStep, endRad, cx, cy,
+                                  len(raw)), raw
 
 
 # ---------------------------------------------------------------------
@@ -244,6 +263,7 @@ def main():
     print("=" * 62)
 
     shapeRows = []
+    paramRows = []
     done = 0
     for maskFile in masks:
         print("")
@@ -278,11 +298,11 @@ def main():
                   % (shp['mask_perimeter_um'], shp['mask_solidity']))
 
         try:
-            prof, params = shollProfile(maskPath, centroid, startRad,
-                                        PIXEL_SIZE)
+            prof, params, raw = shollProfile(maskPath, centroid, startRad,
+                                             PIXEL_SIZE)
         except Exception as e:
             print("   Sholl failed: " + str(e))
-            prof, params = None, None
+            prof, params, raw = None, None, None
 
         if prof is None:
             print("   no profile")
@@ -297,9 +317,27 @@ def main():
             print("   %d radii, %.4f to %.4f um, %d intersections total"
                   % (len(xs), xs[0], xs[-1], int(sum(ys))))
             if params is not None:
-                print("   start=%.6f step=%.6f end=%.6f centre=(%d, %d)"
+                print("   start=%.6f step=%.6f end=%.6f centre=(%d, %d) "
+                      "radii before trim=%d"
                       % (params[0], params[1], params[2], params[3],
-                         params[4]))
+                         params[4], params[5]))
+                paramRows.append({
+                    'mask_file': maskFile,
+                    'centre_x_px': params[3], 'centre_y_px': params[4],
+                    'start_radius_um': params[0], 'step_um': params[1],
+                    'end_radius_um': params[2],
+                    'n_radii_before_trim': params[5],
+                    'n_radii_after_trim': len(xs),
+                    'first_radius_um': xs[0], 'last_radius_um': xs[-1],
+                    'sum_of_intersections': int(sum(ys)),
+                })
+            if raw:
+                pr = os.path.join(outDir, base + "_profile_raw.csv")
+                f = open(pr, "w")
+                f.write("radius_um,intersections\n")
+                for rr, cc in raw:
+                    f.write(str(rr) + "," + str(cc) + "\n")
+                f.close()
         done += 1
 
     if shapeRows:
@@ -314,6 +352,20 @@ def main():
         f.close()
         print("")
         print("Shape measures: " + p)
+
+    if paramRows:
+        cols = ['mask_file', 'centre_x_px', 'centre_y_px', 'start_radius_um',
+                'step_um', 'end_radius_um', 'n_radii_before_trim',
+                'n_radii_after_trim', 'first_radius_um', 'last_radius_um',
+                'sum_of_intersections']
+        p = os.path.join(outDir, "sholl_parameters.csv")
+        f = open(p, "w")
+        f.write(",".join(cols) + "\n")
+        for row in paramRows:
+            f.write(",".join([str(row.get(c, '')) for c in cols]) + "\n")
+        f.close()
+        print("")
+        print("Parameters: " + p)
 
     print("")
     print("=" * 62)

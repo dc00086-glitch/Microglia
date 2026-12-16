@@ -23,6 +23,7 @@ set -uo pipefail
 
 OUTPUT_DIR="${OUTPUT_DIR:-/Volumes/Expansion/CCI Young Rat NL1 Study Data/Raw Data/TREM2 IBA1 Cortex CCI 63x/1d/Output}"
 IMAGE="${IMAGE:-YR_13-1_V_1d__Slice_2}"
+CELLS_DEFAULT="soma_1111_929 soma_791_521 soma_802_1105"
 CELLS="${CELLS:-soma_1111_929 soma_791_521 soma_802_1105}"
 PIXEL_SIZE="${PIXEL_SIZE:-0.104}"
 
@@ -106,7 +107,11 @@ if [ -d "$PROFILES" ]; then
   if [ "$n" != "0" ]; then
     mkdir -p "$DEST/snt_profiles"
     cp "$PROFILES"/*.csv "$DEST/snt_profiles/" 2>/dev/null
-    echo "   $n SNT profile(s) copied"
+    echo "   $n SNT profile(s) copied, $raw of them with the untrimmed radius list"
+    if [ "$raw" = "0" ]; then
+      echo "   NOTE: no *_profile_raw.csv. Those are the files that say which"
+      echo "   radii SNT actually sampled, so run git pull and try again."
+    fi
   else
     echo "   The profiles folder exists but holds no *_profile.csv."
     echo "   Headless Fiji probably could not load SNT; run the script from"
