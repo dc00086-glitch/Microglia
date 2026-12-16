@@ -335,7 +335,47 @@ profiles were of that kind. Of nine SNT profiles since examined, not one
 holds a single zero count, and one spans 100 radius slots in 98 rows.
 `tools/test_sholl_trim.py` pins it.
 
-### What is still wrong with Sholl
+### The circle centre makes a round trip that loses pixels
+
+This was the big one, and it was found by diffing one disagreeing cell's
+profile against SNT's own, radius by radius, after sweeping every
+plausible option and getting nowhere -- the best of 30 combinations
+agreed on 43% of radii. Moving the centre one pixel left took it to
+**100%**.
+
+The script hands SNT a CALIBRATED centre, `cx * pixelSize`, and SNT turns
+it back into a pixel index with
+
+```java
+xc = (int) center.rawX(cal);      // ImageParser, line 221
+```
+
+a division by the same pixel size and a CAST -- truncation, not
+rounding. In IEEE 754 that does not always return the integer it started
+from:
+
+```
+204 * 0.104 = 21.215999999999998, / 0.104 = 203.99999999999997 -> 203
+260 * 0.104 = 27.039999999999999, / 0.104 = 260.0              -> 260
+```
+
+So the circles are centred one pixel to the left of the computed
+centroid, on some cells, in one axis, decided by nothing but how the
+arithmetic falls. That is why roughly a quarter of 187 cells disagreed
+while others were exact, and why the two cells checked earliest happened
+to be fine.
+
+It is invisible in every other column. The start radius comes from the
+soma AREA, so it matches to the last digit whatever the centre does --
+which is exactly what made this hard to see: the first radius of the
+profile agreed perfectly while the circles were drawn in the wrong
+place.
+
+With both this and `trimZeroCounts` fixed, all three cells for which
+SNT's own profile is available are identical radius for radius: 98 rows
+summing to 567, 124 summing to 454, 236 summing to 777.
+
+### What may still be wrong with Sholl
 
 Not the counting rule, by the look of it, but where the profile STOPS.
 

@@ -60,6 +60,28 @@ def soma_centre_and_start(soma_mask, pixel_size):
     # three whose profiles disagreed, and right for the one that matched.
     cx = int(round(float(xs.mean()) + 0.5))
     cy = int(round(float(ys.mean()) + 0.5))
+
+    # And then the centre makes a round trip that loses pixels. The script
+    # hands SNT a CALIBRATED centre, `cx * pixelSize`, and SNT converts it
+    # back with
+    #
+    #     xc = (int) center.rawX(cal);        // ImageParser line 221
+    #
+    # which divides by the same pixel size and CASTS -- truncation, not
+    # rounding. In IEEE 754 that division does not always return the
+    # integer it started from:
+    #
+    #     204 * 0.104 = 21.215999999999998, / 0.104 = 203.99999999999997
+    #
+    # so x comes back as 203, while 260 survives as 260 exactly. The
+    # circles are centred one pixel to the left of the centroid, on some
+    # cells, in one axis, depending only on how the arithmetic falls. On
+    # 187 real cells this moved about a quarter of the profiles, and it is
+    # invisible in the start radius, which comes from the soma AREA and
+    # matches whatever the centre does.
+    cx = int(cx * pixel_size / pixel_size)
+    cy = int(cy * pixel_size / pixel_size)
+
     area_um2 = n * (pixel_size ** 2)
     return (cx, cy), math.sqrt(area_um2 / math.pi), area_um2
 

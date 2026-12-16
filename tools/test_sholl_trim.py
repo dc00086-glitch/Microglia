@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Pin what `trimZeroCounts` does, because its name says the opposite.
+"""Pin the two Sholl faults that 187 real cells exposed.
+
+The first is `trimZeroCounts`, whose name says the opposite of what it
+does. The second is a floating-point round trip that moves the circles.
 
     profile.removeIf(entry -> entry.radius == 0 || entry.count == 0);
 
@@ -18,6 +21,7 @@ third of 187 real cells.
     python3 tools/test_sholl_trim.py
 """
 
+import math
 import os
 import sys
 
@@ -100,6 +104,28 @@ n2 = sp.normalized_stats(rad_pad, cnt_pad)
 same = all(abs(n1[k] - n2[k]) < 1e-12 for k in n1
            if isinstance(n1.get(k), float) and isinstance(n2.get(k), float))
 check("extra interior zeros do not move the regressions", same)
+
+print("\n6. the circle centre survives SNT's calibrated round trip")
+# The Fiji script hands SNT a CALIBRATED centre, cx * pixelSize, and SNT
+# converts it back with `xc = (int) center.rawX(cal)` -- a division by the
+# same pixel size and a CAST, which truncates. In IEEE 754 that does not
+# always return the integer it started from, so the circles end up one
+# pixel to the left of the centroid on some cells, in one axis, depending
+# only on how the arithmetic falls.
+P = 0.104
+check("204 is lost to 203 by the round trip",
+      int(204 * P / P) == 203, str(int(204 * P / P)))
+check("260 survives as 260", int(260 * P / P) == 260)
+check("1329 is lost to 1328", int(1329 * P / P) == 1328)
+
+# A soma whose centroid lands on a pixel the round trip loses.
+soma = np.zeros((520, 420), bool)
+soma[256:264, 200:208] = True          # centroid x 203.5, y 259.5
+centre, start, area = sp.soma_centre_and_start(soma, P)
+check("the centre is the round-tripped centroid, not the centroid",
+      centre == (203, 260), str(centre))
+check("the start radius is unaffected by any of it",
+      abs(start - math.sqrt(area / math.pi)) < 1e-12)
 
 print("\n" + "=" * 74)
 if fails:
