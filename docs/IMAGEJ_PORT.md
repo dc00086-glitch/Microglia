@@ -186,6 +186,28 @@ for every dataset. They are not noisy -- they are constant, so a
 comparison between groups using them would have found nothing and a
 correlation with them would have been undefined.
 
+**There were two faults here and only one is fixed.** The area in that
+circularity is calibrated and the perimeter is not: both in microns
+gives 0.769 for a rectangle, both in pixels gives 0.769, and only
+microns over pixels gives the 0.0083 that was reported. Making a
+selection decides WHICH region is measured; it does not obviously
+decide what units the perimeter comes back in. That has to be read off
+a real run, since it is ImageJ's behaviour and not this script's.
+
+For cell 1279_1329, measured from its mask here, a correct answer is
+near:
+
+    area         159.07 um2   (the CSV already agrees)
+    perimeter    ~156 um      (ImageJ traces outlines slightly
+                               differently, so near, not equal)
+    circularity  ~0.08
+    solidity     ~0.48        (a branched cell is far from convex)
+
+against the 6720, 0.0083 and 1.0 currently reported. The test is not
+whether a run reproduces those numbers exactly but whether the
+perimeter is tens of microns rather than thousands, whether the values
+differ between cells at all, and whether solidity falls below one.
+
 ---
 
 ## The method that worked
