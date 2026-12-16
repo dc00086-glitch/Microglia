@@ -280,6 +280,22 @@ def profile(cell_mask, soma_mask, pixel_size, step_um=0.0,
     return radii, counts, start_rad, soma_area
 
 
+def trim_zero_counts(radii, counts):
+    """SNT's `Profile.trimZeroCounts`: drop leading and trailing zeros.
+
+    The Fiji script calls this before anything reads the profile, so the
+    profile CSV it exports is the TRIMMED one. A port that writes the
+    untrimmed profile has more radii at the ends and the two cannot be
+    lined up, even when every statistic agrees.
+    """
+    radii = np.asarray(radii, dtype=np.float64)
+    counts = np.asarray(counts, dtype=np.float64)
+    nz = np.nonzero(counts)[0]
+    if len(nz) == 0:
+        return radii[:0], counts[:0]
+    return radii[nz[0]:nz[-1] + 1], counts[nz[0]:nz[-1] + 1]
+
+
 def linear_stats(radii, counts):
     """The profile statistics that need nothing but the profile.
 

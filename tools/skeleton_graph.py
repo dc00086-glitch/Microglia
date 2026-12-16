@@ -626,7 +626,8 @@ def analyze(skel, calibration, prune_threshold=1.0, shortest_path=True):
         return {'num_of_trees': 0, 'num_branches': 0, 'num_end_points': 0,
                 'num_slab_voxels': 0, 'num_junction_voxels': 0,
                 'num_junctions': 0, 'num_triple_points': 0,
-                'num_quadruple_points': 0, 'max_branch_length_um': 0.0,
+                'num_quadruple_points': 0, 'skeleton_pixels': 0,
+                'max_branch_length_um': 0.0,
                 'avg_branch_length_um': 0.0,
                 'longest_shortest_path_um': 0.0,
                 'total_skeleton_length_um': 0.0, 'has_cycle': False}
@@ -646,6 +647,11 @@ def analyze(skel, calibration, prune_threshold=1.0, shortest_path=True):
 
     return {
         'num_of_trees': sk.num_of_trees,
+        # Pruning zeroes voxels in the image AnalyzeSkeleton was handed,
+        # which is the same stack the Fiji script then counts for
+        # skeleton_area_um2 -- so that column describes the PRUNED
+        # skeleton even though the TIFF saved beside it does not.
+        'skeleton_pixels': int(np.count_nonzero(sk.image)),
         'num_branches': branches,
         'num_junctions': sk.number_of_junctions[0],
         'num_end_points': sk.number_of_end_points[0],

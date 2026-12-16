@@ -162,6 +162,89 @@ produced it.
 
 ---
 
+## Running it without Fiji
+
+`tools/mmps_morphology.py` replaces the generated Fiji script. It reads
+the same folders, writes the same CSVs under the same names, and the
+existing merge step picks them up unchanged:
+
+```
+python3 tools/mmps_morphology.py --output-dir "/path/to/Output"
+python3 tools/mmps_morphology.py --output-dir ... --jobs 8
+python3 tools/mmps_morphology.py --accuracy
+```
+
+`--accuracy` prints how far each column has been checked, which is the
+honest answer to "is this the same as Fiji":
+
+| column group | status | evidence |
+|---|---|---|
+| fractal dimension, r squared, lacunarity | exact | 187 cells |
+| convex hull, all 9 | exact | 187 cells |
+| Sholl profile and sampled statistics | exact | 4 cells, worst 2.5e-14 |
+| Sholl regressions, all 8 | exact | 4 cells, worst 3.0e-14 |
+| Sholl polynomial degree, mean, ramification | matched | degree exact, others 0.13% |
+| Sholl `kurtosis_fit` | 4.4% | accepted; ill-conditioned fit |
+| skeleton thinning | pixel identical | 8 cells, 0 differing pixels |
+| skeleton counts and branch columns | exact | 8 cells, 88 of 88 values |
+| mask area | exact | matches Fiji's own column |
+| the five mask shape descriptors | **unverified** | ported from source, invariants hold |
+
+End to end on the cells where Fiji's own output is available, the runner
+reproduces 28 of 28 skeleton columns exactly and both Sholl profiles
+radius for radius.
+
+Two faults in the runner, found by that comparison rather than by
+reading:
+
+* `skeleton_area_um2` counts the skeleton AFTER pruning. The Fiji script
+  reads the pixel count from the stack `AnalyzeSkeleton` has just
+  written zeroes into, while the TIFF saved beside it is the unpruned
+  skeleton. The first version counted the TIFF and was 38 pixels out on
+  one cell -- exactly the number pruning removes.
+* The exported Sholl profile is the TRIMMED profile. The script calls
+  `profile.trimZeroCounts()` before anything reads it, so leading and
+  trailing zero-count radii are gone. The statistics trim internally
+  either way, so every figure agreed while the two CSVs had 124 and 154
+  rows and could not be lined up at all.
+
+---
+
+## The five mask shape descriptors
+
+Ported in `tools/shape_port.py`. None is computed the way its name
+suggests:
+
+* **`Perim.`** is not a count of boundary pixels. ImageJ traces the
+  outline as a polygon on pixel CORNERS, merges collinear runs, then
+  charges every corner `(w + h) - hypot(w, h)` LESS than the two unit
+  steps meeting there, because a digital staircase overstates the length
+  of the curve it approximates. A mask with holes pays each hole's
+  perimeter too. A 10x10 square therefore measures 37.657, not 40, and a
+  one-pixel-wide diagonal line of 10 pixels measures 20*sqrt(2).
+* **`Circ.`** is `4*pi*area / perimeter^2` on the calibrated pixel-count
+  area, clamped to 1.
+* **`AR`** and **`Round`** come from a fitted ellipse, not the bounding
+  box or the longest chord. The fitter matches the mask's second moments
+  and then rescales both axes so the ellipse has EXACTLY the mask's
+  area.
+* **`Solidity`** is `pixelCount / convexArea`, both in pixels.
+
+The area equalisation gives three invariants that need no Fiji run to
+check, and Fiji's own 19-cell output satisfies all three to 4e-16:
+`pi*major*minor/4 == area`, `AR * Round == 1`, and
+`Circ == 4*pi*A/P^2`. The port satisfies them to 1e-16 as well, and the
+tracing was checked on shapes whose answer follows from the formula.
+
+**What is still missing is a direct comparison**, and it is missing for
+a mundane reason: the only masks to hand come from a run that predates
+the selection fix, so their perimeter column reads 6720 for every cell,
+and the 19 rows that do have correct values are from an image whose
+masks were never uploaded. Re-running the fixed script over any folder
+whose masks are available closes it.
+
+---
+
 ## Where the skeleton stands
 
 **The thinning is settled.** `Skeletonize (2D/3D)` and scikit-image's
