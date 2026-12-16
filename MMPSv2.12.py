@@ -20513,90 +20513,102 @@ if __name__ == '__main__':
     def _mq_gate_dialog(self, mq, title, lead, extra_widgets=None):
         """Ask how much the mask model may decide alone.
 
-        The choice is offered as the trade it measured -- accept this many, be
-        this accurate -- because a bare confidence threshold carries no
-        evidence: 0.7 means nothing until you know what share of cells clears
-        it and how often those are right.
+        A slider over the sizes the model was calibrated at, shaped like
+        the one behind automatic outlining so the two read the same. The
+        figures the model scored are not on it: what they are and how they
+        were measured belongs in the documentation.
 
         Returns (gate, apply_decisions) or None if cancelled.
         """
-        from PyQt5.QtWidgets import QDialog, QVBoxLayout, QRadioButton, \
-            QButtonGroup
+        from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout,
+                                     QSlider, QGroupBox, QDialogButtonBox)
+
+        # The calibrated points, smallest share first. Anything at or above
+        # the whole batch is not a choice, it is the other button.
+        steps = sorted((r for r in (mq.conf_cal or [])
+                        if r.get('frac', 1.0) < 1.0 and
+                        r.get('threshold') is not None),
+                       key=lambda r: r.get('frac', 0.0))
+
         dlg = QDialog(self)
         dlg.setWindowTitle(title)
-        lay = QVBoxLayout()
+        outer = QVBoxLayout(dlg)
         _lead = QLabel(lead)
         _lead.setWordWrap(True)
-        lay.addWidget(_lead)
+        outer.addWidget(_lead)
 
-        group = QButtonGroup(dlg)
-        buttons = []
-        _want_frac = getattr(self, 'mq_auto_frac', 0.2)
-        _want_none = not getattr(self, 'mq_auto_apply', True)
-        for r in (mq.conf_cal or []):
-            if r.get('frac', 1.0) >= 1.0:
-                continue
-            rb = QRadioButton(
-                f"Top {100 * r['frac']:.0f}% most confident   —   "
-                f"{100 * r['exact']:.0f}% exactly your size, "
-                f"{100 * r['within']:.0f}% within one step")
-            rb.setProperty('gate', float(r['threshold']))
-            group.addButton(rb)
-            lay.addWidget(rb)
-            rb.setProperty('frac', float(r.get('frac', 0)))
-            buttons.append(rb)
-            # Start on whatever was chosen last, which the session restores,
-            # falling back to the top 20% the first time.
-            if abs(r.get('frac', 0) - _want_frac) < 1e-6:
-                rb.setChecked(True)
-        if buttons and not any(b.isChecked() for b in buttons):
-            for rb in buttons:
-                if abs(rb.property('frac') - 0.2) < 1e-6:
-                    rb.setChecked(True)
-                    break
-            else:
-                buttons[0].setChecked(True)
-        if not buttons:
-            lay.addWidget(QLabel(
-                "<i>This model file has no accuracy figures saved with it, "
-                "so the options above cannot be shown.</i>"))
+        slider = None
+        note = QLabel("")
+        note.setStyleSheet("color: gray;")
+        if steps:
+            g = QGroupBox("Approve without review")
+            f = QVBoxLayout(g)
+            slider = QSlider(Qt.Horizontal)
+            slider.setRange(0, len(steps) - 1)
+            slider.setTickPosition(QSlider.TicksBelow)
+            slider.setTickInterval(1)
+            slider.setAccessibleName("Approve without review")
+            slider.setToolTip(
+                "Cells this certain are sized and approved without being "
+                "shown to you.")
+            # Start where the last run left it, which the session restores.
+            _want = float(getattr(self, 'mq_auto_frac', 0.2))
+            slider.setValue(min(range(len(steps)),
+                                key=lambda i: abs(steps[i].get('frac', 0.0)
+                                                  - _want)))
+            f.addWidget(slider)
+            ends = QHBoxLayout()
+            _lo = QLabel("Fewer")
+            _hi = QLabel("More")
+            for w in (_lo, note, _hi):
+                w.setStyleSheet("color: gray;")
+            note.setAlignment(Qt.AlignCenter)
+            ends.addWidget(_lo)
+            ends.addWidget(note, 1)
+            ends.addWidget(_hi)
+            f.addLayout(ends)
+            outer.addWidget(g)
 
-        rb_none = QRadioButton(
-            "Size every cell but approve none   —   review them all, "
-            "pre-sized")
-        group.addButton(rb_none)
-        lay.addWidget(rb_none)
-        if not buttons or _want_none:
-            rb_none.setChecked(True)
+            def _note():
+                note.setText("top %d%%"
+                             % round(100 * steps[slider.value()].get('frac', 0)))
+            slider.valueChanged.connect(lambda _: _note())
+            _note()
+        else:
+            outer.addWidget(QLabel(
+                "<i>This model has no sizes saved with it, so it can only "
+                "pre-size every cell for review.</i>"))
 
         for w in (extra_widgets or []):
-            lay.addWidget(w)
+            outer.addWidget(w)
 
-        row = QHBoxLayout()
-        go = QPushButton("Run")
-        go.setStyleSheet("font-weight: bold; padding: 6px;")
-        go.clicked.connect(lambda: dlg.done(1))
-        row.addWidget(go)
-        cancel = QPushButton("Cancel")
-        cancel.clicked.connect(lambda: dlg.done(0))
-        row.addWidget(cancel)
-        lay.addLayout(row)
-        dlg.setLayout(lay)
-        # Wide enough for the longest option, which was being cut off mid
-        # sentence at a fixed 560, but not so wide that the wrapped lead
-        # stretches into one line.
-        _w = max(b.sizeHint().width() for b in (buttons + [rb_none]))
-        dlg.setMinimumWidth(min(max(560, _w + 60), 760))
-        if dlg.exec_() != 1:
+        buttons = QDialogButtonBox()
+        b_auto = QPushButton("Approve confident, review the rest")
+        b_all = QPushButton("Review every mask")
+        b_cancel = QPushButton("Cancel")
+        if steps:
+            buttons.addButton(b_auto, QDialogButtonBox.AcceptRole)
+            b_auto.setDefault(True)
+        buttons.addButton(b_all, QDialogButtonBox.AcceptRole)
+        buttons.addButton(b_cancel, QDialogButtonBox.RejectRole)
+        outer.addWidget(buttons)
+
+        chose = {}
+        b_auto.clicked.connect(lambda: (chose.update(auto=True), dlg.accept()))
+        b_all.clicked.connect(lambda: (chose.update(auto=False), dlg.accept()))
+        b_cancel.clicked.connect(dlg.reject)
+
+        dlg.setMinimumWidth(460)
+        if dlg.exec_() != QDialog.Accepted or not chose:
             return None
 
-        checked = group.checkedButton()
-        if checked is rb_none or checked is None:
+        if not chose.get('auto') or slider is None:
             self.mq_auto_apply = False
             return float('inf'), False
+        r = steps[slider.value()]
         self.mq_auto_apply = True
-        self.mq_auto_frac = float(checked.property('frac') or 0.2)
-        return float(checked.property('gate')), True
+        self.mq_auto_frac = float(r.get('frac', 0.2))
+        return float(r['threshold']), True
 
     def _ml_mask_qa_dialog(self):
         """Offer the accuracy/coverage trade the model measured, then run it.
@@ -20615,11 +20627,8 @@ if __name__ == '__main__':
             return False
 
         got = self._mq_gate_dialog(
-            mq, "Auto QA with the mask model",
-            "<b>How much should the model decide on its own?</b><br>"
-            "Cells it is confident about are sized and approved without "
-            "review. Everything else goes to the grid as usual, opened on "
-            "the model's own answer.")
+            mq, "Automatic Mask Sizing",
+            "<b>Size the remaining masks automatically.</b>")
         if got is None:
             return False
         gate, apply_decisions = got
