@@ -22,7 +22,9 @@ software.
 | Sholl regressions (semi-log, log-log, P10–P90) | **exact** | 4 cells, worst 3.0e-14 |
 | Sholl polynomial fit — degree, mean value, ramification index | **matched** | degree exact; the other two within 0.13% |
 | Sholl polynomial fit — `kurtosis_fit` | **within 4.4%**, accepted | see below; not reproducible in Fiji either |
-| skeleton (AnalyzeSkeleton graph measures) | not attempted | — |
+| skeleton — the thinning | **exact** | pixel for pixel, every cell checked |
+| skeleton — voxel and junction counts | **exact where nothing is pruned** | 3 of 4 cells on one image, 1 of 4 on another |
+| skeleton — branch counts and lengths | not attempted | needs the plugin's graph traversal |
 
 "Exact" means identical to the precision the CSV was written at, on every
 cell tested, with nothing excluded.
@@ -160,6 +162,37 @@ produced it.
 
 ---
 
+## Where the skeleton stands
+
+**The thinning is settled.** `Skeletonize (2D/3D)` and scikit-image's
+`skeletonize(method='lee')` produce the SAME SKELETON, pixel for pixel,
+on every cell checked. Not inferred from counts -- the Fiji script saves
+a skeleton TIFF per cell and they were compared directly. An earlier
+claim here that ImageJ used a different algorithm was wrong; this is the
+measurement that settles it in the other direction.
+
+**The counts agree wherever nothing is pruned.** End points, slab
+voxels, junction voxels, junctions, triple and quadruple points all
+match exactly on cells where Fiji's figures account for every skeleton
+pixel.
+
+**What differs is pruning.** The script calls `run(..., pruneEnds=True,
+...)`, and AnalyzeSkeleton removes some terminal branches before
+counting. Fiji's numbers then do not add up to its own skeleton: one
+cell had 409 skeleton pixels and Fiji accounted for 397. The missing 12
+were exactly its two shortest terminal branches -- 4 and 6 slab voxels
+plus their end points. Every other cell's shortest terminal branch was
+10 slabs or more and nothing was pruned.
+
+So there is a length below which a terminal branch is discarded, and
+the source's `pruneEndBranches` does not obviously contain one: the
+variant the six-argument `run` reaches takes an ROI, not a threshold,
+and that ROI is null here. Finding where the threshold comes from is
+the next question, and the graph traversal that branch counts and
+lengths need is the same piece of work.
+
+---
+
 ## A bug this found in the Fiji script
 
 Porting a thing means reading what it actually computes, which is how
@@ -186,7 +219,16 @@ for every dataset. They are not noisy -- they are constant, so a
 comparison between groups using them would have found nothing and a
 correlation with them would have been undefined.
 
-**There were two faults here and only one is fixed.** The area in that
+**Both faults are fixed, confirmed on a real run.** Across 19 cells the
+perimeter now runs 63 to 295 um, every value differs per cell, and
+solidity falls between 0.49 and 0.89 -- against the single constant
+6720 / 0.0083215 / 1.3333 / 0.75 / 1.0 every cell carried before. The
+units came out right as well, which the fix did not guarantee.
+
+What follows is what was unresolved before that run, kept because it is
+the reasoning that made the run worth doing.
+
+**There were two faults here and only one was fixed at first.** The area in that
 circularity is calibrated and the perimeter is not: both in microns
 gives 0.769 for a rectangle, both in pixels gives 0.769, and only
 microns over pixels gives the 0.0083 that was reported. Making a
