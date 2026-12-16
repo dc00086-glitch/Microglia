@@ -23,7 +23,6 @@ set -uo pipefail
 
 OUTPUT_DIR="${OUTPUT_DIR:-/Volumes/Expansion/CCI Young Rat NL1 Study Data/Raw Data/TREM2 IBA1 Cortex CCI 63x/1d/Output}"
 IMAGE="${IMAGE:-YR_13-1_V_1d__Slice_2}"
-CELLS_DEFAULT="soma_1111_929 soma_791_521 soma_802_1105"
 CELLS="${CELLS:-soma_1111_929 soma_791_521 soma_802_1105}"
 PIXEL_SIZE="${PIXEL_SIZE:-0.104}"
 
@@ -104,6 +103,8 @@ echo
 PROFILES="$OUTPUT_DIR/sholl_profiles_for_comparison"
 if [ -d "$PROFILES" ]; then
   n=$(ls -1 "$PROFILES"/*_profile.csv 2>/dev/null | wc -l | tr -d ' ')
+  raw=$(ls -1 "$PROFILES"/*_profile_raw.csv 2>/dev/null | wc -l | tr -d ' ')
+  n="${n:-0}"; raw="${raw:-0}"
   if [ "$n" != "0" ]; then
     mkdir -p "$DEST/snt_profiles"
     cp "$PROFILES"/*.csv "$DEST/snt_profiles/" 2>/dev/null
@@ -136,6 +137,10 @@ fi
 echo
 
 # ---- 4. one archive to send --------------------------------------------
+# From here on nothing may abort: the collecting is done and the archive is
+# the only thing the user actually needs. An earlier version died on an
+# unset variable AFTER a three-minute Fiji run and produced no zip at all.
+set +u
 ZIP="$DEST.zip"
 ( cd "$(dirname "$DEST")" && zip -qr "$(basename "$ZIP")" "$(basename "$DEST")" ) \
   && echo "Ready to send:" && echo "   $ZIP" \
