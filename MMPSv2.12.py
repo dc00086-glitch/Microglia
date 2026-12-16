@@ -7207,16 +7207,30 @@ def analyzeSkeleton(maskPath, pixelSize, outputDirPath):
     maskPixelCount = sum(maskProcessor.getHistogram()[1:])
     maskArea = maskPixelCount * (pixelSize * pixelSize)
 
-    IJ.setThreshold(mask, 1, 255)
+    # Measure the CELL, not the frame it sits in. A threshold alone does
+    # not make a selection, and Measure with no selection measures the
+    # whole image -- so these five came back as the geometry of the
+    # 1920x1440 frame, identical for every cell in the run and carrying
+    # nothing about any soma. Turning the threshold into a selection first
+    # is the difference.
+    from ij.plugin.filter import ThresholdToSelection as _T2S
+    mask.getProcessor().setThreshold(1, 255, ImageProcessor.NO_LUT_UPDATE)
+    _roi = _T2S.run(mask)
     IJ.run(mask, "Set Measurements...", "area perimeter shape redirect=None decimal=3")
-    IJ.run(mask, "Measure", "")
-    rt = ResultsTable.getResultsTable()
-    maskPerimeter = rt.getValue("Perim.", 0)
-    maskCircularity = rt.getValue("Circ.", 0)
-    maskAR = rt.getValue("AR", 0)
-    maskRound = rt.getValue("Round", 0)
-    maskSolidity = rt.getValue("Solidity", 0)
-    rt.reset()
+    if _roi is not None:
+        mask.setRoi(_roi)
+        IJ.run(mask, "Measure", "")
+        rt = ResultsTable.getResultsTable()
+        maskPerimeter = rt.getValue("Perim.", 0)
+        maskCircularity = rt.getValue("Circ.", 0)
+        maskAR = rt.getValue("AR", 0)
+        maskRound = rt.getValue("Round", 0)
+        maskSolidity = rt.getValue("Solidity", 0)
+        rt.reset()
+        mask.deleteRoi()
+    else:
+        print("  WARNING: no selection from threshold; shape measures skipped")
+        maskPerimeter = maskCircularity = maskAR = maskRound = maskSolidity = 0.0
 
     skel = mask.duplicate()
 

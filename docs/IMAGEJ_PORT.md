@@ -160,6 +160,34 @@ produced it.
 
 ---
 
+## A bug this found in the Fiji script
+
+Porting a thing means reading what it actually computes, which is how
+this surfaced.
+
+`mask_perimeter_um`, `mask_circularity`, `mask_aspect_ratio`,
+`mask_roundness` and `mask_solidity` were measurements of the IMAGE, not
+of the cell. The script set a threshold and called Measure, but a
+threshold is not a selection, and Measure with no selection measures the
+whole frame. Every cell in a run therefore carried the same five
+numbers:
+
+    mask_perimeter_um   6720.0      = 2 * (1920 + 1440)
+    mask_aspect_ratio   1.3333...   = 1920 / 1440
+    mask_roundness      0.75...     = 1440 / 1920
+    mask_solidity       1.0         a rectangle is convex
+    mask_circularity    0.0083215   = 4 pi * frame area / frame perimeter squared
+
+Those matched the frame's geometry to eighteen decimal places. The
+script now turns the threshold into a selection before measuring.
+
+Anything already analysed has these five columns wrong, in every row,
+for every dataset. They are not noisy -- they are constant, so a
+comparison between groups using them would have found nothing and a
+correlation with them would have been undefined.
+
+---
+
 ## The method that worked
 
 Three things, in order of how much time they saved:
