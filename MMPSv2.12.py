@@ -2576,7 +2576,16 @@ class _MLSomaOutliner:
         # What each channel is, main first then the extras. Recorded by newer
         # models; older ones only know the numbers.
         self.channel_names = list(m.get('channel_names') or [])
-        self.conf_cal = m.get('conf_cal') or {}
+        # Keep only the entries that are actually a calibration record.
+        # Every reader of this does `conf_cal.get(k).get('threshold')`, and a
+        # model carrying anything else under a key -- a method name, a
+        # version string, a note -- crashed the settings dialog with
+        # "'str' object has no attribute 'get'". Filtering here fixes every
+        # reader at once rather than guarding each of the five separately,
+        # and a model with no usable calibration simply offers no estimate.
+        _cal = m.get('conf_cal') or {}
+        self.conf_cal = ({k: v for k, v in _cal.items() if isinstance(v, dict)}
+                         if isinstance(_cal, dict) else {})
         self.path = path
         self.last_confidence = None
         # Shifts the probability cut. The cut IS the size dial: a lower cut
@@ -15837,53 +15846,35 @@ if __name__ == '__main__':
             label = QLabel(f"<b>{len(self.outlining_queue)} somas to outline</b><br><br>Choose outline method:")
         layout.addWidget(label)
 
-        manual_btn = QPushButton("Manual - Draw each outline by hand")
-        manual_btn.clicked.connect(lambda: dialog.done(1))
-        layout.addWidget(manual_btn)
-
-        auto_btn = QPushButton("Auto - Auto-detect all, then review/fix")
-        auto_btn.clicked.connect(lambda: dialog.done(2))
-        auto_btn.setStyleSheet("border: 2px solid #4CAF50; font-weight: bold;")
-        layout.addWidget(auto_btn)
-
-        dapi_btn = QPushButton("DAPI-Seeded - Grow from nucleus on signal channel")
-        dapi_btn.clicked.connect(lambda: dialog.done(3))
-        dapi_btn.setStyleSheet("border: 2px solid #2196F3; font-weight: bold;")
-        dapi_btn.setToolTip("Use DAPI nuclear stain as seed, grow on Iba1 channel.\n"
-                            "Competitive growth prevents overlap between somas.")
-        layout.addWidget(dapi_btn)
-
-        # Trained model. Only offered when one is actually present, with the
-        # reason stated when it is not -- a disabled button with no explanation
-        # is worse than no button.
+        # Three ways to outline, in the order a user reaches for them.
+        # Deliberately no description of how Automatic works or how well it
+        # does: that belongs in the documentation, not in a dialog someone
+        # is trying to get past. Automatic uses the trained model when one
+        # is present and the built-in detector when it is not; either way
+        # the button does the same job, so it reads the same.
         _ml = get_ml_outliner()
         for _m in drain_ml_messages():
             self.log(_m)
-        ml_btn = QPushButton("Automatic mode - Trained on your accepted outlines")
-        if _ml is not None:
-            ml_btn.clicked.connect(lambda: dialog.done(4))
-            ml_btn.setStyleSheet("border: 2px solid #FF9800; font-weight: bold;")
-            _d = (_ml.conf_cal or {}).get('top50') or {}
-            if not _d:
-                ml_btn.setText("Automatic mode - Trained model (review all)")
-            _tip = ("Outlines with a model trained on the soma outlines you have "
-                    "already accepted.\nEach outline gets a confidence score; you "
-                    "choose whether to review them all\nor accept the confident "
-                    "ones and review the rest.")
-            if _d.get('purity') is not None:
-                _tip += (f"\n\nOn held-out images, {100 * _d['purity']:.0f}% of "
-                         f"outlines above the auto-accept\nthreshold were good "
-                         f"(about {100 * _d.get('covers', 0):.0f}% of cells).")
-            ml_btn.setToolTip(_tip)
-            layout.addWidget(ml_btn)
-        else:
-            ml_btn.setEnabled(False)
-            ml_btn.setToolTip("No trained model found.")
-            layout.addWidget(ml_btn)
-            _hint = QLabel("<i>No soma_model.joblib found — train one with "
-                           "train_soma_model.py and put it beside MMPS.</i>")
-            _hint.setWordWrap(True)
-            layout.addWidget(_hint)
+
+        manual_btn = QPushButton("Manual")
+        manual_btn.setToolTip("Draw each outline by hand.")
+        manual_btn.clicked.connect(lambda: dialog.done(1))
+        layout.addWidget(manual_btn)
+
+        auto_btn = QPushButton("Automatic")
+        auto_btn.setToolTip("Outline every soma, then choose how many to "
+                            "review.")
+        auto_btn.setStyleSheet("border: 2px solid #4CAF50; font-weight: bold;")
+        auto_btn.clicked.connect(
+            lambda: dialog.done(4 if _ml is not None else 2))
+        layout.addWidget(auto_btn)
+
+        dapi_btn = QPushButton("DAPI-Seeded")
+        dapi_btn.setToolTip("Grow each outline from its nucleus. Worth "
+                            "trying where Automatic struggles.")
+        dapi_btn.setStyleSheet("border: 2px solid #2196F3; font-weight: bold;")
+        dapi_btn.clicked.connect(lambda: dialog.done(3))
+        layout.addWidget(dapi_btn)
 
         # Auto settings (soma-blob detector). Sensitivity shifts the threshold;
         # soma radius sizes the search window, the core used to sample the
@@ -15892,7 +15883,7 @@ if __name__ == '__main__':
         # anywhere (hardcoded to 8.0 um), so a mis-sized default silently
         # capped or under-sized every auto outline.
         from PyQt5.QtWidgets import QDoubleSpinBox
-        layout.addWidget(QLabel("<b>Auto settings:</b>"))
+        layout.addWidget(QLabel("<b>Settings:</b>"))
         settings_layout = QHBoxLayout()
         settings_layout.addWidget(QLabel("Sensitivity:"))
         sens_spin = QDoubleSpinBox()
@@ -15900,9 +15891,8 @@ if __name__ == '__main__':
         sens_spin.setDecimals(2)
         sens_spin.setSingleStep(1.0)
         sens_spin.setValue(self._auto_outline_sensitivity_value)
-        sens_spin.setToolTip(
-            "Higher = lower intensity cut = more inclusive/larger outline.\n"
-            "Lower = stricter cut = smaller/tighter outline.")
+        sens_spin.setAccessibleName("Sensitivity")
+        sens_spin.setToolTip("Higher gives larger outlines.")
         settings_layout.addWidget(sens_spin)
         settings_layout.addWidget(QLabel("  Max soma radius:"))
         radius_spin = QDoubleSpinBox()
@@ -15911,10 +15901,9 @@ if __name__ == '__main__':
         radius_spin.setSingleStep(0.5)
         radius_spin.setSuffix(" µm")
         radius_spin.setValue(getattr(self, 'soma_max_radius_um', 8.0))
-        radius_spin.setToolTip(
-            "Measure a real soma with the M tool and enter its radius.\n"
-            "Too small truncates somas; too large pulls in neighbouring "
-            "cells.")
+        radius_spin.setAccessibleName("Max soma radius")
+        radius_spin.setToolTip("Measure a soma with the M tool and enter "
+                               "its radius.")
         settings_layout.addWidget(radius_spin)
         layout.addLayout(settings_layout)
 
@@ -16115,7 +16104,7 @@ if __name__ == '__main__':
             return cb
 
         dlg = QDialog(self)
-        dlg.setWindowTitle("Advanced Settings")
+        dlg.setWindowTitle("DAPI-Seeded Outlining")
         outer = QVBoxLayout(dlg)
         outer.addWidget(QLabel(
             "<b>Grow each soma outward from its nucleus.</b>"))
@@ -16182,7 +16171,7 @@ if __name__ == '__main__':
                                      QPushButton)
 
         dlg = QDialog(self)
-        dlg.setWindowTitle("Advanced Settings")
+        dlg.setWindowTitle("Automatic Outlining")
         outer = QVBoxLayout(dlg)
 
         head = QLabel("<b>Outline the remaining somas automatically.</b>")
@@ -16233,8 +16222,7 @@ if __name__ == '__main__':
             float(getattr(self, '_ml_accept_conf', 0.80)) * 100)))
         conf_slider.setAccessibleName("Accept without review above")
         conf_slider.setToolTip(
-            "Outlines the model is at least this sure of are kept without "
-            "being shown to you.")
+            "Outlines this certain are kept without being shown to you.")
         f2.addWidget(conf_slider)
         conf_note = QLabel("")
         conf_note.setStyleSheet("color: gray;")
@@ -16242,26 +16230,10 @@ if __name__ == '__main__':
         outer.addWidget(g2)
 
         def _conf_note():
-            v = conf_slider.value() / 100.0
-            # Say what this setting will do here, in cells, rather than
-            # listing every level the model was measured at.
-            best = None
-            for key, d in sorted((ml.conf_cal or {}).items()):
-                t = (d or {}).get('threshold')
-                if t is None:
-                    continue
-                if best is None or abs(t - v) < abs(best[0] - v):
-                    best = (t, d)
-            if best:
-                _t, d = best
-                conf_note.setText(
-                    "at least %d%% sure  ·  around %d%% of cells accepted, "
-                    "%d%% of those good"
-                    % (conf_slider.value(),
-                       round(100 * d.get('covers', 0)),
-                       round(100 * d.get('purity', 0))))
-            else:
-                conf_note.setText("at least %d%% sure" % conf_slider.value())
+            # The number and nothing else. What the model is and how well it
+            # scored belong in the documentation; here they are noise in
+            # front of a decision.
+            conf_note.setText("%d%% and above" % conf_slider.value())
         conf_slider.valueChanged.connect(lambda _: _conf_note())
         _conf_note()
 
