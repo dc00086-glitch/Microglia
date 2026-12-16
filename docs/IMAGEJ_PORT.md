@@ -371,9 +371,35 @@ which is exactly what made this hard to see: the first radius of the
 profile agreed perfectly while the circles were drawn in the wrong
 place.
 
-With both this and `trimZeroCounts` fixed, all three cells for which
-SNT's own profile is available are identical radius for radius: 98 rows
-summing to 567, 124 summing to 454, 236 summing to 777.
+With this, `trimZeroCounts` and the rounding convention all fixed, every
+cell for which SNT's own profile is available is identical radius for
+radius: 98 rows summing to 567, 124 summing to 454, 236 summing to 777.
+
+Measured effect on the 187-cell run, before the rounding fix: 67.3% of
+compared values agreeing became 93.1%, and `primary_branches`,
+`max_intersections`, `max_intersection_radius` and
+`ramification_index_sampled` went from differing on 11 to 18 cells each
+to exact on all 187.
+
+### Python 3 rounds halves differently from Java and Jython
+
+Both `Math.round` and Jython 2.7's `round` send a half AWAY FROM ZERO.
+Python 3 sends it to EVEN. That matters here because `getSomaCentroid`
+does `int(round(stats.xCenterOfMass))` and ImageJ's centre of mass is the
+mean index plus half a pixel -- so whenever a soma's mean index is a whole
+number the argument is exactly `k + 0.5`, and Python 3 rounds it down on
+every EVEN k while Jython rounds every one of them up.
+
+```
+mean 202 -> 202.5 -> Jython 203, Python 3 202
+mean 204 -> 204.5 -> Jython 205, Python 3 204
+mean 203 -> 203.5 -> both 204
+```
+
+Same class of fault as the calibrated round trip, hitting the same
+columns on a different subset of cells. `_java_round` now stands in for
+every rounding on this path: the centroid, the per-circle `intRadius` and
+the bounds box.
 
 ### What may still be wrong with Sholl
 

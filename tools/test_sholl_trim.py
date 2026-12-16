@@ -127,6 +127,28 @@ check("the centre is the round-tripped centroid, not the centroid",
 check("the start radius is unaffected by any of it",
       abs(start - math.sqrt(area / math.pi)) < 1e-12)
 
+print("\n7. halves round away from zero, as Java and Jython do")
+# getSomaCentroid does int(round(stats.xCenterOfMass)), and ImageJ's centre
+# of mass is the mean index plus half a pixel -- so whenever a soma's mean
+# index is a whole number the argument is exactly k + 0.5. Jython rounds
+# every one of those up; Python 3 rounds the EVEN ones down. Same class of
+# fault as the round trip above, same columns affected.
+check("202.5 goes up, not down", sp._java_round(202.5) == 203,
+      str(sp._java_round(202.5)))
+check("204.5 goes up, not down", sp._java_round(204.5) == 205,
+      str(sp._java_round(204.5)))
+check("python 3 would have given 202 and 204",
+      round(202.5) == 202 and round(204.5) == 204)
+check("ordinary values are unaffected",
+      sp._java_round(203.624) == 204 and sp._java_round(259.612) == 260)
+
+# A soma whose x mean is an even whole number: the case Python 3 gets wrong.
+soma = np.zeros((40, 40), bool)
+soma[10:13, 9:12] = True               # x mean 10.0, y mean 11.0
+centre, _st, _ar = sp.soma_centre_and_start(soma, P)
+check("centroid of an even-mean soma rounds Jython's way",
+      centre == (11, 12), str(centre))
+
 print("\n" + "=" * 74)
 if fails:
     print("%d FAILED" % len(fails))

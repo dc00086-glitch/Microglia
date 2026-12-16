@@ -39,6 +39,22 @@ import math
 import numpy as np
 
 
+def _java_round(value):
+    """`Math.round` and Jython 2.7's `round`, which are not Python 3's.
+
+    Both round a half AWAY FROM ZERO; Python 3 rounds a half to EVEN. The
+    two differ on exactly the values that matter here. `getSomaCentroid`
+    does `int(round(stats.xCenterOfMass))`, and ImageJ's centre of mass is
+    the mean index plus half a pixel -- so whenever a soma's mean index is
+    a whole number the argument is exactly k + 0.5, and Python 3 rounds it
+    down on every EVEN k while Jython rounds it up on all of them. The
+    circles then sit a pixel off on a subset of cells, which is the same
+    class of fault as the calibrated round trip below and shows up on the
+    same columns.
+    """
+    return int(math.floor(float(value) + 0.5))
+
+
 def soma_centre_and_start(soma_mask, pixel_size):
     """Where the circles are centred, and the radius they start at.
 
@@ -58,8 +74,8 @@ def soma_centre_and_start(soma_mask, pixel_size):
     # fractional part is below a half, which shifts every circle and so the
     # whole profile. On the four cells checked it was wrong for exactly the
     # three whose profiles disagreed, and right for the one that matched.
-    cx = int(round(float(xs.mean()) + 0.5))
-    cy = int(round(float(ys.mean()) + 0.5))
+    cx = _java_round(float(xs.mean()) + 0.5)
+    cy = _java_round(float(ys.mean()) + 0.5)
 
     # And then the centre makes a round trip that loses pixels. The script
     # hands SNT a CALIBRATED centre, `cx * pixelSize`, and SNT converts it
@@ -215,7 +231,7 @@ def count_intersections(fg, cx, cy, r_px, how='snt', group='8',
     would disagree with every figure already published from this software.
     """
     h, w = fg.shape
-    radius = int(r_px) if isinstance(r_px, int) else int(round(r_px))
+    radius = int(r_px) if isinstance(r_px, int) else _java_round(r_px)
     if radius < 1:
         return 0
     ring = snt_circumference(cx, cy, radius, h, w, bounds)
@@ -292,11 +308,12 @@ def profile(cell_mask, soma_mask, pixel_size, step_um=0.0,
     # The box SNT samples within, fixed by the last radius before any
     # circle is drawn.
     h_, w_ = fg.shape
-    max_radius = int(round(radii[-1] / pixel_size))
+    max_radius = _java_round(radii[-1] / pixel_size)
     bounds = (max(cx - max_radius, 0), min(cx + max_radius, w_ - 1),
               max(cy - max_radius, 0), min(cy + max_radius, h_ - 1))
     counts = np.array([
-        count_intersections(fg, cx, cy, int(round(r / pixel_size + 0.5)),
+        count_intersections(fg, cx, cy,
+                            _java_round(r / pixel_size + 0.5),
                             how, group, spike, bounds)
         for r in radii], dtype=np.int64)
     return radii, counts, start_rad, soma_area
