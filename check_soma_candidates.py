@@ -402,6 +402,78 @@ def propose(img, pixel_size_um, min_um, max_um, threshold):
     return blobs[:, :2] if len(blobs) else np.empty((0, 2))
 
 
+def nucleus_centres(dapi, pixel_size_um, min_nucleus_um2=10.0,
+                    pct=90.0):
+    """Where the nuclei are, as (row, col).
+
+    Deliberately crude. This is not asked to segment nuclei well, only to
+    say whether there is one under a candidate, so a percentile cut and a
+    size floor are enough and a watershed would buy nothing. Touching
+    nuclei merging into one blob costs nothing either: the test downstream
+    is a distance, and either nucleus answers it.
+    """
+    from scipy import ndimage
+    d = np.asarray(dapi, dtype=np.float64)
+    if d.max() <= 0:
+        return np.empty((0, 2))
+    cut = np.percentile(d[d > 0], pct) if (d > 0).any() else 0.0
+    binm = d >= max(cut, 1e-9)
+    if not binm.any():
+        return np.empty((0, 2))
+    binm = ndimage.binary_opening(binm, iterations=1)
+    lab, n = ndimage.label(binm)
+    if n == 0:
+        return np.empty((0, 2))
+    px_area = pixel_size_um ** 2
+    keep = [i for i in range(1, n + 1)]
+    sizes = ndimage.sum(binm, lab, keep)
+    good = [i for i, sz in zip(keep, sizes) if sz * px_area >= min_nucleus_um2]
+    if not good:
+        return np.empty((0, 2))
+    cents = ndimage.center_of_mass(binm, lab, good)
+    return np.array([[c[0], c[1]] for c in cents], dtype=float)
+
+
+def propose_iba1_nucleus(sig, dapi, pixel_size_um, min_um, max_um, threshold,
+                         nucleus_um=4.0, min_nucleus_um2=10.0, dapi_pct=90.0,
+                         explain=None):
+    """The stain proposes, the nucleus confirms.
+
+    Difference-of-Gaussians on the cell stain is the best proposer measured
+    here -- about 92% of real picks at eleven candidates each -- and its
+    false alarms are mostly places where processes cross or the stain is
+    simply bright. Those have no nucleus under them. A microglia does.
+
+    So the stain picks where to look and the nuclear channel decides what
+    is a cell, which is the opposite of asking the nuclear channel to find
+    microglia among every other nucleus in the section -- the thing that
+    measured 29% here.
+
+    `nucleus_um` is how far a nucleus may sit from the candidate and still
+    count as its own. Too small and real somas are thrown away because the
+    centre of the stain and the centre of the nucleus are not the same
+    point; too large and the requirement stops filtering.
+    """
+    cands = propose(sig, pixel_size_um, min_um, max_um, threshold)
+    nuc = nucleus_centres(dapi, pixel_size_um, min_nucleus_um2, dapi_pct)
+    if explain is not None:
+        explain['candidates'] = len(cands)
+        explain['nuclei'] = len(nuc)
+    if len(cands) == 0 or len(nuc) == 0:
+        if explain is not None:
+            explain['kept'] = 0
+        return np.empty((0, 2))
+    tol = nucleus_um / pixel_size_um
+    keep = []
+    for (r, c) in cands:
+        d = np.hypot(nuc[:, 0] - r, nuc[:, 1] - c)
+        if d.min() <= tol:
+            keep.append((r, c))
+    if explain is not None:
+        explain['kept'] = len(keep)
+    return np.array(keep, dtype=float) if keep else np.empty((0, 2))
+
+
 def propose_dapi(sig, dapi, pixel_size_um, min_area_um2, sig_scale=1.0,
                  dapi_scale=1.0, explain=None):
     """Candidate soma centres from DAPI nuclei sitting on enough IBA1.
@@ -523,8 +595,17 @@ def main():
                          'isolates the bright structures')
     ap.add_argument('--soma-um', type=float, default=8.8,
                     help='typical soma diameter, for the coverage disc')
+    ap.add_argument('--nucleus-um', type=float, default=4.0,
+                    help='for --method nucleus: how far a nucleus may sit '
+                         'from a candidate and still count as its own. '
+                         'tools/sweep_nucleus_filter.py measures what each '
+                         'distance costs and buys, in one pass')
+    ap.add_argument('--min-nucleus-um2', type=float, default=10.0,
+                    help='smallest blob in the nuclear channel to believe')
+    ap.add_argument('--dapi-pct', type=float, default=90.0,
+                    help='percentile cut on the nuclear channel')
     ap.add_argument('--method', default='dog',
-                    choices=('dog', 'dapi', 'blobness', 'coloc'),
+                    choices=('dog', 'dapi', 'blobness', 'coloc', 'nucleus'),
                     help="dog = difference-of-Gaussians on the stain alone. "
                          "dapi = a nucleus sitting on enough stain. "
                          "blobness = Hessian shape, which answers whether "
@@ -718,6 +799,20 @@ def main():
                 cands = propose_coloc(img, dap, a.pixel_size, a.min_area_um2,
                                       a.join_um, a.stain_pct, a.dapi_pct,
                                       explain=ex)
+                if a.explain and len(explained) < a.explain:
+                    explained.append((base, len(pts), len(cands), ex))
+            elif a.method == 'nucleus':
+                try:
+                    dap = load_channel(path, a.dapi_channel)
+                except Exception as e:
+                    print(f"    {base}: nuclear channel — {e}")
+                    continue
+                ex = {}
+                cands = propose_iba1_nucleus(
+                    img, dap, a.pixel_size, a.min_soma_um, a.max_soma_um,
+                    a.threshold, a.nucleus_um, a.min_nucleus_um2,
+                    a.dapi_pct, explain=ex)
+                cands = merge_near(cands, img, a.pixel_size, a.nms_um)
                 if a.explain and len(explained) < a.explain:
                     explained.append((base, len(pts), len(cands), ex))
             elif a.method == 'blobness':
