@@ -85,6 +85,8 @@ a = Analysis(
         # scipy.ndimage labels junction groups; skimage does the thinning
         'scipy.ndimage',
         'skimage.morphology',
+        # blob_dog proposes soma candidates for the automatic finder
+        'skimage.feature',
         # trained soma-outlining model
         'joblib',
         'sklearn',
