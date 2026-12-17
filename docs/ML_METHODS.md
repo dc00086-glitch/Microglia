@@ -632,6 +632,69 @@ building anything new.
 on processed images the background subtraction darkens the diffuse edge
 of a soma and the model reads it as background.
 
+### The operating curve
+
+Same 10 images, 76 picked cells, 571 candidates. Recall is per CELL: a
+cell counts as found if any surviving candidate still lands on it.
+
+| cut | recall | candidates/cell | candidates |
+|---|---|---|---|
+| none | 98.7% | 7.5 | 571 |
+| 0.40 | 98.7% | 5.8 | 439 |
+| 0.50 | 98.7% | 5.2 | 395 |
+| 0.60 | 98.7% | 4.5 | 342 |
+| **0.70** | **97.4%** | **3.3** | **252** |
+| 0.75 | 94.7% | 2.8 | 210 |
+| 0.80 | 88.2% | 1.9 | 142 |
+| 0.85 | 65.8% | 1.1 | 80 |
+
+Up to 0.60 the judge costs nothing at all and removes 40% of the
+candidates. **0.70 is the shipped default**: 97.4% of cells at 3.3
+candidates each. Past 0.75 it falls off a cliff.
+
+### Stacking the two filters: measured, rejected
+
+§9c's nuclear fraction and the judge both separate picked cells from
+everything else by about 0.25, so the obvious thing is to require both.
+Measured over every (confidence, nuclear) pair:
+
+| recall held at | cheapest setting | candidates/cell | |
+|---|---|---|---|
+| 97% | 0.70, no nuclear | 3.3 | judge alone |
+| 95% | 0.70, no nuclear | 3.3 | judge alone |
+| 90% | 0.60 + nuclear 0.10 | 2.1 | pair saves 0.7 |
+
+At every recall worth shipping the judge alone is cheapest. The pair
+only wins at 90%, which means discarding 7 of 76 cells to save about a
+click each -- not a trade worth making. **The nuclear filter is not
+used.**
+
+Two traps here, both of which I fell into first:
+
+- The 0.50 nuclear cut from §9c was calibrated on PROCESSED images,
+  where the background is suppressed. On raw images the 90th-percentile
+  nuclear level is a far higher bar and real somas fall under it: at
+  0.50 recall collapsed from 98.7% to 77.6% before the judge said
+  anything. A cut calibrated on one kind of image is not a cut.
+- A plain recall/candidate frontier FLATTERS the second filter, which
+  always owns the lowest candidate counts no matter how many cells it
+  loses. Reading "it is on the frontier" as "it belongs" would have been
+  wrong. Hold recall fixed and ask what is cheapest there.
+
+### What this does and does not automate
+
+At 0.70 the marked candidates are about 25 per image where the user
+picked 7.6 -- most of what survives is not a cell the user would have
+chosen. So this is **not** unattended: it marks somas and hands them to
+the same review screen, where missed cells are added and non-cells
+deleted. The claim is that reviewing is faster than clicking from
+scratch, not that the step disappears.
+
+One measurement still missing: whether the downstream filters (the 5%
+global floor, the 25 um^2 minimum mask area, mask QA) reject those extra
+candidates on their own. If they do, review could be skipped. Nobody has
+checked, and until someone has, the review screen stays.
+
 ---
 
 ## 10. Inference in MMPS

@@ -2584,6 +2584,91 @@ def _ml_mask_from_prob(prob, center, prob_cut=0.5, open_r=0, mode='cc'):
     return ndi.binary_fill_holes(lab == cid)
 
 
+# Candidate soma centres, and how many of them survive the trained judge.
+# The numbers behind the slider stops were measured on 10 raw images of this
+# study, 76 picked cells and 571 candidates; they are recorded in
+# docs/ML_METHODS.md and are not repeated in the interface.
+SOMA_CAND_MIN_UM = 6.0
+SOMA_CAND_MAX_UM = 12.0
+SOMA_CAND_THRESHOLD = 0.02
+SOMA_CAND_NMS_UM = 4.0
+
+# Slider stops, loosest first. Each is a confidence the outline model must
+# reach before a candidate is marked. The labels say what the user gets, not
+# what the model is.
+SOMA_AUTO_STOPS = (
+    (0.60, "Most cells"),
+    (0.65, "More cells"),
+    (0.70, "Balanced"),
+    (0.75, "Fewer extras"),
+    (0.80, "Fewest extras"),
+)
+SOMA_AUTO_DEFAULT = 0.70
+
+
+def _soma_candidate_centres(img, pixel_size_um):
+    """Where a soma might be, as (row, col).
+
+    Difference-of-Gaussians rather than Laplacian: it answers the same
+    question several times faster, and at this stage being approximately
+    right about where to look is all that is needed. Nothing here decides
+    whether a candidate is a cell -- that is the judge's job.
+    """
+    from skimage.feature import blob_dog
+    a = np.asarray(img, dtype=np.float64)
+    if a.size == 0:
+        return []
+    mx = float(np.percentile(a, 99.9))
+    if mx <= 0:
+        return []
+    work = np.clip(a, 0, mx) / mx
+    # the sigma that responds to a blob of radius r is about r / sqrt(2)
+    smin = (SOMA_CAND_MIN_UM / 2.0) / pixel_size_um / 1.414
+    smax = (SOMA_CAND_MAX_UM / 2.0) / pixel_size_um / 1.414
+    try:
+        blobs = blob_dog(work, min_sigma=max(smin, 1.0),
+                         max_sigma=max(smax, 2.0), sigma_ratio=1.6,
+                         threshold=SOMA_CAND_THRESHOLD, overlap=0.5)
+    except Exception:
+        return []
+    if not len(blobs):
+        return []
+    return _merge_near_candidates([(float(b[0]), float(b[1])) for b in blobs],
+                                 a, pixel_size_um, SOMA_CAND_NMS_UM)
+
+
+def _merge_near_candidates(cands, img, pixel_size_um, nms_um):
+    """Collapse candidates that sit on the same cell.
+
+    The detector runs at several scales, so one soma can answer at more than
+    one of them and arrive as two or three candidates a pixel or two apart.
+    Those are not alternatives to choose between -- they are the same cell --
+    and leaving them in multiplies the work the judge has to do without
+    adding anything for it to find.
+
+    Keeps the brightest of each cluster, since a soma is bright where a
+    stray response usually is not.
+    """
+    if nms_um <= 0 or len(cands) < 2:
+        return list(cands)
+    r_px = max(int(round((nms_um / 2.0) / pixel_size_um)), 1)
+    h, w = img.shape[:2]
+    score = []
+    for (r, c) in cands:
+        r0, r1 = max(int(r) - r_px, 0), min(int(r) + r_px + 1, h)
+        c0, c1 = max(int(c) - r_px, 0), min(int(c) + r_px + 1, w)
+        patch = img[r0:r1, c0:c1]
+        score.append(float(patch.mean()) if patch.size else 0.0)
+    order = np.argsort(score)[::-1]
+    min_d = nms_um / pixel_size_um
+    kept = []
+    for i in order:
+        r, c = cands[int(i)]
+        if all(np.hypot(r - kr, c - kc) >= min_d for kr, kc in kept):
+            kept.append((r, c))
+    return kept
+
+
 class _MLSomaOutliner:
     """Wraps the trained forest so it can be used like the other detectors.
 
@@ -6678,6 +6763,12 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.batch_pick_somas_btn.clicked.connect(self.start_batch_soma_picking)
         self.batch_pick_somas_btn.setEnabled(False)
         batch_layout.addWidget(self.batch_pick_somas_btn)
+        # Marks cells automatically and then hands them to the same review
+        # screen, because it does not find every cell and never claims to.
+        self.batch_auto_somas_btn = QPushButton("Find Somas Automatically")
+        self.batch_auto_somas_btn.clicked.connect(self.start_auto_soma_picking)
+        self.batch_auto_somas_btn.setEnabled(False)
+        batch_layout.addWidget(self.batch_auto_somas_btn)
 
         # Outline Somas - single button, controls hidden until outlining starts
         self.batch_outline_btn = QPushButton("Outline Somas")
@@ -13370,6 +13461,7 @@ if __name__ == '__main__':
         self._refresh_process_button()
         if has_processed:
             self.batch_pick_somas_btn.setEnabled(True)
+            self.batch_auto_somas_btn.setEnabled(True)
         if has_somas:
             self.batch_outline_btn.setEnabled(True)
         if has_outlines:
@@ -15397,6 +15489,7 @@ if __name__ == '__main__':
         self.progress_status_label.setVisible(False)
         self.process_selected_btn.setEnabled(True)
         self.batch_pick_somas_btn.setEnabled(True)
+        self.batch_auto_somas_btn.setEnabled(True)
         self.log("=" * 50)
         self.log("✓ Background removal complete!")
         self.log("✓ Ready for batch soma picking")
@@ -17704,6 +17797,208 @@ if __name__ == '__main__':
                 return None
             out.append(src[:, :, i].astype(np.float64))
         return out
+
+    def _auto_soma_cut_dialog(self, n_images):
+        """Ask how thoroughly to mark, shaped like the other automatic gates.
+
+        Returns the confidence a candidate must reach, or None if cancelled.
+        """
+        from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout,
+                                     QSlider, QGroupBox, QDialogButtonBox)
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Find Somas Automatically")
+        outer = QVBoxLayout(dlg)
+        lead = QLabel(
+            "Somas will be marked for %d image%s. You will then review them "
+            "on the usual screen, where you can add any that were missed and "
+            "delete anything that is not a cell."
+            % (n_images, "" if n_images == 1 else "s"))
+        lead.setWordWrap(True)
+        outer.addWidget(lead)
+
+        g = QGroupBox("How much to mark")
+        f = QVBoxLayout(g)
+        slider = QSlider(Qt.Horizontal)
+        slider.setRange(0, len(SOMA_AUTO_STOPS) - 1)
+        slider.setTickPosition(QSlider.TicksBelow)
+        slider.setTickInterval(1)
+        slider.setAccessibleName("How much to mark")
+        slider.setToolTip(
+            "Further left marks more of your cells and more things that are "
+            "not cells; further right marks fewer of both.")
+        _want = float(getattr(self, 'auto_soma_cut', SOMA_AUTO_DEFAULT))
+        slider.setValue(min(range(len(SOMA_AUTO_STOPS)),
+                            key=lambda i: abs(SOMA_AUTO_STOPS[i][0] - _want)))
+        f.addWidget(slider)
+        ends = QHBoxLayout()
+        _lo = QLabel("More cells")
+        _hi = QLabel("Fewer extras")
+        note = QLabel("")
+        note.setAlignment(Qt.AlignCenter)
+        for w in (_lo, note, _hi):
+            w.setStyleSheet("color: gray;")
+        ends.addWidget(_lo)
+        ends.addWidget(note, 1)
+        ends.addWidget(_hi)
+        f.addLayout(ends)
+        outer.addWidget(g)
+
+        def _note():
+            note.setText(SOMA_AUTO_STOPS[slider.value()][1])
+        slider.valueChanged.connect(lambda _: _note())
+        _note()
+
+        buttons = QDialogButtonBox()
+        b_go = QPushButton("Find Somas")
+        b_cancel = QPushButton("Cancel")
+        buttons.addButton(b_go, QDialogButtonBox.AcceptRole)
+        b_go.setDefault(True)
+        buttons.addButton(b_cancel, QDialogButtonBox.RejectRole)
+        outer.addWidget(buttons)
+        b_go.clicked.connect(dlg.accept)
+        b_cancel.clicked.connect(dlg.reject)
+        dlg.setMinimumWidth(460)
+        if dlg.exec_() != QDialog.Accepted:
+            return None
+        cut = SOMA_AUTO_STOPS[slider.value()][0]
+        self.auto_soma_cut = cut
+        return cut
+
+    def _auto_somas_for_image(self, img_data, ml, cut, pixel_size):
+        """Marked soma centres for one image, as (row, col).
+
+        Two stages. The proposer says where a soma might be, cheaply and
+        generously. The outline model then scores each candidate, and a
+        candidate it cannot outline confidently is dropped -- the same model
+        and the same score already used to judge outlines, asked a question
+        it was never pointed at before.
+        """
+        sig = self._get_image_for_ml(img_data, ml)
+        if sig is None:
+            return None, "no image to read"
+        extras = self._get_ml_extra_channels(img_data, ml)
+        if extras is None:
+            return None, ("needs channels %s, which this image does not have"
+                          % (getattr(ml, 'extra_channels', None) or []))
+        cands = _soma_candidate_centres(sig, pixel_size)
+        if not cands:
+            return [], None
+        kept = []
+        for (r, c) in cands:
+            try:
+                points, conf = ml.outline(sig, (r, c), pixel_size, extras)
+            except Exception:
+                continue
+            if points is None or conf is None or float(conf) < cut:
+                continue
+            kept.append((int(round(r)), int(round(c))))
+        return kept, None
+
+    def start_auto_soma_picking(self):
+        try:
+            self._auto_soma_picking_impl()
+        except Exception as e:
+            import traceback
+            self.log("ERROR in automatic soma finding: %s\n%s"
+                     % (e, traceback.format_exc()))
+            QMessageBox.critical(self, "Error",
+                                 "Could not find somas automatically:\n%s\n\n"
+                                 "See log for details." % e)
+
+    def _auto_soma_picking_impl(self):
+        from PyQt5.QtWidgets import QProgressDialog
+
+        queue = [name for name, data in self.images.items()
+                 if data['selected'] and
+                 data['status'] in ('processed', 'somas_picked')]
+        if not queue:
+            QMessageBox.warning(self, "Warning",
+                                "No processed images to find somas in")
+            return
+
+        ml = get_ml_outliner()
+        if ml is None:
+            QMessageBox.warning(
+                self, "Automatic soma finding",
+                "This needs the automatic outlining model, which is not "
+                "loaded. Pick somas manually, or load a model in Settings.")
+            return
+
+        # Images with picks already on them are not re-marked: those picks may
+        # be the user's own, and silently adding to them would be impossible
+        # to tell from the model having found them.
+        already = [n for n in queue if self.images[n]['somas']]
+        if already:
+            ans = QMessageBox.question(
+                self, "Somas already marked",
+                "%d of these images already have somas marked.\n\n"
+                "Replace them, or leave them alone and mark only the "
+                "others?" % len(already),
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                QMessageBox.No)
+            if ans == QMessageBox.Cancel:
+                return
+            if ans == QMessageBox.No:
+                queue = [n for n in queue if n not in already]
+                if not queue:
+                    return
+                already = []
+
+        cut = self._auto_soma_cut_dialog(len(queue))
+        if cut is None:
+            return
+
+        prog = QProgressDialog("Finding somas…", "Stop", 0, len(queue), self)
+        prog.setWindowTitle("Find Somas Automatically")
+        prog.setWindowModality(Qt.WindowModal)
+        prog.setMinimumDuration(0)
+        total = 0
+        done = 0
+        for i, name in enumerate(queue):
+            if prog.wasCanceled():
+                break
+            prog.setValue(i)
+            prog.setLabelText("Finding somas in %s…" % name)
+            QApplication.processEvents()
+            img_data = self.images[name]
+            pixel_size = self._get_pixel_size(name)
+            found, why = self._auto_somas_for_image(img_data, ml, cut,
+                                                    pixel_size)
+            if found is None:
+                self.log("   %s skipped: %s" % (name, why))
+                continue
+            if name in already:
+                img_data['somas'].clear()
+                img_data['soma_ids'].clear()
+                img_data['soma_groups'].clear()
+            for (r, c) in found:
+                img_data['somas'].append((r, c))
+                img_data['soma_ids'].append("soma_%d_%d" % (r, c))
+                img_data['soma_groups'].append("")
+            if found and img_data['status'] == 'processed':
+                img_data['status'] = 'somas_picked'
+            self._update_file_list_item(name)
+            total += len(found)
+            done += 1
+            self.log("   %s: %d soma%s marked"
+                     % (name, len(found), "" if len(found) == 1 else "s"))
+        prog.setValue(len(queue))
+
+        if not done:
+            QMessageBox.information(
+                self, "Find Somas Automatically",
+                "No somas were marked. See the log for why.")
+            return
+        QMessageBox.information(
+            self, "Find Somas Automatically",
+            "%d soma%s marked across %d image%s.\n\n"
+            "Review them now: add any cell that was missed, and delete "
+            "anything that is not a cell."
+            % (total, "" if total == 1 else "s", done,
+               "" if done == 1 else "s"))
+        # Hand straight to the review screen, so what was marked is seen.
+        self.start_batch_soma_picking()
 
     def _get_image_for_ml(self, img_data, ml):
         """Give the model the same kind of image it was trained on.
