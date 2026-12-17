@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """What does requiring a nucleus cost, and what does it buy?
 
-The stain proposes and the nucleus confirms: difference-of-Gaussians on
-Iba1 is the best proposer measured on this study, about 92% of real picks
-at eleven candidates each, and its false alarms are mostly process
-crossings and bright patches with nothing under them. Requiring a nucleus
-should cut those. It can also throw away real somas, because the centre
-of the stain and the centre of the nucleus are not the same point.
+The stain proposes and the nuclear stain confirms: difference-of-Gaussians
+on Iba1 is the best proposer measured on this study, about 94% of real
+picks at eight candidates each, and its false alarms are mostly process
+crossings and bright patches with nothing under them. Requiring nuclear
+stain should cut those. It can also throw away real somas.
 
 Which of those dominates is a question about this data, not about the
-idea, so this measures both at once across a range of distances, in ONE
-pass over the images -- the detection and the nuclei are computed once per
-image and only the distance test is repeated.
+idea, so this measures both at once across a range of cuts, in ONE pass
+over the images -- the detection and the nuclear scores are computed once
+per image and only the cut is repeated.
+
+An earlier version of this asked how far the nearest SEGMENTED nucleus
+was, and reported that the requirement cost 62% of recall. That was the
+segmentation failing, not the requirement: on a synthetic field of 300
+nuclei it found between 7 and 22. Nothing here segments any more.
 
 Read the output as: recall is the ceiling any classifier behind this could
 reach, and candidates per pick is what it would have to sift. A row that
@@ -56,17 +60,18 @@ def main():
     ap.add_argument('--threshold', type=float, default=0.02)
     ap.add_argument('--nms-um', type=float, default=4.0)
     ap.add_argument('--soma-um', type=float, default=8.8)
-    ap.add_argument('--min-nucleus-um2', type=float, default=10.0)
-    ap.add_argument('--dapi-pct', type=float, default=90.0)
-    ap.add_argument('--distances', default='0,2,3,4,5,6,8',
-                    help='nucleus distances to try, in microns. 0 means no '
-                         'requirement at all, which is the baseline every '
-                         'other row is read against')
+    ap.add_argument('--nucleus-radius-um', type=float, default=2.0,
+                    help='radius of the disc the nuclear stain is read in')
+    ap.add_argument('--ranks', default='0,0.5,0.6,0.7,0.8,0.9,0.95',
+                    help='how nuclear a candidate must look, as a rank '
+                         'within its own image. 0 means no requirement at '
+                         'all, which is the baseline every other row is '
+                         'read against')
     ap.add_argument('--limit', type=int, default=0,
                     help='stop after this many images')
     a = ap.parse_args()
 
-    dists = [float(x) for x in a.distances.split(',') if x.strip() != '']
+    dists = [float(x) for x in a.ranks.split(',') if x.strip() != '']
     if 0.0 not in dists:
         dists = [0.0] + dists
     dists.sort()
@@ -80,7 +85,6 @@ def main():
     kept = {d: 0 for d in dists}
     total_picks = 0
     images = 0
-    missing_nuclei = 0
 
     tps = [t.strip() for t in a.timepoints.split(',') if t.strip()]
     for tp in tps:
@@ -104,28 +108,24 @@ def main():
                 print("  %s: %s" % (base, e))
                 continue
 
-            # Once per image: propose, and find the nuclei.
+            # Once per image: propose, then score every candidate for how
+            # nuclear it looks. Only the cut is repeated, so the whole
+            # sweep costs one detection pass.
             raw = C.propose(sig, a.pixel_size, a.min_soma_um,
                             a.max_soma_um, a.threshold)
             raw = C.merge_near(raw, sig, a.pixel_size, a.nms_um)
-            nuc = C.nucleus_centres(dap, a.pixel_size, a.min_nucleus_um2,
-                                    a.dapi_pct)
-            if len(nuc) == 0:
-                missing_nuclei += 1
+            sup = C.dapi_support(dap, raw, a.pixel_size, a.nucleus_radius_um)
 
             images += 1
             total_picks += len(pts)
 
             for d in dists:
-                if d <= 0 or len(nuc) == 0:
+                if d <= 0:
                     sub = raw
                 else:
-                    tol = d / a.pixel_size
-                    keep = [p for p in raw
-                            if len(nuc) and
-                            np.hypot(nuc[:, 0] - p[0],
-                                     nuc[:, 1] - p[1]).min() <= tol]
-                    sub = np.array(keep) if keep else np.empty((0, 2))
+                    sub = raw[sup >= d] if len(raw) else raw
+                    if len(sub) == 0:
+                        sub = np.empty((0, 2))
                 kept[d] += len(sub)
                 if len(sub):
                     for (r, c) in pts:
@@ -148,12 +148,9 @@ def main():
 
     print()
     print("%d images, %d picks" % (images, total_picks))
-    if missing_nuclei:
-        print("%d image(s) produced no nuclei at all; the requirement was "
-              "skipped for those" % missing_nuclei)
     print()
     print("%10s %9s %12s %10s %12s"
-          % ('nucleus', 'recall', 'cands/pick', 'cands', 'vs baseline'))
+          % ('dapi rank', 'recall', 'cands/pick', 'cands', 'vs baseline'))
     base_recall = found[0.0] / total_picks
     base_cands = kept[0.0]
     for d in dists:
@@ -167,10 +164,10 @@ def main():
             note = ('%+.1f%% recall, %.0f%% fewer candidates'
                     % (-100 * lost, 100 * cut))
         print("%9s %9.1f%% %12.1f %10d  %s"
-              % (('none' if d == 0 else '%.1f um' % d),
+              % (('none' if d == 0 else '%.2f' % d),
                  100 * rec, per, kept[d], note))
     print()
-    print("A row that holds recall while cutting candidates is the nucleus")
+    print("A row that holds recall while cutting candidates is the nuclear")
     print("requirement earning its place. A row that loses recall is it")
     print("throwing away real cells, and those are gone silently -- no")
     print("downstream number reveals a microglia that never entered the")

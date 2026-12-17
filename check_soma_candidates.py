@@ -404,13 +404,17 @@ def propose(img, pixel_size_um, min_um, max_um, threshold):
 
 def nucleus_centres(dapi, pixel_size_um, min_nucleus_um2=10.0,
                     pct=90.0):
-    """Where the nuclei are, as (row, col).
+    """Where the nuclei are, as (row, col). Kept for the overlay only.
 
-    Deliberately crude. This is not asked to segment nuclei well, only to
-    say whether there is one under a candidate, so a percentile cut and a
-    size floor are enough and a watershed would buy nothing. Touching
-    nuclei merging into one blob costs nothing either: the test downstream
-    is a distance, and either nucleus answers it.
+    This segments, and segmenting nuclei is harder than the question
+    actually being asked. On a synthetic field of 300 nuclei it returned
+    between 7 and 22, for two compounding reasons: a global percentile cut
+    slices only the peak off each nucleus, and the 10 um2 floor then
+    discards those slices, because 10 um2 at this pixel size is a disc of
+    radius 1.8 um -- larger than what the cut leaves behind.
+
+    `dapi_support` replaces it for deciding whether a candidate sits on a
+    nucleus, and does not segment anything.
     """
     from scipy import ndimage
     d = np.asarray(dapi, dtype=np.float64)
@@ -425,7 +429,7 @@ def nucleus_centres(dapi, pixel_size_um, min_nucleus_um2=10.0,
     if n == 0:
         return np.empty((0, 2))
     px_area = pixel_size_um ** 2
-    keep = [i for i in range(1, n + 1)]
+    keep = list(range(1, n + 1))
     sizes = ndimage.sum(binm, lab, keep)
     good = [i for i, sz in zip(keep, sizes) if sz * px_area >= min_nucleus_um2]
     if not good:
@@ -434,44 +438,76 @@ def nucleus_centres(dapi, pixel_size_um, min_nucleus_um2=10.0,
     return np.array([[c[0], c[1]] for c in cents], dtype=float)
 
 
+def dapi_support(dapi, cands, pixel_size_um, radius_um=2.0):
+    """How nuclear each candidate looks, as a rank in [0, 1].
+
+    The question is not "where are all the nuclei" but "is there one under
+    this point", and the second is far easier: no thresholding, no
+    labelling, no size floor, and nothing to merge. For each candidate
+    take the mean nuclear stain in a small disc and return where that mean
+    falls in the image's own distribution -- 0.95 means brighter than 95%
+    of the image.
+
+    A rank rather than a raw value because exposure varies between
+    sections, and a cut that means the same thing from image to image is
+    the only kind worth setting once.
+    """
+    d = np.asarray(dapi, dtype=np.float64)
+    out = np.zeros(len(cands), dtype=float)
+    if len(cands) == 0 or d.size == 0:
+        return out
+    nz = d[d > 0]
+    if nz.size == 0:
+        return out
+    ref = np.sort(nz)
+    r = max(int(round(radius_um / pixel_size_um)), 1)
+    h, w = d.shape
+    yy, xx = np.ogrid[-r:r + 1, -r:r + 1]
+    disc = (yy * yy + xx * xx) <= r * r
+    for i, (cy, cx) in enumerate(cands):
+        y0, y1 = int(round(cy)) - r, int(round(cy)) + r + 1
+        x0, x1 = int(round(cx)) - r, int(round(cx)) + r + 1
+        ay0, ax0 = max(y0, 0), max(x0, 0)
+        ay1, ax1 = min(y1, h), min(x1, w)
+        if ay1 <= ay0 or ax1 <= ax0:
+            continue
+        sub = d[ay0:ay1, ax0:ax1]
+        m = disc[ay0 - y0:ay1 - y0, ax0 - x0:ax1 - x0]
+        if not m.any():
+            continue
+        val = float(sub[m].mean())
+        out[i] = float(np.searchsorted(ref, val)) / float(ref.size)
+    return out
+
+
 def propose_iba1_nucleus(sig, dapi, pixel_size_um, min_um, max_um, threshold,
-                         nucleus_um=4.0, min_nucleus_um2=10.0, dapi_pct=90.0,
-                         explain=None):
-    """The stain proposes, the nucleus confirms.
+                         dapi_rank=0.80, radius_um=2.0, explain=None,
+                         **_ignored):
+    """The stain proposes, the nuclear stain confirms.
 
     Difference-of-Gaussians on the cell stain is the best proposer measured
-    here -- about 92% of real picks at eleven candidates each -- and its
-    false alarms are mostly places where processes cross or the stain is
-    simply bright. Those have no nucleus under them. A microglia does.
+    on this study -- about 94% of real picks at eight candidates each --
+    and its false alarms are mostly process crossings and bright patches,
+    which have no nucleus under them. A microglia does.
 
-    So the stain picks where to look and the nuclear channel decides what
-    is a cell, which is the opposite of asking the nuclear channel to find
-    microglia among every other nucleus in the section -- the thing that
-    measured 29% here.
-
-    `nucleus_um` is how far a nucleus may sit from the candidate and still
-    count as its own. Too small and real somas are thrown away because the
-    centre of the stain and the centre of the nucleus are not the same
-    point; too large and the requirement stops filtering.
+    `dapi_rank` is how nuclear a candidate has to look to survive, as a
+    rank within the image: 0.8 means the nuclear stain under it must be
+    brighter than 80% of that image. Raising it filters harder and costs
+    recall; the sweep measures both.
     """
     cands = propose(sig, pixel_size_um, min_um, max_um, threshold)
-    nuc = nucleus_centres(dapi, pixel_size_um, min_nucleus_um2, dapi_pct)
     if explain is not None:
         explain['candidates'] = len(cands)
-        explain['nuclei'] = len(nuc)
-    if len(cands) == 0 or len(nuc) == 0:
+    if len(cands) == 0:
         if explain is not None:
             explain['kept'] = 0
         return np.empty((0, 2))
-    tol = nucleus_um / pixel_size_um
-    keep = []
-    for (r, c) in cands:
-        d = np.hypot(nuc[:, 0] - r, nuc[:, 1] - c)
-        if d.min() <= tol:
-            keep.append((r, c))
+    sup = dapi_support(dapi, cands, pixel_size_um, radius_um)
+    keep = cands[sup >= dapi_rank]
     if explain is not None:
         explain['kept'] = len(keep)
-    return np.array(keep, dtype=float) if keep else np.empty((0, 2))
+        explain['median_support'] = float(np.median(sup)) if len(sup) else 0.0
+    return keep if len(keep) else np.empty((0, 2))
 
 
 def propose_dapi(sig, dapi, pixel_size_um, min_area_um2, sig_scale=1.0,
@@ -595,15 +631,13 @@ def main():
                          'isolates the bright structures')
     ap.add_argument('--soma-um', type=float, default=8.8,
                     help='typical soma diameter, for the coverage disc')
-    ap.add_argument('--nucleus-um', type=float, default=4.0,
-                    help='for --method nucleus: how far a nucleus may sit '
-                         'from a candidate and still count as its own. '
-                         'tools/sweep_nucleus_filter.py measures what each '
-                         'distance costs and buys, in one pass')
-    ap.add_argument('--min-nucleus-um2', type=float, default=10.0,
-                    help='smallest blob in the nuclear channel to believe')
-    ap.add_argument('--dapi-pct', type=float, default=90.0,
-                    help='percentile cut on the nuclear channel')
+    ap.add_argument('--dapi-rank', type=float, default=0.80,
+                    help='for --method nucleus: how bright the nuclear '
+                         'stain under a candidate must be, as a rank within '
+                         'that image. tools/sweep_nucleus_filter.py measures '
+                         'what each setting costs and buys, in one pass')
+    ap.add_argument('--nucleus-radius-um', type=float, default=2.0,
+                    help='radius of the disc the nuclear stain is read in')
     ap.add_argument('--method', default='dog',
                     choices=('dog', 'dapi', 'blobness', 'coloc', 'nucleus'),
                     help="dog = difference-of-Gaussians on the stain alone. "
@@ -810,8 +844,8 @@ def main():
                 ex = {}
                 cands = propose_iba1_nucleus(
                     img, dap, a.pixel_size, a.min_soma_um, a.max_soma_um,
-                    a.threshold, a.nucleus_um, a.min_nucleus_um2,
-                    a.dapi_pct, explain=ex)
+                    a.threshold, a.dapi_rank, a.nucleus_radius_um,
+                    explain=ex)
                 cands = merge_near(cands, img, a.pixel_size, a.nms_um)
                 if a.explain and len(explained) < a.explain:
                     explained.append((base, len(pts), len(cands), ex))
