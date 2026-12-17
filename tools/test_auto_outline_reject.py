@@ -127,10 +127,13 @@ class Win(QWidget):
 print("\n3. a small outline and an edge outline are both deleted")
 w = Win(4)
 # soma 0 fine, soma 1 too small, soma 2 on the border, soma 3 fine
+# soma 2's outline is BIG and on the edge, so the border rule is the only
+# one it breaks. A small outline on the edge breaks both, and section 3b
+# pins which reason gets reported then.
 produced = {'a.tif': [
     (0, 0, square(100, 100, 10.0), True),
     (1, 1, square(200, 100, 4.0), True),
-    (2, 2, [(0, 300), (0, 320), (20, 320)], False),
+    (2, 2, square(0, 300, 20.0), False),
     (3, 3, square(300, 100, 12.0), False),
 ]}
 n = w._drop_bad_auto_outlines(produced, {'a.tif': (400, 400)}, {}, PX)
@@ -142,6 +145,21 @@ check("the edge one names the border",
       'soma_2' in why and 'border' in why['soma_2'], str(why))
 check("the good ones are untouched",
       'soma_0' not in why and 'soma_3' not in why, str(why))
+
+print("\n3b. small AND on the edge is reported as the edge")
+# A cell cut off by the frame is usually small because it is cut off, so
+# naming the area would name the symptom and hide the cause.
+wb = Win(1)
+wb._drop_bad_auto_outlines(
+    {'a.tif': [(0, 0, [(0, 300), (0, 320), (20, 320)], False)]},
+    {'a.tif': (400, 400)}, {}, PX)
+check("one rejection", len(wb.auto_outline_rejected) == 1)
+check("the border is the reason given",
+      'border' in wb.auto_outline_rejected[0]['reason'],
+      wb.auto_outline_rejected[0]['reason'])
+check("its area is still recorded",
+      wb.auto_outline_rejected[0]['area_um2'] < 5.0,
+      str(wb.auto_outline_rejected[0]['area_um2']))
 
 print("\n4. the separated outline is what gets judged")
 w2 = Win(2)
@@ -240,8 +258,11 @@ check("run time is readable",
 check("every row has three fields", all(len(r) == 3 for r in rows))
 empty = Rep()._pipeline_report_rows({})
 check("an empty run still reports", len(empty) >= 10, str(len(empty)))
-check("and claims no confidence it does not have",
-      not any('confidence' in b for _a, b, _c in empty), '')
+# "accepted on confidence" is a count and is always reported; what must not
+# appear is an AVERAGE of confidences that were never recorded.
+check("and claims no average it does not have",
+      not any(b.startswith('mean ') for _a, b, _c in empty),
+      str([b for _a, b, _c in empty if b.startswith('mean ')]))
 
 print("\n8. the one window shows a row per step")
 PW = app.PipelineProgress

@@ -79,6 +79,12 @@ class Pipeline(QWidget):
     _flatten_masks = CLS._flatten_masks
     _auto_pipeline_finish_dialog = CLS._auto_pipeline_finish_dialog
     _eta_note = CLS._eta_note
+    _finish_pipeline_window = CLS._finish_pipeline_window
+
+    def _show_pipeline_report(self, tally):
+        # The real one opens a table; here it only has to be reached.
+        self.calls.append('show:report')
+        self.report_tally = dict(tally or {})
 
     def __init__(self, somas_already=0, masks=None, auto_ok=3, review=2,
                  failed=0):
@@ -136,7 +142,7 @@ class Pipeline(QWidget):
         return (len(todo), self._auto_ok,
                 [(i, 0.5) for i in range(self._review)])
 
-    def _run_ml_mask_qa(self, gate, apply_decisions=True):
+    def _run_ml_mask_qa(self, gate, apply_decisions=True, progress=None):
         self.calls.append('run:size')
         return dict(scored=5, auto=3, review=self._review, none_proposed=0,
                     skipped=0, images=1, stopped=False)
@@ -200,12 +206,17 @@ def drive(pipe, finish=(False, True), box_press="Later"):
     QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
 
     def fake_dlg_exec(self):
-        # The only real dialog left is the finish question.
+        # The only real dialog left is the finish question. Its two
+        # checkboxes are set by name: setting both from one answer would
+        # hide the difference between "do not calculate" and "calculate
+        # without the detailed measurements".
         for rb in self.findChildren(QRadioButton):
             if 'Reject' in rb.text():
                 rb.setChecked(bool(finish[0]))
+        want_detail = finish[2] if len(finish) > 2 else True
         for cb in self.findChildren(QCheckBox):
-            cb.setChecked(bool(finish[1]))
+            cb.setChecked(bool(want_detail) if 'detailed' in cb.text()
+                          else bool(finish[1]))
         pipe.calls.append('ask:finish')
         return QDialog.Accepted
 

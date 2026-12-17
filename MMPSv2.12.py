@@ -16669,10 +16669,14 @@ if __name__ == '__main__':
                 pts = moved.get(qi, points)
                 area = _outline_area_um2(pts, px_here)
                 why = None
-                if area < AUTO_OUTLINE_MIN_AREA_UM2:
-                    why = 'outline only %.1f \u00b5m\u00b2' % area
-                elif _outline_touches_border(pts, shape):
+                # The border is asked FIRST, because a cell cut off by the
+                # edge is usually small on account of being cut off --
+                # reporting it as "only 2 um2" would name the symptom and
+                # hide the cause.
+                if _outline_touches_border(pts, shape):
                     why = 'outline touches the image border'
+                elif area < AUTO_OUTLINE_MIN_AREA_UM2:
+                    why = 'outline only %.1f \u00b5m\u00b2' % area
                 if why is None:
                     continue
                 ids = img_data.get('soma_ids') or []
