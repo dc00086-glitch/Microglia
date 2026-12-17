@@ -6763,12 +6763,6 @@ class MicrogliaAnalysisGUI(QMainWindow):
         self.batch_pick_somas_btn.clicked.connect(self.start_batch_soma_picking)
         self.batch_pick_somas_btn.setEnabled(False)
         batch_layout.addWidget(self.batch_pick_somas_btn)
-        # Marks cells automatically and then hands them to the same review
-        # screen, because it does not find every cell and never claims to.
-        self.batch_auto_somas_btn = QPushButton("Find Somas Automatically")
-        self.batch_auto_somas_btn.clicked.connect(self.start_auto_soma_picking)
-        self.batch_auto_somas_btn.setEnabled(False)
-        batch_layout.addWidget(self.batch_auto_somas_btn)
 
         # Outline Somas - single button, controls hidden until outlining starts
         self.batch_outline_btn = QPushButton("Outline Somas")
@@ -13461,7 +13455,6 @@ if __name__ == '__main__':
         self._refresh_process_button()
         if has_processed:
             self.batch_pick_somas_btn.setEnabled(True)
-            self.batch_auto_somas_btn.setEnabled(True)
         if has_somas:
             self.batch_outline_btn.setEnabled(True)
         if has_outlines:
@@ -15489,7 +15482,6 @@ if __name__ == '__main__':
         self.progress_status_label.setVisible(False)
         self.process_selected_btn.setEnabled(True)
         self.batch_pick_somas_btn.setEnabled(True)
-        self.batch_auto_somas_btn.setEnabled(True)
         self.log("=" * 50)
         self.log("✓ Background removal complete!")
         self.log("✓ Ready for batch soma picking")
@@ -15509,8 +15501,53 @@ if __name__ == '__main__':
 
 
 
+    def _soma_method_dialog(self):
+        """Manual or Automatic, in the shape the outline dialog uses.
+
+        Returns 'manual', 'auto', or None if cancelled.
+        """
+        from PyQt5.QtWidgets import QDialog, QVBoxLayout
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Soma Picking Method")
+        dialog.setModal(True)
+        layout = QVBoxLayout()
+
+        manual_btn = QPushButton("Manual")
+        manual_btn.setToolTip("Click each cell body yourself.")
+        manual_btn.clicked.connect(lambda: dialog.done(1))
+        layout.addWidget(manual_btn)
+
+        auto_btn = QPushButton("Automatic")
+        auto_btn.setToolTip("Mark the cells, then review what was marked.")
+        auto_btn.setStyleSheet("border: 2px solid #4CAF50; font-weight: bold;")
+        auto_btn.clicked.connect(lambda: dialog.done(2))
+        layout.addWidget(auto_btn)
+
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(lambda: dialog.done(0))
+        layout.addWidget(cancel_btn)
+
+        dialog.setLayout(layout)
+        dialog.setMinimumWidth(300)
+        got = dialog.exec_()
+        return {1: 'manual', 2: 'auto'}.get(got)
+
     def start_batch_soma_picking(self):
         try:
+            # Two-pass colocalization picking asks which channels a cell shows
+            # signal in, and the marks carry that answer. Nothing automatic
+            # knows it, so that mode stays by hand rather than filling the
+            # group of every cell with a guess.
+            if self.colocalization_mode:
+                self._start_batch_soma_picking_impl()
+                return
+            how = self._soma_method_dialog()
+            if how is None:
+                return
+            if how == 'auto':
+                self._auto_soma_picking_impl()
+                return
             self._start_batch_soma_picking_impl()
         except Exception as e:
             import traceback
@@ -16205,6 +16242,7 @@ if __name__ == '__main__':
         # one soma at a time and cannot do this itself.
         produced = {}
         shapes = {}
+        started = time.time()
         for n, (qi, (img_name, soma_idx)) in enumerate(todo):
             if progress is not None and progress.wasCanceled():
                 break
@@ -16216,7 +16254,9 @@ if __name__ == '__main__':
                 continue
             soma_id = img_data['soma_ids'][soma_idx]
             if progress is not None:
-                progress.setLabelText(f"{soma_id}  ({n + 1}/{len(todo)})")
+                progress.setLabelText(
+                    f"{soma_id}  ({n + 1}/{len(todo)})"
+                    + self._eta_note(started, n, len(todo)))
             outline_img = self._get_image_for_ml(img_data, ml)
             ml_extra = self._get_ml_extra_channels(img_data, ml)
             if outline_img is None or ml_extra is None:
@@ -16804,9 +16844,13 @@ if __name__ == '__main__':
         total_somas = sum(len(v) for v in by_image.values())
         completed = 0
 
-        for img_name, soma_list in by_image.items():
+        _started = time.time()
+        _n_imgs = len(by_image)
+        for _i, (img_name, soma_list) in enumerate(by_image.items()):
             img_data = self.images[img_name]
-            self.progress_status_label.setText(f"DAPI outlining: {img_name}")
+            self.progress_status_label.setText(
+                f"DAPI outlining: {img_name}"
+                + self._eta_note(_started, _i, _n_imgs).replace("\n", "  "))
             QApplication.processEvents()
 
             # Load color image for channel extraction
@@ -17798,6 +17842,24 @@ if __name__ == '__main__':
             out.append(src[:, :, i].astype(np.float64))
         return out
 
+    def _eta_note(self, started, done, total):
+        """ ' — 2:10 elapsed, about 5:30 left', or nothing worth saying yet.
+
+        Every automatic pass in MMPS reports progress the same way, so the
+        arithmetic lives here rather than in each of them. Before the first
+        unit finishes there is no rate to extrapolate from and the note is
+        just the elapsed time.
+        """
+        try:
+            elapsed = max(float(time.time()) - float(started), 0.0)
+        except (TypeError, ValueError):
+            return ""
+        out = "\n%s elapsed" % _format_duration(elapsed)
+        if done and total and done < total and elapsed > 0:
+            left = (elapsed / float(done)) * (float(total) - done)
+            out += ", about %s left" % _format_duration(left)
+        return out
+
     def _auto_soma_cut_dialog(self, n_images):
         """Ask how thoroughly to mark, shaped like the other automatic gates.
 
@@ -17955,11 +18017,17 @@ if __name__ == '__main__':
         prog.setMinimumDuration(0)
         total = 0
         done = 0
+        started = time.time()
         for i, name in enumerate(queue):
             if prog.wasCanceled():
                 break
             prog.setValue(i)
-            prog.setLabelText("Finding somas in %s…" % name)
+            # Time per image is the only thing worth estimating from: the
+            # model is asked once per candidate and the candidate count per
+            # image is steady. Nothing is claimed before the first image has
+            # finished, since one image's share of nothing is not an estimate.
+            prog.setLabelText("Finding somas in %s…%s"
+                              % (name, self._eta_note(started, i, len(queue))))
             QApplication.processEvents()
             img_data = self.images[name]
             pixel_size = self._get_pixel_size(name)
@@ -17998,7 +18066,9 @@ if __name__ == '__main__':
             % (total, "" if total == 1 else "s", done,
                "" if done == 1 else "s"))
         # Hand straight to the review screen, so what was marked is seen.
-        self.start_batch_soma_picking()
+        # The impl, not the button slot: that would ask Manual or Automatic
+        # again and loop.
+        self._start_batch_soma_picking_impl()
 
     def _get_image_for_ml(self, img_data, ml):
         """Give the model the same kind of image it was trained on.
@@ -18597,6 +18667,7 @@ if __name__ == '__main__':
         done, failed = 0, []
         needs_review = []          # (img_name, soma_idx, confidence)
         auto_ok = 0
+        _started = time.time()
         for n, (qi, (img_name, soma_idx)) in enumerate(pending):
             if progress.wasCanceled():
                 break
@@ -18606,7 +18677,8 @@ if __name__ == '__main__':
             if img_data is None:
                 continue
             soma_id = img_data['soma_ids'][soma_idx]
-            progress.setLabelText(f"{soma_id}  ({n + 1}/{len(pending)})")
+            progress.setLabelText(f"{soma_id}  ({n + 1}/{len(pending)})"
+                                  + self._eta_note(_started, n, len(pending)))
             outline_img = self._get_image_for_outlining(img_data)
             if outline_img is None:
                 failed.append(soma_id)
@@ -19240,6 +19312,7 @@ if __name__ == '__main__':
             total_outlines = sum(len(data['soma_outlines']) for data in self.images.values()
                                  if data['selected'] and data['soma_outlines'])
             current_count = 0
+            _mask_started = time.time()
             # Auto-rejections are collected here and reported once at the end
             # rather than interrupting the run with a popup per image.
             self._border_rejected_report = []
@@ -19407,7 +19480,12 @@ if __name__ == '__main__':
                         img_data['masks'].extend(masks)
                         current_count += 1
                         self.progress_bar.setValue(int((current_count / total_outlines) * 100))
-                        self.progress_status_label.setText(f"Generating masks: {current_count}/{total_outlines}")
+                        self.progress_status_label.setText(
+                            f"Generating masks: "
+                            f"{current_count}/{total_outlines}"
+                            + self._eta_note(_mask_started, current_count,
+                                             total_outlines).replace(
+                                                 "\n", "  "))
                         QApplication.processEvents()
 
                     # Mark checklists after all somas done
@@ -20630,6 +20708,7 @@ if __name__ == '__main__':
         prog.setMinimumDuration(0)
         prog.setValue(0)
 
+        _qa_started = time.time()
         stats = dict(scored=0, auto=0, review=0, none_proposed=0,
                      skipped=0, images=0, stopped=False)
         self._mq_proposals = getattr(self, '_mq_proposals', {})
@@ -20669,7 +20748,9 @@ if __name__ == '__main__':
                 done += 1
                 if done % 5 == 0:
                     prog.setValue(min(done, total_somas))
-                    prog.setLabelText(f"Sizing cells…  {done}/{total_somas}")
+                    prog.setLabelText(f"Sizing cells…  {done}/{total_somas}"
+                                      + self._eta_note(_qa_started, done,
+                                                       total_somas))
                     QApplication.processEvents()
 
                 # Masks already decided by a rule stay decided: a duplicate is

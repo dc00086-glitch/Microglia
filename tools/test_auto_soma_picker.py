@@ -257,19 +257,97 @@ vals = [v for (v, _l) in app.SOMA_AUTO_STOPS]
 check("loosest first", vals == sorted(vals), str(vals))
 check("the default is one of them", app.SOMA_AUTO_DEFAULT in vals)
 
-print("\n10. the button is there and wired to the picker")
+print("\n10. it is a choice under Pick Somas, not a button of its own")
 src = open(os.path.join(ROOT, "MMPSv2.12.py"), encoding='utf-8').read()
-check("a button exists", 'batch_auto_somas_btn = QPushButton(' in src)
-check("it calls the picker",
-      'self.batch_auto_somas_btn.clicked.connect('
-      'self.start_auto_soma_picking)' in src)
-check("it is enabled once images are processed",
-      src.count('self.batch_auto_somas_btn.setEnabled(True)') >= 2,
-      "%d sites" % src.count('self.batch_auto_somas_btn.setEnabled(True)'))
+check("no separate button is left behind",
+      'batch_auto_somas_btn' not in src)
+check("Pick Somas asks which way first",
+      'how = self._soma_method_dialog()' in src)
+check("Automatic routes to the picker",
+      "if how == 'auto':" in src and 'self._auto_soma_picking_impl()' in src)
+check("colocalization stays manual",
+      'if self.colocalization_mode:' in src.split(
+          'def start_batch_soma_picking')[1].split('def ')[0])
+check("the picker hands back without asking again",
+      'self._start_batch_soma_picking_impl()' in src.split(
+          '# Hand straight to the review screen')[1][:300])
 check("marks fill all three parallel lists",
       ("img_data['somas'].append" in src and
        "img_data['soma_ids'].append" in src and
        "img_data['soma_groups'].append" in src))
+
+print("\n11. the method dialog offers manual first, then automatic")
+CLS2 = None
+for _n in dir(app):
+    o = getattr(app, _n)
+    if isinstance(o, type) and hasattr(o, '_soma_method_dialog'):
+        CLS2 = o
+        break
+check("the dialog is a method on the window", CLS2 is not None)
+
+
+class MethodStub(QWidget):
+    _soma_method_dialog = CLS2._soma_method_dialog
+
+
+def open_method(press):
+    st = MethodStub()
+    cap = {}
+    real = QDialog.exec_
+
+    def fake(self):
+        cap['buttons'] = [b.text() for b in self.findChildren(QPushButton)]
+        for b in self.findChildren(QPushButton):
+            if b.text() == press:
+                b.click()
+                break
+        else:
+            self.done(0)
+        return self.result()
+
+    QDialog.exec_ = fake
+    try:
+        return st._soma_method_dialog(), cap
+    finally:
+        QDialog.exec_ = real
+
+
+got, cap = open_method("Manual")
+check("Manual comes first",
+      (cap.get('buttons') or [None])[0] == 'Manual',
+      str(cap.get('buttons')))
+check("Manual returns manual", got == 'manual', str(got))
+got, cap = open_method("Automatic")
+check("Automatic is offered", 'Automatic' in (cap.get('buttons') or []))
+check("Automatic returns auto", got == 'auto', str(got))
+got, _c = open_method("Cancel")
+check("Cancel picks nothing", got is None, str(got))
+
+print("\n12. every automatic pass says how long is left")
+check("one helper does the arithmetic", 'def _eta_note(' in src)
+for where in ("Finding somas in %s", "Sizing cells", "Generating masks: ",
+              "DAPI outlining: "):
+    seg = src.split(where)
+    check("ETA on %r" % where.strip(),
+          len(seg) > 1 and '_eta_note(' in seg[1][:400], '')
+
+
+class ClockStub(QWidget):
+    _eta_note = CLS._eta_note
+
+
+_c = ClockStub()
+import time as _t                                             # noqa: E402
+check("nothing claimed before the first unit finishes",
+      'left' not in _c._eta_note(_t.time(), 0, 10))
+check("elapsed always shown",
+      'elapsed' in _c._eta_note(_t.time() - 65, 0, 10))
+_note = _c._eta_note(_t.time() - 60, 2, 10)
+check("remaining is extrapolated from the rate",
+      'about 4:00 left' in _note, _note.replace("\n", " "))
+check("nothing claimed once it is done",
+      'left' not in _c._eta_note(_t.time() - 60, 10, 10))
+check("a nonsense clock says nothing", _c._eta_note(None, 1, 2) == '')
 
 print()
 if fails:
