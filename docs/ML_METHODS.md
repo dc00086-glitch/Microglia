@@ -466,7 +466,7 @@ The bar is the DoG baseline: 92.3% recall at 11.0 candidates per pick.
 
 ---
 
-## 9c. The stain proposes, the nucleus confirms — measured, does not work
+## 9c. The stain proposes, the nucleus confirms — works, after four wrong measurements
 
 A better framing than 9a and 9b, and still a negative. Worth writing down
 because the framing is right and the reason it fails is a fact about
@@ -522,11 +522,26 @@ On raw images from the same study the same score spreads 0.37 to 0.87.
 Processing suppresses the background, so anything moderately bright
 already sits above 93% of the pixels.
 
-Two ways forward, both now measurable in one run: score the raw images
-instead, or use a score with room in it -- the fraction of the disc that
-is above the image's own nuclear level, which is near 1 for a soma whose
-nucleus fills it and near 0 for a process crossing with a nucleus merely
-nearby, and is squeezed against neither end.
+**The score with room in it works.** Fraction of the disc above the
+image's own nuclear level, same 30 images, same 197 picks:
+
+| score | picks median | others median | separation | at a cut halving the rest |
+|---|---|---|---|---|
+| rank of disc mean | 0.986 | 0.954 | 0.032 | keeps **91%** of cells |
+| fraction nuclear | 0.994 | 0.740 | **0.254** | keeps **95%** of cells |
+
+Eight times the separation, and the quartiles have room on both sides:
+picks run 0.944 to 1.000 across their interquartile range, the rest 0.540
+to 0.896. A cut near 0.74 keeps 95% of the cells and removes half the
+candidates, which on a 94.4% baseline is about 90% recall at 3.9
+candidates per cell instead of 7.8.
+
+So the idea is sound and it was the measurement that kept failing:
+first a nucleus segmenter that found a fraction of the nuclei, then a
+density claim made without opening an image, then a control using random
+points instead of the candidates actually rejected, then a score with no
+dynamic range left on processed images. Four wrong answers, each
+confidently reported, before the right comparison was made.
 
 What follows was the earlier reasoning, kept because it shows how the
 wrong control produced a confident wrong answer.

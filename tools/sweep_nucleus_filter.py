@@ -62,7 +62,13 @@ def main():
     ap.add_argument('--soma-um', type=float, default=8.8)
     ap.add_argument('--nucleus-radius-um', type=float, default=2.0,
                     help='radius of the disc the nuclear stain is read in')
-    ap.add_argument('--ranks', default='0,0.5,0.6,0.7,0.8,0.9,0.95',
+    ap.add_argument('--score', default='fraction',
+                    choices=('fraction', 'rank'),
+                    help="which score the table sweeps. fraction = how much "
+                         "of the disc is nuclear, which separates these "
+                         "cells eight times better than the rank of the "
+                         "disc mean and is the default for that reason")
+    ap.add_argument('--ranks', default='0,0.3,0.5,0.6,0.7,0.8,0.9,0.95',
                     help='how nuclear a candidate must look, as a rank '
                          'within its own image. 0 means no requirement at '
                          'all, which is the baseline every other row is '
@@ -141,11 +147,12 @@ def main():
                         miss_scores.append(sup[j])
                         miss_frac.append(frac[j])
 
+            score = frac if a.score == 'fraction' else sup
             for d in dists:
                 if d <= 0:
                     sub = raw
                 else:
-                    sub = raw[sup >= d] if len(raw) else raw
+                    sub = raw[score >= d] if len(raw) else raw
                     if len(sub) == 0:
                         sub = np.empty((0, 2))
                 kept[d] += len(sub)
@@ -172,7 +179,8 @@ def main():
     print("%d images, %d picks" % (images, total_picks))
     print()
     print("%10s %9s %12s %10s %12s"
-          % ('dapi rank', 'recall', 'cands/pick', 'cands', 'vs baseline'))
+          % (('nuclear' if a.score == 'fraction' else 'dapi rank'),
+             'recall', 'cands/pick', 'cands', 'vs baseline'))
     base_recall = found[0.0] / total_picks
     base_cands = kept[0.0]
     for d in dists:
@@ -215,21 +223,21 @@ def main():
                   % ('', cut, 100 * (h >= cut).mean(),
                      100 * (m >= cut).mean()))
 
-        h = np.asarray(hit_scores)
-        m = np.asarray(miss_scores)
-        sep = np.median(h) - np.median(m)
+        hs = np.asarray(hit_frac if a.score == 'fraction' else hit_scores)
+        ms = np.asarray(miss_frac if a.score == 'fraction' else miss_scores)
+        sep = np.median(hs) - np.median(ms)
         print()
         if sep <= 0.02:
             print("The two are on top of each other: a candidate on one of")
             print("your cells looks no more nuclear than one that is not, so")
-            print("no cut on this score can separate them and the flat recall")
-            print("curve above is the honest answer.")
+            print("no cut on this score can separate them.")
         else:
-            print("Your cells do score higher, by %.3f at the median. The"
+            print("The table above sweeps the %s score, which separates your"
+                  % a.score)
+            print("cells from the rest by %.3f at the median. Read down it"
                   % sep)
-            print("curve above being flat then means the SCORE separates but")
-            print("the CUT is in the wrong place, or the disc is the wrong")
-            print("size -- which is a tuning problem, not a dead end.")
+            print("for the row where recall is still acceptable and the")
+            print("candidate count has dropped as far as it will go.")
 
     print()
     print("A row that holds recall while cutting candidates is the nuclear")
