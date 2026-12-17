@@ -532,9 +532,31 @@ image's own nuclear level, same 30 images, same 197 picks:
 
 Eight times the separation, and the quartiles have room on both sides:
 picks run 0.944 to 1.000 across their interquartile range, the rest 0.540
-to 0.896. A cut near 0.74 keeps 95% of the cells and removes half the
-candidates, which on a 94.4% baseline is about 90% recall at 3.9
-candidates per cell instead of 7.8.
+to 0.896.
+
+**The operating curve**, 30 images, 197 picks:
+
+| nuclear fraction | recall | candidates per pick | |
+|---|---|---|---|
+| none | 94.4% | 7.8 | baseline |
+| 0.30 | 94.4% | 7.6 | free, and almost nothing removed |
+| **0.50** | **93.9%** | **6.5** | −0.5% recall, 18% fewer |
+| **0.60** | **92.4%** | **5.6** | −2.0% recall, 28% fewer |
+| 0.70 | 90.4% | 4.8 | −4.1% recall, 39% fewer |
+| 0.80 | 86.8% | 3.8 | −7.6% recall, 51% fewer |
+| 0.90 | 81.2% | 2.6 | −13.2% recall |
+
+**Use 0.50 to 0.60.** At 0.50 the filter is close to free: half a point of
+recall for a fifth of the candidates. At 0.60 it costs two points for a
+quarter. Past 0.70 the recall falls faster than the candidate count, and
+a microglia dropped here is dropped silently.
+
+**What this is and is not.** It is a cheap first-stage prune that takes
+7.8 candidates per cell to about 5.6 for two points of recall. It is not
+automation: something still has to choose one cell out of five or six,
+and nothing here classifies cell identity. Its real value is as a
+FEATURE -- the nuclear fraction separates by 0.254 on its own, which is a
+strong single input to the classifier that does the choosing.
 
 So the idea is sound and it was the measurement that kept failing:
 first a nucleus segmenter that found a fraction of the nuclei, then a
