@@ -505,6 +505,32 @@ worthwhile, 0.95, costs 7.1% of cells — and a cell lost this way is lost
 silently, since no downstream number reveals a microglia that never
 entered the study.
 
+**The conclusion was wrong, and the measurement that showed it is this:**
+
+| | n | p25 | median | p75 | >= 0.9 |
+|---|---|---|---|---|---|
+| landed on a pick | 214 | 0.975 | 0.986 | 0.992 | **100%** |
+| did not | 1331 | 0.931 | 0.954 | 0.974 | 90% |
+
+Every one of the picked cells scores above 0.9, and so do nine in ten of
+the rest. The score DOES separate -- 0.986 against 0.954 -- but both
+groups are pressed into the range 0.93 to 1.00, so almost all of the
+scale is wasted and no cut placed on it can do much.
+
+That saturation is a property of the PROCESSED images, not of the score.
+On raw images from the same study the same score spreads 0.37 to 0.87.
+Processing suppresses the background, so anything moderately bright
+already sits above 93% of the pixels.
+
+Two ways forward, both now measurable in one run: score the raw images
+instead, or use a score with room in it -- the fraction of the disc that
+is above the image's own nuclear level, which is near 1 for a soma whose
+nucleus fills it and near 0 for a process crossing with a nucleus merely
+nearby, and is squeezed against neither end.
+
+What follows was the earlier reasoning, kept because it shows how the
+wrong control produced a confident wrong answer.
+
 **Hold that conclusion.** It rests on a control that was wrong. Recall
 against candidate count conflates two different questions, and the claim
 about nucleus density above was made without opening an image. Opening

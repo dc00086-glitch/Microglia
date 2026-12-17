@@ -480,6 +480,44 @@ def dapi_support(dapi, cands, pixel_size_um, radius_um=2.0):
     return out
 
 
+def dapi_fraction(dapi, cands, pixel_size_um, radius_um=2.0, pct=90.0):
+    """How much of the disc is actually nuclear, in [0, 1].
+
+    The rank of the disc MEAN has no dynamic range left on a processed
+    image: the background has been suppressed, so anything moderately
+    bright already sits above 93% of the pixels and every candidate
+    scores between 0.93 and 1.00. Measured on one study: picks at a
+    median 0.986, everything else at 0.954, both groups pressed against
+    the ceiling.
+
+    This asks a different question with room to answer it -- what share of
+    the disc is above the image's own nuclear level. A soma whose nucleus
+    fills it scores near 1; a process crossing with a nucleus merely
+    nearby scores near 0, and nothing is squeezed against either end.
+    """
+    d = np.asarray(dapi, dtype=np.float64)
+    out = np.zeros(len(cands), dtype=float)
+    if len(cands) == 0 or d.size == 0:
+        return out
+    thr = float(np.percentile(d, pct))
+    r = max(int(round(radius_um / pixel_size_um)), 1)
+    h, w = d.shape
+    yy, xx = np.ogrid[-r:r + 1, -r:r + 1]
+    disc = (yy * yy + xx * xx) <= r * r
+    for i, (cy, cx) in enumerate(cands):
+        y0, y1 = int(round(cy)) - r, int(round(cy)) + r + 1
+        x0, x1 = int(round(cx)) - r, int(round(cx)) + r + 1
+        ay0, ax0 = max(y0, 0), max(x0, 0)
+        ay1, ax1 = min(y1, h), min(x1, w)
+        if ay1 <= ay0 or ax1 <= ax0:
+            continue
+        sub = d[ay0:ay1, ax0:ax1]
+        m = disc[ay0 - y0:ay1 - y0, ax0 - x0:ax1 - x0]
+        if m.any():
+            out[i] = float((sub[m] > thr).mean())
+    return out
+
+
 def propose_iba1_nucleus(sig, dapi, pixel_size_um, min_um, max_um, threshold,
                          dapi_rank=0.80, radius_um=2.0, explain=None,
                          **_ignored):

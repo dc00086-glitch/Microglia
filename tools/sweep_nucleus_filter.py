@@ -91,6 +91,8 @@ def main():
     # the two and can look flat while the signal is really there.
     hit_scores = []
     miss_scores = []
+    hit_frac = []
+    miss_frac = []
 
     tps = [t.strip() for t in a.timepoints.split(',') if t.strip()]
     for tp in tps:
@@ -121,6 +123,8 @@ def main():
                             a.max_soma_um, a.threshold)
             raw = C.merge_near(raw, sig, a.pixel_size, a.nms_um)
             sup = C.dapi_support(dap, raw, a.pixel_size, a.nucleus_radius_um)
+            frac = C.dapi_fraction(dap, raw, a.pixel_size,
+                                   a.nucleus_radius_um)
 
             images += 1
             total_picks += len(pts)
@@ -130,7 +134,12 @@ def main():
                 for j, (cr, cc) in enumerate(raw):
                     on_pick = any(np.hypot(cr - r, cc - c) <= tol_px
                                   for (r, c) in pts)
-                    (hit_scores if on_pick else miss_scores).append(sup[j])
+                    if on_pick:
+                        hit_scores.append(sup[j])
+                        hit_frac.append(frac[j])
+                    else:
+                        miss_scores.append(sup[j])
+                        miss_frac.append(frac[j])
 
             for d in dists:
                 if d <= 0:
@@ -180,19 +189,34 @@ def main():
               % (('none' if d == 0 else '%.2f' % d),
                  100 * rec, per, kept[d], note))
     if hit_scores and miss_scores:
+        for label, hv, mv in (("rank of the disc mean",
+                               hit_scores, miss_scores),
+                              ("fraction of the disc that is nuclear",
+                               hit_frac, miss_frac)):
+            h = np.asarray(hv)
+            m = np.asarray(mv)
+            print()
+            print("%s, split by whether the candidate is one of your cells"
+                  % label)
+            print("%-28s %7s %8s %8s %8s %10s"
+                  % ('', 'n', 'p25', 'median', 'p75', 'separation'))
+            print("%-28s %7d %8.3f %8.3f %8.3f"
+                  % ('landed on a pick', len(h), np.percentile(h, 25),
+                     np.median(h), np.percentile(h, 75)))
+            print("%-28s %7d %8.3f %8.3f %8.3f %10.3f"
+                  % ('did not', len(m), np.percentile(m, 25),
+                     np.median(m), np.percentile(m, 75),
+                     np.median(h) - np.median(m)))
+            # How much of each group a cut at the other's median removes:
+            # the number that says whether a usable cut exists at all.
+            cut = float(np.median(m))
+            print("%-28s a cut at %.3f keeps %.0f%% of your cells and "
+                  "%.0f%% of the rest"
+                  % ('', cut, 100 * (h >= cut).mean(),
+                     100 * (m >= cut).mean()))
+
         h = np.asarray(hit_scores)
         m = np.asarray(miss_scores)
-        print()
-        print("Nuclear score, split by whether the candidate is one of your "
-              "cells")
-        print("%-28s %7s %8s %8s %8s %8s"
-              % ('', 'n', 'p25', 'median', 'p75', '>=0.9'))
-        print("%-28s %7d %8.3f %8.3f %8.3f %7.0f%%"
-              % ('landed on a pick', len(h), np.percentile(h, 25),
-                 np.median(h), np.percentile(h, 75), 100 * (h >= 0.9).mean()))
-        print("%-28s %7d %8.3f %8.3f %8.3f %7.0f%%"
-              % ('did not', len(m), np.percentile(m, 25),
-                 np.median(m), np.percentile(m, 75), 100 * (m >= 0.9).mean()))
         sep = np.median(h) - np.median(m)
         print()
         if sep <= 0.02:
