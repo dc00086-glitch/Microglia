@@ -82,6 +82,10 @@ def main():
     ap.add_argument('--soma-um', type=float, default=8.8)
     ap.add_argument('--limit', type=int, default=10,
                     help='images to measure; the model is slow per candidate')
+    ap.add_argument('--cuts', default='0,0.4,0.5,0.6,0.7,0.75,0.8,0.85',
+                    help='confidence cuts to report recall and candidates '
+                         'per pick for. 0 is the baseline every other row '
+                         'is read against')
     a = ap.parse_args()
 
     path = a.model if os.path.isabs(a.model) else os.path.join(ROOT, a.model)
@@ -103,6 +107,15 @@ def main():
     hit_conf, miss_conf = [], []
     hit_none, miss_none = 0, 0
     images = 0
+    cuts = sorted(set([0.0] + [float(x) for x in a.cuts.split(',')
+                               if x.strip() != '']))
+    # Recall is per PICK, not per candidate: a cell counts as found if ANY
+    # surviving candidate still lands on it. Counting candidates instead
+    # would reward a cut that keeps three candidates on one cell and none
+    # on another.
+    found = {c: 0 for c in cuts}
+    kept = {c: 0 for c in cuts}
+    total_picks = 0
 
     for tp in tps:
         base = os.path.join(a.root, tp) if tp != '.' else a.root
@@ -139,13 +152,14 @@ def main():
                 C.propose(sig, a.pixel_size, a.min_soma_um, a.max_soma_um,
                           a.threshold), sig, a.pixel_size, a.nms_um)
             images += 1
+            total_picks += len(pts)
+            scored = []
             for (cr, cc) in raw:
                 on_pick = any(np.hypot(cr - r, cc - c) <= tol_px
                               for (r, c) in pts)
                 try:
-                    _pointsconf = ml.outline(sig, (cr, cc), a.pixel_size,
-                                             extras)
-                    points, conf = _pointsconf
+                    points, conf = ml.outline(sig, (cr, cc), a.pixel_size,
+                                              extras)
                 except Exception:
                     points, conf = None, None
                 if points is None or conf is None:
@@ -155,6 +169,15 @@ def main():
                         miss_none += 1
                     continue
                 (hit_conf if on_pick else miss_conf).append(float(conf))
+                scored.append((cr, cc, float(conf)))
+
+            for c in cuts:
+                surv = [(r, cc2) for (r, cc2, v) in scored if v >= c]
+                kept[c] += len(surv)
+                for (pr, pc) in pts:
+                    if any(np.hypot(sr - pr, sc - pc) <= tol_px
+                           for (sr, sc) in surv):
+                        found[c] += 1
             print("  %d images, %d scored" % (images,
                                               len(hit_conf) + len(miss_conf)))
 
@@ -170,8 +193,28 @@ def main():
         sys.exit(1)
 
     print()
-    print("%d images" % images)
+    print("%d images, %d picks" % (images, total_picks))
     print()
+    if total_picks:
+        print("%10s %9s %12s %10s %12s"
+              % ('confidence', 'recall', 'cands/pick', 'cands',
+                 'vs baseline'))
+        base_r = found[0.0] / total_picks
+        base_k = kept[0.0]
+        for c in cuts:
+            rec = found[c] / total_picks
+            per = kept[c] / total_picks
+            if c == 0.0:
+                note = 'baseline, no judge'
+            else:
+                cut_pct = 1.0 - (kept[c] / base_k if base_k else 1.0)
+                note = ('%+.1f%% recall, %.0f%% fewer candidates'
+                        % (-100 * (base_r - rec), 100 * cut_pct))
+            print("%10s %9.1f%% %12.1f %10d  %s"
+                  % (('none' if c == 0 else '%.2f' % c),
+                     100 * rec, per, kept[c], note))
+        print()
+
     print("%-28s %7s %9s %8s %8s %8s"
           % ('', 'n', 'no outline', 'p25', 'median', 'p75'))
     for label, conf, none_n, tot in (

@@ -594,6 +594,46 @@ which 186 match a real pick, labelled for free by work already done.
 
 ---
 
+## 9d. The judge was already trained
+
+The detector proposes about eight candidates per cell and something has
+to choose between them. The obvious move is to train a judge, and the
+labels for one exist already. It turned out not to be necessary.
+
+The soma OUTLINE model returns a confidence for every soma it is pointed
+at. It was built to measure how sharply an outline is defined -- the
+overlap between the mask at a loose cut and at a strict one -- which is
+not the same question as "is this a cell". Nobody had checked whether it
+answers the second one anyway.
+
+**It does.** 10 raw images, 83 candidates on picked cells and 501 not:
+
+| | n | no outline | p25 | median | p75 |
+|---|---|---|---|---|---|
+| landed on a pick | 83 | 0% | **0.840** | 0.870 | 0.896 |
+| did not | 501 | 3% | 0.364 | 0.618 | **0.758** |
+
+The interquartile ranges do not overlap: the cells start at 0.840 and
+everything else has ended by 0.758. A cut at 0.618 keeps **100%** of the
+cells and removes half the rest.
+
+For comparison the nuclear fraction, measured the same way, separates by
+0.254 and keeps 95% of cells at the same 50% cut. The judge is better,
+and it needed no training, no new data and no new file.
+
+**Why it works when the nuclear fraction only half works.** A bright
+patch of stain with no cell under it has nothing to outline: the
+probability map is diffuse, so the loose and strict masks disagree and
+the confidence falls. The quantity was designed for a different purpose
+and happens to be a cell detector, which is worth remembering before
+building anything new.
+
+**Use the raw images.** The model's own metadata says `trained_on: raw`;
+on processed images the background subtraction darkens the diffuse edge
+of a soma and the model reads it as background.
+
+---
+
 ## 10. Inference in MMPS
 
 1. Load the model; it records its own channel, extra channels, scales, cut,
