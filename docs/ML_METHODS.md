@@ -505,8 +505,14 @@ worthwhile, 0.95, costs 7.1% of cells — and a cell lost this way is lost
 silently, since no downstream number reveals a microglia that never
 entered the study.
 
-**Do not tune this further.** The curve is flat and then falls off a
-cliff; there is no setting in between that was missed.
+**Hold that conclusion.** It rests on a control that was wrong. Recall
+against candidate count conflates two different questions, and the claim
+about nucleus density above was made without opening an image. Opening
+one shows discrete, well separated nuclei with real black space between
+them -- not the carpet claimed here. The comparison that decides this is
+the nuclear score of candidates that landed on a picked cell against the
+score of candidates that did not, split apart, and that had not been
+measured when this section was written. The sweep now reports it.
 
 **The first run of this said the requirement cost 62% of recall**, which
 would have condemned the idea for the wrong reason. That was a nucleus

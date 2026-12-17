@@ -85,6 +85,12 @@ def main():
     kept = {d: 0 for d in dists}
     total_picks = 0
     images = 0
+    # The comparison that actually decides this: the nuclear score of
+    # candidates that landed on a cell you picked, against the score of
+    # candidates you did not pick. Recall against candidate count conflates
+    # the two and can look flat while the signal is really there.
+    hit_scores = []
+    miss_scores = []
 
     tps = [t.strip() for t in a.timepoints.split(',') if t.strip()]
     for tp in tps:
@@ -118,6 +124,13 @@ def main():
 
             images += 1
             total_picks += len(pts)
+
+            # Split the candidates by whether each one landed on a pick.
+            if len(raw):
+                for j, (cr, cc) in enumerate(raw):
+                    on_pick = any(np.hypot(cr - r, cc - c) <= tol_px
+                                  for (r, c) in pts)
+                    (hit_scores if on_pick else miss_scores).append(sup[j])
 
             for d in dists:
                 if d <= 0:
@@ -166,6 +179,34 @@ def main():
         print("%9s %9.1f%% %12.1f %10d  %s"
               % (('none' if d == 0 else '%.2f' % d),
                  100 * rec, per, kept[d], note))
+    if hit_scores and miss_scores:
+        h = np.asarray(hit_scores)
+        m = np.asarray(miss_scores)
+        print()
+        print("Nuclear score, split by whether the candidate is one of your "
+              "cells")
+        print("%-28s %7s %8s %8s %8s %8s"
+              % ('', 'n', 'p25', 'median', 'p75', '>=0.9'))
+        print("%-28s %7d %8.3f %8.3f %8.3f %7.0f%%"
+              % ('landed on a pick', len(h), np.percentile(h, 25),
+                 np.median(h), np.percentile(h, 75), 100 * (h >= 0.9).mean()))
+        print("%-28s %7d %8.3f %8.3f %8.3f %7.0f%%"
+              % ('did not', len(m), np.percentile(m, 25),
+                 np.median(m), np.percentile(m, 75), 100 * (m >= 0.9).mean()))
+        sep = np.median(h) - np.median(m)
+        print()
+        if sep <= 0.02:
+            print("The two are on top of each other: a candidate on one of")
+            print("your cells looks no more nuclear than one that is not, so")
+            print("no cut on this score can separate them and the flat recall")
+            print("curve above is the honest answer.")
+        else:
+            print("Your cells do score higher, by %.3f at the median. The"
+                  % sep)
+            print("curve above being flat then means the SCORE separates but")
+            print("the CUT is in the wrong place, or the disc is the wrong")
+            print("size -- which is a tuning problem, not a dead end.")
+
     print()
     print("A row that holds recall while cutting candidates is the nuclear")
     print("requirement earning its place. A row that loses recall is it")
