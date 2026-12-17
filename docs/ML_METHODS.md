@@ -466,6 +466,65 @@ The bar is the DoG baseline: 92.3% recall at 11.0 candidates per pick.
 
 ---
 
+## 9c. The stain proposes, the nucleus confirms — measured, does not work
+
+A better framing than 9a and 9b, and still a negative. Worth writing down
+because the framing is right and the reason it fails is a fact about
+cortex rather than about the method.
+
+**The idea.** Difference-of-Gaussians on the cell stain is the best
+proposer measured here: **94.4% of real picks at 7.8 candidates each**,
+over 30 images and 197 picks. Its false alarms are mostly process
+crossings and bright patches of stain. Those have no nucleus under them;
+a microglia does. So let the stain say where to look and the nuclear
+channel say what is a cell — the reverse of 9a, which asked the nuclear
+channel to find microglia among every nucleus in a section and reached
+29%.
+
+**The measurement.** For each candidate, the mean nuclear stain in a 2 µm
+disc, expressed as a rank within that image's own distribution. A rank
+rather than a raw value so one cut means the same thing on every section;
+verified by scoring a scene seven times brighter and getting identical
+numbers.
+
+| nuclear rank | recall | candidates/pick | vs baseline |
+|---|---|---|---|
+| none | 94.4% | 7.8 | baseline |
+| 0.50 | 94.4% | 7.8 | 0% fewer candidates |
+| 0.70 | 94.4% | 7.8 | 0% fewer candidates |
+| 0.80 | 94.4% | 7.7 | 1% fewer |
+| 0.90 | 93.9% | 7.2 | 9% fewer |
+| 0.95 | 87.3% | 4.6 | 41% fewer, **7.1% of cells lost** |
+
+**Why it fails.** Up to rank 0.70 it removes ONE candidate in 1545. Nearly
+every bright spot in the cell stain already sits on bright nuclear stain,
+because cortex has a nucleus every eight microns or so and a 2 µm disc
+almost anywhere lands on one. The question "is there a nucleus here" has
+no information in it at this density. The only cut that removes anything
+worthwhile, 0.95, costs 7.1% of cells — and a cell lost this way is lost
+silently, since no downstream number reveals a microglia that never
+entered the study.
+
+**Do not tune this further.** The curve is flat and then falls off a
+cliff; there is no setting in between that was missed.
+
+**The first run of this said the requirement cost 62% of recall**, which
+would have condemned the idea for the wrong reason. That was a nucleus
+SEGMENTER failing: a global percentile cut takes only the peak off each
+nucleus, and a 10 µm² size floor then discards those peaks, because
+10 µm² at 0.104 µm/px is a disc of radius 1.8 µm, larger than what the
+cut leaves. Segmenting was the mistake — the question never required it.
+The numbers above are from the version that segments nothing.
+
+**What it leaves.** The proposer is good and the filter has to come from
+somewhere else. Nothing in the chain classifies cell identity: the
+outline confidence is boundary sharpness, the intensity floor is a
+floor, and mask QA picks a size. The sweep that produced the table above
+also produces the training set that would fix this — 1545 candidates of
+which 186 match a real pick, labelled for free by work already done.
+
+---
+
 ## 10. Inference in MMPS
 
 1. Load the model; it records its own channel, extra channels, scales, cut,
