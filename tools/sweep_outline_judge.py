@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Can the soma model you already trained also decide WHICH candidates are cells?
+
+The detector proposes about eight candidates per real cell and something
+has to choose between them. The obvious answer is to train a judge, and
+the labels for one already exist. But there may be no need: the soma
+OUTLINE model is already trained, already loaded by MMPS, and already
+returns a confidence for every soma it is pointed at.
+
+Nobody has checked whether that confidence carries identity. It was built
+to measure how sharply an outline is defined -- the overlap between the
+mask at a loose threshold and at a strict one -- which is not the same
+question as "is this a microglia". But a process crossing has no soma to
+outline, so it may well come back with nothing or with a poor score, and
+if it does then the judge is already in your hands and needs no training
+at all.
+
+This measures that, the same way the nuclear fraction was measured: run
+the model at every candidate, split the results by whether the candidate
+landed on a cell you picked, and report whether the two groups separate.
+
+Note the model was fitted on RAW images -- `trained_on` in its own
+metadata -- so point --image-subdir at the raw folder, not at the
+processed one.
+
+    python3 tools/sweep_outline_judge.py \\
+        --root "/Volumes/.../TREM2 IBA1 Cortex CCI 63x" \\
+        --timepoints 1d --image-subdir "<raw image folder>" \\
+        --model soma_model.joblib
+"""
+
+import argparse
+import importlib.util
+import os
+import sys
+import warnings
+
+warnings.filterwarnings('ignore')
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+_cspec = importlib.util.spec_from_file_location(
+    "cands", os.path.join(ROOT, "check_soma_candidates.py"))
+C = importlib.util.module_from_spec(_cspec)
+sys.modules["cands"] = C
+_cspec.loader.exec_module(C)
+
+_aspec = importlib.util.spec_from_file_location(
+    "mmps_app", os.path.join(ROOT, "MMPSv2.12.py"))
+APP = importlib.util.module_from_spec(_aspec)
+sys.modules["mmps_app"] = APP
+_aspec.loader.exec_module(APP)
+
+import tifffile                                             # noqa: E402
+
+
+def quart(v):
+    v = np.asarray(v, dtype=float)
+    if v.size == 0:
+        return (float('nan'),) * 3
+    return (float(np.percentile(v, 25)), float(np.median(v)),
+            float(np.percentile(v, 75)))
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Does the outline model's confidence identify cells?")
+    ap.add_argument('--root', required=True)
+    ap.add_argument('--timepoints', default='.')
+    ap.add_argument('--image-subdir', required=True,
+                    help='the RAW image folder; the model was fitted on raw')
+    ap.add_argument('--model', default='soma_model.joblib')
+    ap.add_argument('--pixel-size', type=float, default=0.104)
+    ap.add_argument('--min-soma-um', type=float, default=6.0)
+    ap.add_argument('--max-soma-um', type=float, default=12.0)
+    ap.add_argument('--threshold', type=float, default=0.02)
+    ap.add_argument('--nms-um', type=float, default=4.0)
+    ap.add_argument('--soma-um', type=float, default=8.8)
+    ap.add_argument('--limit', type=int, default=10,
+                    help='images to measure; the model is slow per candidate')
+    a = ap.parse_args()
+
+    path = a.model if os.path.isabs(a.model) else os.path.join(ROOT, a.model)
+    if not os.path.exists(path):
+        sys.exit("No model at %s. Pass --model with its path." % path)
+    ml = APP._MLSomaOutliner(path)
+    print("model: channel %s, extras %s, names %s, trained on %s"
+          % (getattr(ml, 'channel', '?'), getattr(ml, 'extra_channels', '?'),
+             getattr(ml, 'channel_names', '?'),
+             getattr(ml, 'trained_on', '?')))
+    if getattr(ml, 'trained_on', 'raw') == 'raw':
+        print("      it wants RAW images; make sure --image-subdir is the "
+              "raw folder")
+    print()
+
+    tol_px = (a.soma_um * 2.0 / 3.0) / a.pixel_size
+    tps = [t.strip() for t in a.timepoints.split(',') if t.strip()]
+
+    hit_conf, miss_conf = [], []
+    hit_none, miss_none = 0, 0
+    images = 0
+
+    for tp in tps:
+        base = os.path.join(a.root, tp) if tp != '.' else a.root
+        somas_dir = os.path.join(base, 'Output', 'somas')
+        img_dir = os.path.join(base, a.image_subdir)
+        if not (os.path.isdir(somas_dir) and os.path.isdir(img_dir)):
+            continue
+        idx = C.index_images(img_dir)
+        picks = C.picks_by_image(somas_dir)
+        for bn, pts in sorted(picks.items()):
+            if images >= a.limit:
+                break
+            p = C.lookup_image(bn, idx)
+            if p is None:
+                continue
+            try:
+                full = np.squeeze(np.asarray(tifffile.imread(p)))
+                sig = C.load_channel(p, getattr(ml, 'channel', 1) or 1)
+            except Exception as e:
+                print("  %s: %s" % (bn, e))
+                continue
+            extras = []
+            ok = True
+            for ch in (getattr(ml, 'extra_channels', None) or []):
+                try:
+                    extras.append(C.load_channel(p, ch))
+                except Exception:
+                    ok = False
+            if not ok:
+                print("  %s: missing an extra channel the model needs" % bn)
+                continue
+
+            raw = C.merge_near(
+                C.propose(sig, a.pixel_size, a.min_soma_um, a.max_soma_um,
+                          a.threshold), sig, a.pixel_size, a.nms_um)
+            images += 1
+            for (cr, cc) in raw:
+                on_pick = any(np.hypot(cr - r, cc - c) <= tol_px
+                              for (r, c) in pts)
+                try:
+                    _pointsconf = ml.outline(sig, (cr, cc), a.pixel_size,
+                                             extras)
+                    points, conf = _pointsconf
+                except Exception:
+                    points, conf = None, None
+                if points is None or conf is None:
+                    if on_pick:
+                        hit_none += 1
+                    else:
+                        miss_none += 1
+                    continue
+                (hit_conf if on_pick else miss_conf).append(float(conf))
+            print("  %d images, %d scored" % (images,
+                                              len(hit_conf) + len(miss_conf)))
+
+    n_hit = len(hit_conf) + hit_none
+    n_miss = len(miss_conf) + miss_none
+    if not (n_hit and n_miss):
+        # The raw folder is not the processed one and its name differs
+        # between studies, so name the folders that do hold images rather
+        # than asking the user to guess.
+        print("Nothing measured.")
+        print()
+        print(C.explain_empty(a.root, tps, a.image_subdir))
+        sys.exit(1)
+
+    print()
+    print("%d images" % images)
+    print()
+    print("%-28s %7s %9s %8s %8s %8s"
+          % ('', 'n', 'no outline', 'p25', 'median', 'p75'))
+    for label, conf, none_n, tot in (
+            ('landed on a pick', hit_conf, hit_none, n_hit),
+            ('did not', miss_conf, miss_none, n_miss)):
+        q = quart(conf)
+        print("%-28s %7d %8.0f%% %8.3f %8.3f %8.3f"
+              % (label, tot, 100.0 * none_n / max(tot, 1), q[0], q[1], q[2]))
+
+    print()
+    # Two ways this can be a judge, and they are different. It can refuse
+    # to outline a non-cell at all, or it can outline it with a low
+    # confidence. Either is usable; report both rather than one.
+    if miss_none > hit_none * 1.5 and miss_none > 0.2 * n_miss:
+        print("The model REFUSES %.0f%% of the non-cells and only %.0f%% of"
+              % (100.0 * miss_none / n_miss, 100.0 * hit_none / n_hit))
+        print("your cells. Refusing to outline is itself the filter, and it")
+        print("needs no threshold at all.")
+    sep = (np.median(hit_conf) - np.median(miss_conf)
+           if hit_conf and miss_conf else 0.0)
+    if sep > 0.02:
+        cut = float(np.median(miss_conf))
+        h = np.asarray(hit_conf)
+        m = np.asarray(miss_conf)
+        print("Confidence separates by %.3f at the median. A cut at %.3f"
+              % (sep, cut))
+        print("keeps %.0f%% of your cells and %.0f%% of the rest."
+              % (100 * (h >= cut).mean(), 100 * (m >= cut).mean()))
+        print()
+        print("If that beats the nuclear fraction, which keeps 95%% of cells")
+        print("at half the candidates, then the judge you needed was already")
+        print("trained and no new model is required.")
+    else:
+        print("Confidence does not separate them (%.3f at the median)." % sep)
+        print("It measures how sharply an outline is defined, and it turns")
+        print("out a bright patch of stain can be outlined just as sharply")
+        print("as a cell. A judge would have to be trained after all.")
+
+
+if __name__ == '__main__':
+    main()
