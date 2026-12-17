@@ -2669,6 +2669,217 @@ def _merge_near_candidates(cands, img, pixel_size_um, nms_um):
     return kept
 
 
+# An automatic outline smaller than this is not a cell body. Measured in
+# calibrated units, so it means the same at any magnification.
+AUTO_OUTLINE_MIN_AREA_UM2 = 20.0
+
+
+def _outline_area_um2(points, pixel_size_um):
+    """Area enclosed by an outline, in calibrated units.
+
+    The shoelace formula on the polygon itself rather than a filled mask:
+    the outline IS the polygon, and rasterising it to count pixels would
+    answer a slightly different question at a cost for every soma.
+    """
+    if points is None or len(points) < 3:
+        return 0.0
+    a = np.asarray(points, dtype=np.float64)
+    if a.ndim != 2 or a.shape[1] < 2:
+        return 0.0
+    y = a[:, 0]
+    x = a[:, 1]
+    twice = float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+    return abs(twice) / 2.0 * (float(pixel_size_um) ** 2)
+
+
+def _outline_touches_border(points, shape, margin=1):
+    """Whether an outline reaches the edge of the frame.
+
+    A cell cut off by the edge is measurable but not comparable: its area,
+    its perimeter and every branch that left the frame are all wrong, and
+    nothing downstream can tell that from a small cell.
+    """
+    if points is None or len(points) == 0 or not shape:
+        return False
+    h, w = int(shape[0]), int(shape[1])
+    a = np.asarray(points, dtype=np.float64)
+    if a.ndim != 2 or a.shape[1] < 2:
+        return False
+    return bool(np.any(a[:, 0] <= margin) or np.any(a[:, 1] <= margin)
+                or np.any(a[:, 0] >= h - 1 - margin)
+                or np.any(a[:, 1] >= w - 1 - margin))
+
+
+class PipelineProgress(QDialog):
+    """Every step of an unattended run, on screen at once.
+
+    A run goes through five stages and each used to put up its own progress
+    dialog, so the window in front of you only ever described the step
+    running right now -- no way to see what had already finished, how long
+    it took, or how far along the run as a whole was. This shows all of
+    them: the ones done with their times, the one running with its bar, and
+    the ones still to come.
+
+    Stages hand their progress in through `shim`, which answers the few
+    calls a QProgressDialog answers, so the existing passes drive a row of
+    this window without knowing it is not their own dialog.
+    """
+
+    def __init__(self, steps, parent=None):
+        QDialog.__init__(self, parent)
+        self.setWindowTitle("Full Automatic Run")
+        self.setModal(False)
+        self._steps = list(steps)
+        self._rows = {}
+        self._started = {}
+        self._finished = {}
+        self._canceled = False
+        self._run_started = time.time()
+
+        from PyQt5.QtWidgets import (QVBoxLayout, QGridLayout, QProgressBar,
+                                     QDialogButtonBox, QFrame)
+        outer = QVBoxLayout(self)
+        head = QLabel("<b>Nothing here needs you.</b> Every setting was "
+                      "given before the run started; this is only so you "
+                      "can see where it is.")
+        head.setWordWrap(True)
+        outer.addWidget(head)
+
+        grid = QGridLayout()
+        grid.setColumnStretch(1, 1)
+        for r, key in enumerate(self._steps):
+            name = QLabel(key)
+            name.setStyleSheet("color: gray;")
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(0)
+            bar.setTextVisible(True)
+            bar.setFormat("waiting")
+            note = QLabel("")
+            note.setStyleSheet("color: gray;")
+            note.setMinimumWidth(190)
+            grid.addWidget(name, r, 0)
+            grid.addWidget(bar, r, 1)
+            grid.addWidget(note, r, 2)
+            self._rows[key] = (name, bar, note)
+        outer.addLayout(grid)
+
+        line = QFrame()
+        line.setFrameShape(QFrame.HLine)
+        outer.addWidget(line)
+        self._total_note = QLabel("0:00 elapsed")
+        outer.addWidget(self._total_note)
+
+        buttons = QDialogButtonBox()
+        self._stop = QPushButton("Stop")
+        buttons.addButton(self._stop, QDialogButtonBox.RejectRole)
+        self._stop.clicked.connect(self._on_stop)
+        outer.addWidget(buttons)
+        self.setMinimumWidth(560)
+
+    def _on_stop(self):
+        self._canceled = True
+        self._stop.setEnabled(False)
+        self._stop.setText("Stopping…")
+
+    def was_canceled(self):
+        return self._canceled
+
+    def begin(self, key, total):
+        """Start a step, with how many units it has to get through."""
+        if key not in self._rows:
+            return
+        self._started[key] = time.time()
+        name, bar, note = self._rows[key]
+        name.setStyleSheet("font-weight: bold;")
+        bar.setRange(0, max(int(total), 1))
+        bar.setValue(0)
+        bar.setFormat("%v / %m")
+        note.setText("starting…")
+        self._tick()
+
+    def advance(self, key, done, label=None):
+        if key not in self._rows or key not in self._started:
+            return
+        name, bar, note = self._rows[key]
+        bar.setValue(int(done))
+        elapsed = time.time() - self._started[key]
+        total = bar.maximum()
+        txt = _format_duration(elapsed)
+        if done and total and done < total and elapsed > 0:
+            txt += ", about %s left" % _format_duration(
+                (elapsed / float(done)) * (total - done))
+        note.setText(txt)
+        self._tick()
+
+    def finish(self, key, summary=None):
+        if key not in self._rows:
+            return
+        name, bar, note = self._rows[key]
+        name.setStyleSheet("color: #2E7D32;")
+        bar.setValue(bar.maximum())
+        bar.setFormat("done")
+        took = (_format_duration(time.time() - self._started[key])
+                if key in self._started else "")
+        self._finished[key] = took
+        note.setText(("%s — %s" % (took, summary)) if summary else took)
+        self._tick()
+
+    def skip(self, key, why="not needed"):
+        if key not in self._rows:
+            return
+        name, bar, note = self._rows[key]
+        bar.setFormat(why)
+        note.setText("")
+        self._tick()
+
+    def _tick(self):
+        self._total_note.setText(
+            "%s elapsed" % _format_duration(time.time() - self._run_started))
+        QApplication.processEvents()
+
+    def shim(self, key):
+        """A stand-in for QProgressDialog that drives one row of this window.
+
+        The outlining pass and the sizing pass each take a progress dialog
+        and call setValue, setLabelText, setMaximum and wasCanceled on it.
+        Rather than teach them about this window, give them something that
+        answers those four and forwards to a row.
+        """
+        win = self
+
+        class _Shim(object):
+            def setValue(self, v):
+                win.advance(key, v)
+
+            def setLabelText(self, _t):
+                pass
+
+            def setMaximum(self, m):
+                _n, bar, _note = win._rows[key]
+                bar.setRange(0, max(int(m), 1))
+
+            def maximum(self):
+                return win._rows[key][1].maximum()
+
+            def wasCanceled(self):
+                return win.was_canceled()
+
+            def close(self):
+                pass
+
+            def setWindowTitle(self, _t):
+                pass
+
+            def setWindowModality(self, _m):
+                pass
+
+            def setMinimumDuration(self, _d):
+                pass
+
+        return _Shim()
+
+
 class _MLSomaOutliner:
     """Wraps the trained forest so it can be used like the other detectors.
 
@@ -15925,31 +16136,25 @@ if __name__ == '__main__':
         self.log("Delete marks: %s" % ("ON — click a mark to remove it"
                                        if on else "off"))
 
-    def remove_soma_at(self, idx):
-        """Take one picked soma off the current image.
+    def _remove_soma(self, img_name, idx):
+        """Take one picked soma off an image, by name.
 
-        Everything about a soma is keyed to its POSITION in the image's
-        lists, so removing one from the middle renumbers every soma after
-        it. The ids, the groups, the ML confidences and any outline already
-        drawn all have to move with it, or each remaining entry ends up
-        describing its neighbour -- quietly, and in the exported feedback
-        file as well as on screen.
+        The click path and the automatic rejection both need this; only the
+        click path needs the redraw, so that stays with remove_soma_at.
         """
-        if not self.current_image_name:
-            return
-        img_data = self.images.get(self.current_image_name)
+        img_data = self.images.get(img_name)
         if img_data is None:
-            return
+            return None
         somas = img_data.get('somas') or []
         if not (0 <= idx < len(somas)):
-            return
+            return None
         gone = somas.pop(idx)
         soma_id = None
         if idx < len(img_data.get('soma_ids') or []):
             soma_id = img_data['soma_ids'].pop(idx)
         if idx < len(img_data.get('soma_groups') or []):
             img_data['soma_groups'].pop(idx)
-        self._drop_ml_confidence_at(self.current_image_name, idx)
+        self._drop_ml_confidence_at(img_name, idx)
 
         # An outline drawn for this soma goes with it, and the ones above
         # shift down to stay with their own soma.
@@ -15962,10 +16167,28 @@ if __name__ == '__main__':
 
         if not somas and img_data.get('status') == 'somas_picked':
             img_data['status'] = 'processed'
-        self._update_file_list_item(self.current_image_name)
+        self._update_file_list_item(img_name)
+        return (gone, soma_id, len(somas))
+
+    def remove_soma_at(self, idx):
+        """Take one picked soma off the current image.
+
+        Everything about a soma is keyed to its POSITION in the image's
+        lists, so removing one from the middle renumbers every soma after
+        it. The ids, the groups, the ML confidences and any outline already
+        drawn all have to move with it, or each remaining entry ends up
+        describing its neighbour -- quietly, and in the exported feedback
+        file as well as on screen.
+        """
+        if not self.current_image_name:
+            return
+        got = self._remove_soma(self.current_image_name, idx)
+        if got is None:
+            return
+        gone, soma_id, left = got
         self.log("Removed %s at (%d, %d) — %d left on %s"
                  % (soma_id or "soma", int(gone[0]), int(gone[1]),
-                    len(somas), self.current_image_name))
+                    left, self.current_image_name))
         self._load_image_for_soma_picking()
 
     def undo_last_soma(self):
@@ -16410,12 +16633,137 @@ if __name__ == '__main__':
                 self.auto_outlined_points[qi] = list(points)
                 needs_review.append((qi, c))
 
-        self._apply_overlap_resolution(produced, shapes)
-        return done, auto_ok, needs_review
+        moved = self._apply_overlap_resolution(produced, shapes)
+        # Judged on the outline that was KEPT: separating overlaps can only
+        # take pixels away, so a soma can pass on the model's own shape and
+        # fail on the one actually stored.
+        dropped = self._drop_bad_auto_outlines(produced, shapes, moved, px)
+        if dropped:
+            done -= dropped
+            auto_ok -= sum(1 for r in self.auto_outline_rejected
+                           if r.get('was_accepted'))
+            needs_review = self._requeue_after_drops(needs_review)
+        return max(done, 0), max(auto_ok, 0), needs_review
+
+    def _drop_bad_auto_outlines(self, produced, shapes, moved, px):
+        """Delete the somas whose automatic outline cannot be a cell body.
+
+        Two rules, both about the outline rather than the model's opinion of
+        it. An outline under AUTO_OUTLINE_MIN_AREA_UM2 is not a soma -- it is
+        a process crossing or a speck the detector liked. An outline that
+        reaches the edge of the frame belongs to a cell that is partly
+        outside it, whose area and branches are wrong in a way nothing later
+        can detect.
+
+        Returns how many somas were deleted. The deletions themselves are
+        left to the caller's requeue, because they renumber everything.
+        """
+        self.auto_outline_rejected = []
+        for img_name, entries in produced.items():
+            img_data = self.images.get(img_name)
+            if img_data is None:
+                continue
+            shape = shapes.get(img_name)
+            px_here = self._get_pixel_size(img_name) or px
+            for qi, soma_idx, points, accepted in entries:
+                pts = moved.get(qi, points)
+                area = _outline_area_um2(pts, px_here)
+                why = None
+                if area < AUTO_OUTLINE_MIN_AREA_UM2:
+                    why = 'outline only %.1f \u00b5m\u00b2' % area
+                elif _outline_touches_border(pts, shape):
+                    why = 'outline touches the image border'
+                if why is None:
+                    continue
+                ids = img_data.get('soma_ids') or []
+                self.auto_outline_rejected.append({
+                    'image': img_name,
+                    'soma_idx': soma_idx,
+                    'soma_id': ids[soma_idx] if soma_idx < len(ids) else '?',
+                    'reason': why,
+                    'area_um2': area,
+                    'was_accepted': bool(accepted),
+                    'queue_idx': qi,
+                })
+        for r in self.auto_outline_rejected:
+            self.log("   Deleted %s: %s" % (r['soma_id'], r['reason']))
+        return len(self.auto_outline_rejected)
+
+    def _requeue_after_drops(self, needs_review):
+        """Delete the rejected somas and put every index back where it goes.
+
+        Queue positions, the held-candidate map and the review list are all
+        keyed by position, and deleting a soma from the middle of an image
+        shifts every soma after it. Rather than patch three sets of indices
+        in step, this names what survives by (image, soma), deletes, rebuilds
+        the queue from the images, and then maps the survivors onto their new
+        positions.
+        """
+        rejected = getattr(self, 'auto_outline_rejected', None) or []
+        if not rejected:
+            return needs_review
+        queue = list(self.outlining_queue)
+        # What to keep, named by identity rather than position.
+        review_ids = []
+        for qi, conf in needs_review:
+            if 0 <= qi < len(queue):
+                review_ids.append((queue[qi], conf))
+        held_ids = {}
+        for qi, pts in (getattr(self, 'auto_outlined_points', None)
+                        or {}).items():
+            if 0 <= qi < len(queue):
+                held_ids[queue[qi]] = pts
+        failed_ids = [queue[qi] for qi in self.failed_auto_outlines
+                      if 0 <= qi < len(queue)]
+        gone = {(r['image'], r['soma_idx']) for r in rejected}
+
+        # Highest index first, so the ones still to delete keep their places.
+        for img_name, soma_idx in sorted(gone, key=lambda t: -t[1]):
+            self._remove_soma(img_name, soma_idx)
+
+        # Deleting shifts the somas above it down, so the keys of everything
+        # kept move with them.
+        def _shift(key):
+            img_name, idx = key
+            if (img_name, idx) in gone:
+                return None
+            below = sum(1 for (gi, gx) in gone
+                        if gi == img_name and gx < idx)
+            return (img_name, idx - below)
+
+        self.outlining_queue = []
+        for img_name in dict.fromkeys(n for n, _i in queue):
+            data = self.images.get(img_name)
+            if data is None:
+                continue
+            for i in range(len(data.get('somas') or [])):
+                self.outlining_queue.append((img_name, i))
+        pos = {k: i for i, k in enumerate(self.outlining_queue)}
+
+        self.auto_outlined_points = {}
+        for key, pts in held_ids.items():
+            k2 = _shift(key)
+            if k2 is not None and k2 in pos:
+                self.auto_outlined_points[pos[k2]] = pts
+        self.failed_auto_outlines = [pos[k2] for k2 in
+                                     (_shift(k) for k in failed_ids)
+                                     if k2 is not None and k2 in pos]
+        out = []
+        for key, conf in review_ids:
+            k2 = _shift(key)
+            if k2 is not None and k2 in pos:
+                out.append((pos[k2], conf))
+        return out
 
     def _apply_overlap_resolution(self, produced, shapes):
-        """Separate any somas that came out overlapping, image by image."""
+        """Separate any somas that came out overlapping, image by image.
+
+        Returns {queue index: separated points} for everything it moved, so
+        the caller can judge the outline that was actually kept rather than
+        the overlapping one the model first produced.
+        """
         total = 0
+        moved = {}
         for img_name, entries in produced.items():
             shape = shapes.get(img_name)
             img_data = self.images.get(img_name)
@@ -16447,10 +16795,12 @@ if __name__ == '__main__':
                     self._store_outline(img_name, soma_idx, list(pts))
                 else:
                     self.auto_outlined_points[qi] = list(pts)
+                moved[qi] = list(pts)
                 total += 1
         if total:
             self.log(f"   Separated {total} overlapping soma"
                      f"{'' if total == 1 else 's'}")
+        return moved
 
     # The two sliders are percentages because that is what they mean to the
     # person moving them. The model works in a probability cut and a
@@ -19668,12 +20018,17 @@ if __name__ == '__main__':
             self.log("=" * 50)
             self._auto_save()
 
-            QMessageBox.information(
-                self, "Success",
-                f"Generated {total_masks} masks!\n\nReady for QA."
-            )
-            # Deferred auto-rejection report for the whole run.
-            self._show_border_rejection_summary()
+            # Inside an unattended run these two are interruptions: the
+            # settings were all given before it started, and stopping an
+            # hour of work to be told it is going well defeats the point.
+            # Both say the same thing in the log either way.
+            if not getattr(self, '_pipeline_quiet', False):
+                QMessageBox.information(
+                    self, "Success",
+                    f"Generated {total_masks} masks!\n\nReady for QA."
+                )
+                # Deferred auto-rejection report for the whole run.
+                self._show_border_rejection_summary()
 
         except Exception as e:
             self.progress_bar.setVisible(False)
@@ -20789,7 +21144,7 @@ if __name__ == '__main__':
             return None
         return None
 
-    def _run_ml_mask_qa(self, gate, apply_decisions=True):
+    def _run_ml_mask_qa(self, gate, apply_decisions=True, progress=None):
         """Size every cell with the model; accept the confident ones.
 
         Returns a summary dict. Cells below the gate are left untouched with
@@ -20815,11 +21170,17 @@ if __name__ == '__main__':
         for _, img_data in todo:
             total_somas += len({m.get('soma_id') for m in img_data['masks']})
 
-        prog = QProgressDialog("Sizing cells with the mask model…", "Stop",
-                               0, max(total_somas, 1), self)
-        prog.setWindowTitle("Automatic Mask Sizing")
-        prog.setWindowModality(Qt.WindowModal)
-        prog.setMinimumDuration(0)
+        # An unattended run supplies its own row in the one window it is
+        # already showing, rather than having a sixth dialog appear over it.
+        if progress is not None:
+            prog = progress
+            prog.setMaximum(max(total_somas, 1))
+        else:
+            prog = QProgressDialog("Sizing cells with the mask model…",
+                                   "Stop", 0, max(total_somas, 1), self)
+            prog.setWindowTitle("Automatic Mask Sizing")
+            prog.setWindowModality(Qt.WindowModal)
+            prog.setMinimumDuration(0)
         prog.setValue(0)
 
         _qa_started = time.time()
@@ -21135,6 +21496,15 @@ if __name__ == '__main__':
             "Runs the morphology calculation on everything approved, so the "
             "run ends with the results file written.")
         outer.addWidget(cb_calc)
+        cb_detail = QCheckBox("Include the detailed measurements")
+        cb_detail.setChecked(True)
+        cb_detail.setToolTip(
+            "Skeleton, branching, fractal and Sholl. These take seconds per "
+            "cell, so a large batch takes hours; without them the run "
+            "measures the quick parameters only.")
+        outer.addWidget(cb_detail)
+        # Nothing to include when nothing is being calculated.
+        cb_calc.toggled.connect(cb_detail.setEnabled)
         note = QLabel(
             "<i>Held cells are not calculated until you have reviewed them, "
             "so the results cover what was approved.</i>")
@@ -21149,7 +21519,109 @@ if __name__ == '__main__':
         dlg.setMinimumWidth(470)
         if dlg.exec_() != QDialog.Accepted:
             return None
-        return bool(rb_reject.isChecked()), bool(cb_calc.isChecked())
+        return (bool(rb_reject.isChecked()), bool(cb_calc.isChecked()),
+                bool(cb_detail.isChecked()))
+
+    def _pipeline_report_rows(self, tally):
+        """The run as a list of (step, what, count) rows.
+
+        Built separately from the window that shows it so the same numbers
+        go to the screen and to the exported file, and so the arithmetic can
+        be checked without a display.
+        """
+        t = dict(tally or {})
+        marked = t.get('marked', 0)
+        dropped = t.get('dropped_small', 0) + t.get('dropped_border', 0)
+        rows = [
+            ('Images', 'processed and selected', t.get('images', 0)),
+            ('Finding cells', 'somas marked automatically', marked),
+            ('Outlining', 'outlined by the model', t.get('outlined', 0)),
+            ('Outlining', 'deleted — outline under %g \u00b5m\u00b2'
+             % AUTO_OUTLINE_MIN_AREA_UM2, t.get('dropped_small', 0)),
+            ('Outlining', 'deleted — outline touches the border',
+             t.get('dropped_border', 0)),
+            ('Outlining', 'accepted on confidence', t.get('accepted', 0)),
+            ('Outlining', 'held for review', t.get('held_outline', 0)),
+            ('Outlining', 'could not be outlined',
+             t.get('failed_outline', 0)),
+            ('Growing masks', 'masks grown', t.get('masks', 0)),
+            ('Sizing cells', 'masks approved', t.get('approved', 0)),
+            ('Sizing cells', 'masks rejected', t.get('rejected_mask', 0)),
+            ('Sizing cells', 'masks still undecided', t.get('held_mask', 0)),
+        ]
+        if t.get('conf_n'):
+            rows.append(('Sizing cells', 'mean confidence of accepted cells',
+                         round(t['conf_sum'] / t['conf_n'], 3)))
+        if t.get('outline_conf') is not None:
+            rows.append(('Outlining', 'mean outline confidence',
+                         round(t['outline_conf'], 3)))
+        rows.append(('Total', 'somas marked then deleted', dropped))
+        if marked:
+            rows.append(('Total', 'share of marks kept',
+                         round(1.0 - dropped / float(marked), 3)))
+        if t.get('elapsed'):
+            rows.append(('Total', 'run time', _format_duration(t['elapsed'])))
+        return rows
+
+    def _show_pipeline_report(self, tally):
+        """What the run did, as a table that can be saved."""
+        from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QTableWidget,
+                                     QTableWidgetItem, QDialogButtonBox,
+                                     QHeaderView)
+
+        rows = self._pipeline_report_rows(tally)
+        for step, what, n in rows:
+            self.log("   %-15s %-42s %s" % (step, what, n))
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Full Automatic Run \u2014 what it did")
+        outer = QVBoxLayout(dlg)
+        table = QTableWidget(len(rows), 3, dlg)
+        table.setHorizontalHeaderLabels(['Step', 'What', 'Count'])
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        for r, (step, what, n) in enumerate(rows):
+            table.setItem(r, 0, QTableWidgetItem(str(step)))
+            table.setItem(r, 1, QTableWidgetItem(str(what)))
+            table.setItem(r, 2, QTableWidgetItem(str(n)))
+        table.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.Stretch)
+        table.resizeColumnsToContents()
+        outer.addWidget(table)
+
+        buttons = QDialogButtonBox()
+        b_save = QPushButton("Export\u2026")
+        buttons.addButton(b_save, QDialogButtonBox.ActionRole)
+        b_close = QPushButton("Close")
+        buttons.addButton(b_close, QDialogButtonBox.RejectRole)
+        b_close.setDefault(True)
+        outer.addWidget(buttons)
+        b_close.clicked.connect(dlg.reject)
+        b_save.clicked.connect(lambda: self._export_pipeline_report(rows))
+        dlg.setMinimumSize(560, 420)
+        dlg.exec_()
+
+    def _export_pipeline_report(self, rows):
+        """Write the table out, beside the run's other saved files."""
+        import csv
+        default = os.path.join(
+            self._save_dir() or os.path.expanduser('~'),
+            'AutomaticRunReport.csv')
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export the run report", default, "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            with open(path, 'w', newline='', encoding='utf-8') as fh:
+                w = csv.writer(fh)
+                w.writerow(['step', 'what', 'count'])
+                for step, what, n in rows:
+                    w.writerow([step, what, n])
+        except Exception as exc:
+            QMessageBox.warning(self, "Export", "Could not write the "
+                                                "report:\n%s" % exc)
+            return
+        self.log("Run report written to %s" % path)
 
     def run_auto_pipeline(self):
         """Find, outline, grow, size and calculate in one unattended run.
@@ -21233,7 +21705,11 @@ if __name__ == '__main__':
         got_fin = self._auto_pipeline_finish_dialog()
         if got_fin is None:
             return
-        reject_leftovers, want_calc = got_fin
+        reject_leftovers, want_calc, want_detail = got_fin
+        self._pipeline_want_detail = want_detail
+        # From here to the end nothing asks to be acknowledged: every
+        # decision has been made, so the run should not need a person.
+        self._pipeline_quiet = True
 
         # --- run ----------------------------------------------------------
         t0 = time.time()
@@ -21247,25 +21723,29 @@ if __name__ == '__main__':
                     "rejected" if reject_leftovers else "held for review"))
         self.log("=" * 50)
 
-        from PyQt5.QtWidgets import QProgressDialog
+        # One window for the whole run, a row per step, instead of five
+        # dialogs each of which only ever described the step in front of it.
+        win = PipelineProgress(
+            ['Finding cells', 'Outlining', 'Growing masks', 'Sizing cells',
+             'Calculating results'], self)
+        self._pipeline_window = win
+        win.show()
+        QApplication.processEvents()
+        tally = dict(images=len(selected), marked=0, dropped_small=0,
+                     dropped_border=0, dropped_manual=0, outlined=0,
+                     accepted=0, held_outline=0, failed_outline=0,
+                     masks=0, approved=0, held_mask=0, rejected_mask=0,
+                     conf_sum=0.0, conf_n=0)
+        self._pipeline_tally = tally
 
         # 1. find the cells -------------------------------------------------
         if find_first:
-            prog = QProgressDialog("Finding somas\u2026", "Stop", 0,
-                                   len(selected), self)
-            prog.setWindowTitle("Full Automatic Run \u2014 finding cells")
-            prog.setWindowModality(Qt.WindowModal)
-            prog.setMinimumDuration(0)
-            t_find = time.time()
+            win.begin('Finding cells', len(selected))
             n_found = 0
             for i, name in enumerate(selected):
-                if prog.wasCanceled():
+                if win.was_canceled():
                     break
-                prog.setValue(i)
-                prog.setLabelText("Finding somas in %s\u2026%s"
-                                  % (name, self._eta_note(t_find, i,
-                                                          len(selected))))
-                QApplication.processEvents()
+                win.advance('Finding cells', i)
                 img_data = self.images[name]
                 found, why = self._auto_somas_for_image(
                     img_data, ml, cut, self._get_pixel_size(name))
@@ -21283,48 +21763,61 @@ if __name__ == '__main__':
                     img_data['status'] = 'somas_picked'
                 self._update_file_list_item(name)
                 n_found += len(found)
-            prog.setValue(len(selected))
-            prog.close()
+            win.finish('Finding cells', "%d marked" % n_found)
             self.log("  found %d somas" % n_found)
             if not n_found:
+                win.close()
                 QMessageBox.warning(self, "Full Automatic Run",
                                     "No somas were found, so there is "
                                     "nothing to outline.")
                 return
+        else:
+            win.skip('Finding cells', 'already marked')
 
         queue = []
         for img_name in selected:
             for soma_idx in range(len(self.images[img_name]['somas'])):
                 queue.append((img_name, soma_idx))
         if not queue:
+            win.close()
             QMessageBox.warning(self, "Full Automatic Run",
                                 "No somas to work from.")
             return
         self.outlining_queue = queue
+        tally['marked'] = len(queue)
 
         # 2. outline ---------------------------------------------------------
         todo = [(i, k) for i, k in enumerate(queue)
                 if not self._soma_has_outline(*k)]
-        progress = QProgressDialog("Outlining with the trained model\u2026",
-                                   "Stop", 0, max(len(todo), 1), self)
-        progress.setWindowTitle("Full Automatic Run \u2014 outlining")
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)
+        win.begin('Outlining', max(len(todo), 1))
         self.auto_outlined_points = {}
         self.failed_auto_outlines = []
         px = self._get_pixel_size()
         done, auto_ok, needs_review = self._ml_outline_pass(
-            ml, todo, thr, px, progress)
-        progress.close()
+            ml, todo, thr, px, win.shim('Outlining'))
         for _m in drain_ml_messages():
             self.log(_m)
         self._update_outline_progress()
+        for r in (getattr(self, 'auto_outline_rejected', None) or []):
+            if 'border' in r['reason']:
+                tally['dropped_border'] += 1
+            else:
+                tally['dropped_small'] += 1
+        tally['outlined'] = done
+        tally['accepted'] = auto_ok
+        tally['held_outline'] = len(needs_review)
+        tally['failed_outline'] = len(self.failed_auto_outlines)
+        win.finish('Outlining',
+                   "%d accepted, %d dropped"
+                   % (auto_ok, tally['dropped_small']
+                      + tally['dropped_border']))
         self.log("  outlined %d, accepted %d, %d held, %d failed"
                  % (done, auto_ok, len(needs_review),
                     len(self.failed_auto_outlines)))
 
         if auto_ok == 0:
             self._ml_review_order = None
+            win.close()
             QMessageBox.information(
                 self, "Full Automatic Run",
                 "No outline was confident enough to accept unseen, so there "
@@ -21336,14 +21829,25 @@ if __name__ == '__main__':
 
         # 3. grow ------------------------------------------------------------
         self.log("  growing masks\u2026")
+        win.begin('Growing masks', 1)
         self._generate_masks(ask=False)
+        tally['masks'] = sum(len(d.get('masks') or [])
+                             for n, d in self.images.items()
+                             if d.get('selected'))
+        win.finish('Growing masks', "%d masks" % tally['masks'])
 
         # 4. size --------------------------------------------------------------
-        stats = self._run_ml_mask_qa(gate, apply_decisions=apply_decisions)
+        win.begin('Sizing cells', max(tally['masks'], 1))
+        stats = self._run_ml_mask_qa(gate, apply_decisions=apply_decisions,
+                                     progress=win.shim('Sizing cells'))
         if stats is None:
+            win.close()
             QMessageBox.warning(self, "Full Automatic Run",
                                 "Masks were grown but none could be sized.")
             return
+        win.finish('Sizing cells',
+                   "%d approved, %d for review"
+                   % (stats['auto'], stats['review']))
         path = self._write_mq_decisions(gate, apply_decisions)
         self.log("  sized %d cells, %d approved automatically, %d for review"
                  % (stats['scored'], stats['auto'], stats['review']))
@@ -21366,7 +21870,31 @@ if __name__ == '__main__':
                      % len(leftover))
         self._auto_save()
 
+        tally['approved'] = sum(
+            1 for f in self.all_masks_flat
+            if f['mask_data'].get('approved') is True
+            and not f['mask_data'].get('duplicate', False))
+        tally['rejected_mask'] = sum(
+            1 for f in self.all_masks_flat
+            if f['mask_data'].get('approved') is False)
+        tally['held_mask'] = sum(
+            1 for f in self.all_masks_flat
+            if f['mask_data'].get('approved') is None)
+        # The sizing model records one confidence per CELL, not per mask,
+        # under the soma it was asked about -- so that is what gets
+        # averaged, over the cells it was confident enough to decide.
+        for _key, prop in (getattr(self, '_mq_proposals', None) or {}).items():
+            c = prop.get('confidence')
+            if c is not None and c >= gate:
+                tally['conf_sum'] += float(c)
+                tally['conf_n'] += 1
+        # And the outlining stage's own confidences, for the ones it kept.
+        _oc = [v for v in (getattr(self, 'ml_confidence', None)
+                           or {}).values() if v is not None]
+        tally['outline_conf'] = (sum(_oc) / len(_oc)) if _oc else None
+
         elapsed = time.time() - t0
+        tally['elapsed'] = elapsed
         self.log("\u26a1 run finished in %s" % _format_duration(elapsed))
         self.log("=" * 50)
 
@@ -21392,11 +21920,25 @@ if __name__ == '__main__':
                          % len(self.failed_auto_outlines))
 
         if want_calc and (reject_leftovers or not held):
-            QMessageBox.information(self, "Full Automatic Run",
-                                    "\n".join(lines + ["", "Calculating the "
-                                                        "results now."]))
+            # Straight on to the calculation: the summary is in the log and
+            # in the report, and an OK button here would be the one click
+            # the run was supposed to avoid.
+            self.log("  calculating the results\u2026")
+            win.begin('Calculating results', 100)
             self.batch_calculate_morphology()
+            # The calculation runs on its own thread; the row is driven from
+            # _on_morph_progress and the report is offered when it ends.
+            # If it never started -- nothing approved, or a bad plan -- no
+            # signal is coming, so the window is released here instead.
+            _t = getattr(self, 'morph_thread', None)
+            if _t is None or not _t.isRunning():
+                self._finish_pipeline_window()
             return
+        win.skip('Calculating results', 'not run')
+        win.close()
+        self._pipeline_window = None
+        self._pipeline_quiet = False
+        self._show_pipeline_report(tally)
 
         if want_calc and held:
             lines += ["", "The results are not calculated yet: %d cells are "
@@ -23496,7 +24038,11 @@ if __name__ == '__main__':
                     f"all_masks_flat: {len(self.all_masks_flat)} entries")
                 return
 
-            plan = self._morphology_plan_dialog(approved_masks)
+            # An unattended run settles this up front, with everything
+            # else, and passes it in rather than stopping here to ask.
+            plan = (self._pipeline_morph_plan(approved_masks)
+                    if getattr(self, '_pipeline_quiet', False)
+                    else self._morphology_plan_dialog(approved_masks))
             if plan is None:
                 return
             ij_analyses, keep_indices, ij_jobs = plan
@@ -23559,6 +24105,9 @@ if __name__ == '__main__':
         """Update progress bar and status during morphology calculation"""
         self.progress_bar.setValue(percentage)
         self.progress_status_label.setText(status)
+        _win = getattr(self, '_pipeline_window', None)
+        if _win is not None:
+            _win.advance('Calculating results', int(percentage))
         # The thread puts "[... , H:MM:SS left]" on the end; lift it onto
         # the timer so the time remaining is visible without reading the
         # status line.
@@ -23653,6 +24202,18 @@ if __name__ == '__main__':
             if os.path.exists(path):
                 paths.append(path)
         return paths
+
+    def _pipeline_morph_plan(self, approved_masks):
+        """The measurement plan an unattended run already agreed to.
+
+        The same shape the dialog returns, built from the one question the
+        finish dialog asked: every mask, every core but one, and the
+        detailed measurements only if they were wanted.
+        """
+        want = (('skeleton', 'fractal', 'sholl')
+                if getattr(self, '_pipeline_want_detail', True) else ())
+        cores = max(1, multiprocessing.cpu_count() - 1)
+        return want, list(range(len(approved_masks))), cores
 
     def _morphology_plan_dialog(self, approved_masks):
         """Ask what to measure, having first measured how long it takes.
@@ -23812,6 +24373,23 @@ if __name__ == '__main__':
                 best[key] = (area, idx)
         return sorted(v[1] for v in best.values())
 
+    def _finish_pipeline_window(self):
+        """Close the run's window and show its report, if a run opened one."""
+        win = getattr(self, '_pipeline_window', None)
+        if win is None:
+            return
+        try:
+            win.finish('Calculating results')
+            win.close()
+        except Exception:
+            pass
+        self._pipeline_window = None
+        self._pipeline_quiet = False
+        tally = getattr(self, '_pipeline_tally', None)
+        if tally:
+            self._pipeline_tally = None
+            self._show_pipeline_report(tally)
+
     def _on_morph_finished(self, all_results):
         """Handle completion of morphology calculations"""
         self.stop_timer()
@@ -23920,7 +24498,14 @@ if __name__ == '__main__':
             success_msg += f"Colocalization metrics: {coloc_ok} cells\n\n"
         success_msg += f"Masks exported to:\n{self.masks_dir}"
 
-        QMessageBox.information(self, "Calculation Complete", success_msg)
+        # An unattended run has had no popup since its settings were given;
+        # this one is the end of it, so it stays. The run's own report
+        # follows it rather than competing with it.
+        if not getattr(self, '_pipeline_quiet', False):
+            QMessageBox.information(self, "Calculation Complete", success_msg)
+        else:
+            self.log(success_msg.replace("\n", " "))
+        self._finish_pipeline_window()
 
     def _on_morph_error(self, error_msg):
         """Handle errors during morphology calculation"""
@@ -23931,6 +24516,10 @@ if __name__ == '__main__':
         self.batch_calculate_btn.setEnabled(True)
 
         self.log(f"ERROR: {error_msg}")
+        # Release the unattended run's window and its quiet flag here too,
+        # or a failed calculation would leave every later run with no
+        # popups and a progress window that never closes.
+        self._finish_pipeline_window()
         QMessageBox.critical(self, "Error", f"Morphology calculation failed:\n{error_msg}")
 
     def open_image_labeling(self):
