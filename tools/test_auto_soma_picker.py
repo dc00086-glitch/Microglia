@@ -202,9 +202,14 @@ def open_dialog(press, move_to=None, start=None):
         for b in self.findChildren(QPushButton):
             if b.text() == press:
                 b.click()
-                return QDialog.Accepted
-        self.reject()
-        return QDialog.Rejected
+                break
+        else:
+            self.reject()
+        # Whatever the button did -- accept() or reject() -- it set the
+        # dialog's result code. Returning a fixed Accepted here would
+        # override Cancel and make the dialog look like it had been
+        # confirmed, which is exactly the thing this is meant to check.
+        return self.result()
 
     QDialog.exec_ = fake
     try:
