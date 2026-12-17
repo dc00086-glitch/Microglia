@@ -57,6 +57,8 @@ check("removal is a method on the window", CLS is not None)
 
 class Win(QWidget):
     remove_soma_at = CLS.remove_soma_at
+    # The click path delegates to this; the automatic rejection uses it too.
+    _remove_soma = CLS._remove_soma
     _toggle_soma_delete_mode = CLS._toggle_soma_delete_mode
     _drop_ml_confidence_at = CLS._drop_ml_confidence_at
 
