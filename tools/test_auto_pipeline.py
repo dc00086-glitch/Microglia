@@ -94,7 +94,7 @@ class Pipeline(QWidget):
                       'soma_ids': ['s%d' % i for i in range(somas_already)],
                       'soma_groups': [''] * somas_already,
                       'masks': list(masks if masks is not None else []),
-                      'soma_outlines': {}},
+                      'soma_outlines': []},
         }
         self.all_masks_flat = []
         self.outlining_queue = []

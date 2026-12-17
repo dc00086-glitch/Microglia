@@ -4623,13 +4623,35 @@ class InteractiveImageLabel(QLabel):
             return
 
         if self.soma_mode and self.parent_widget:
-            # Check if clicking near an existing centroid to drag it
+            deleting = bool(getattr(self.parent_widget, 'soma_delete_mode',
+                                    False))
+            # A mark is a ring a few pixels across and a delete does not need
+            # to land on its centre, so deleting gets a looser reach than
+            # dragging -- where grabbing the wrong mark would move it.
+            reach = 14 if deleting else 6
+            # Right-click removes whatever is under the cursor whatever the
+            # mode, so a stray mark can go without turning anything on.
+            if event.button() == Qt.RightButton and self.centroids:
+                idx = self._find_nearest_centroid(event.pos(), threshold=14)
+                if idx is not None:
+                    self.parent_widget.remove_soma_at(idx)
+                return
             if self.centroids and event.button() == Qt.LeftButton:
-                nearest_idx = self._find_nearest_centroid(event.pos())
+                nearest_idx = self._find_nearest_centroid(event.pos(),
+                                                          threshold=reach)
                 if nearest_idx is not None:
+                    if deleting:
+                        self.parent_widget.remove_soma_at(nearest_idx)
+                        return
                     self.dragging_centroid = True
                     self.dragging_centroid_idx = nearest_idx
                     return
+            if deleting:
+                # While deleting, a click on empty space does nothing. Going
+                # through a field of automatic marks is a lot of clicking,
+                # and a miss would otherwise add the very thing being
+                # removed.
+                return
             self.parent_widget.add_soma(coords)
         elif self.polygon_mode and self.parent_widget:
             # Sync polygon points from parent before checking for drag
@@ -6308,6 +6330,10 @@ class MicrogliaAnalysisGUI(QMainWindow):
 
         # Handle soma picking mode shortcuts
         if self.processed_label.soma_mode:
+            if key == Qt.Key_D:
+                self.soma_delete_btn.setChecked(
+                    not self.soma_delete_btn.isChecked())
+                return
             if key == Qt.Key_Backspace:
                 # Undo last soma
                 self.undo_last_soma()
@@ -7116,6 +7142,23 @@ class MicrogliaAnalysisGUI(QMainWindow):
             self._qa_action_css("#F44336")
             + "QPushButton:checked { background: #F44336; color: white; }")
         zoom_layout.addWidget(self.paint_erase_btn)
+
+        # Delete Marks — visible while picking somas. Automatic picking
+        # marks things that are not cells, and clicking them away is the
+        # quickest way to say so.
+        self.soma_delete_mode = False
+        self.soma_delete_btn = QPushButton("Delete Marks (D)")
+        self.soma_delete_btn.setCheckable(True)
+        self.soma_delete_btn.setVisible(False)
+        self.soma_delete_btn.setToolTip(
+            "Click a mark to remove it. While this is on, clicking empty "
+            "space adds nothing.\n"
+            "Right-click removes a mark whether this is on or not.")
+        self.soma_delete_btn.toggled.connect(self._toggle_soma_delete_mode)
+        self.soma_delete_btn.setStyleSheet(
+            self._qa_action_css("#F44336")
+            + "QPushButton:checked { background: #F44336; color: white; }")
+        zoom_layout.addWidget(self.soma_delete_btn)
 
         # Clear All Masks + Undo QA + Approve All + Switch Mode — visible during QA
         zoom_layout.addWidget(self.clear_masks_btn)
@@ -15612,6 +15655,13 @@ if __name__ == '__main__':
         # Clicking the Original tab adds somas too — both tabs show the same
         # image at the same size, so a click maps to the same image pixel.
         self.original_label.soma_mode = True
+        self.soma_delete_btn.setVisible(True)
+        # Arriving from an automatic pass means triaging what it marked, so
+        # start in delete mode; arriving by hand means adding, so do not.
+        _auto = getattr(self, '_somas_came_from_auto', False)
+        self.soma_delete_btn.setChecked(_auto)
+        self.soma_delete_mode = _auto
+        self._somas_came_from_auto = False
         self.preview_label.soma_mode = False
         self.mask_label.soma_mode = False
         self._load_image_for_soma_picking()
@@ -15869,6 +15919,55 @@ if __name__ == '__main__':
         self.log(f"Soma {len(img_data['somas'])} added to {self.current_image_name} | ID: {soma_id}")
         self._load_image_for_soma_picking()
 
+    def _toggle_soma_delete_mode(self, on):
+        """Clicking marks removes them instead of adding new ones."""
+        self.soma_delete_mode = bool(on)
+        self.log("Delete marks: %s" % ("ON — click a mark to remove it"
+                                       if on else "off"))
+
+    def remove_soma_at(self, idx):
+        """Take one picked soma off the current image.
+
+        Everything about a soma is keyed to its POSITION in the image's
+        lists, so removing one from the middle renumbers every soma after
+        it. The ids, the groups, the ML confidences and any outline already
+        drawn all have to move with it, or each remaining entry ends up
+        describing its neighbour -- quietly, and in the exported feedback
+        file as well as on screen.
+        """
+        if not self.current_image_name:
+            return
+        img_data = self.images.get(self.current_image_name)
+        if img_data is None:
+            return
+        somas = img_data.get('somas') or []
+        if not (0 <= idx < len(somas)):
+            return
+        gone = somas.pop(idx)
+        soma_id = None
+        if idx < len(img_data.get('soma_ids') or []):
+            soma_id = img_data['soma_ids'].pop(idx)
+        if idx < len(img_data.get('soma_groups') or []):
+            img_data['soma_groups'].pop(idx)
+        self._drop_ml_confidence_at(self.current_image_name, idx)
+
+        # An outline drawn for this soma goes with it, and the ones above
+        # shift down to stay with their own soma.
+        outlines = img_data.get('soma_outlines') or []
+        img_data['soma_outlines'] = [
+            ol for ol in outlines if ol.get('soma_idx') != idx]
+        for ol in img_data['soma_outlines']:
+            if ol.get('soma_idx', 0) > idx:
+                ol['soma_idx'] -= 1
+
+        if not somas and img_data.get('status') == 'somas_picked':
+            img_data['status'] = 'processed'
+        self._update_file_list_item(self.current_image_name)
+        self.log("Removed %s at (%d, %d) — %d left on %s"
+                 % (soma_id or "soma", int(gone[0]), int(gone[1]),
+                    len(somas), self.current_image_name))
+        self._load_image_for_soma_picking()
+
     def undo_last_soma(self):
         """Remove the last picked soma location"""
         if not self.current_image_name:
@@ -15969,6 +16068,9 @@ if __name__ == '__main__':
         self.batch_mode = False
         self.processed_label.soma_mode = False
         self.original_label.soma_mode = False
+        self.soma_delete_btn.setChecked(False)
+        self.soma_delete_btn.setVisible(False)
+        self.soma_delete_mode = False
         self.prev_btn.setEnabled(False)
         self.next_btn.setEnabled(False)
         self.done_btn.setEnabled(False)
@@ -18074,7 +18176,10 @@ if __name__ == '__main__':
             "anything that is not a cell."
             % (total, "" if total == 1 else "s", done,
                "" if done == 1 else "s"))
-        # Hand straight to the review screen, so what was marked is seen.
+        # Hand straight to the review screen, so what was marked is seen,
+        # with deleting already on: everything on screen was placed by the
+        # model and the job is to take the wrong ones off.
+        self._somas_came_from_auto = True
         # The impl, not the button slot: that would ask Manual or Automatic
         # again and loop.
         self._start_batch_soma_picking_impl()
