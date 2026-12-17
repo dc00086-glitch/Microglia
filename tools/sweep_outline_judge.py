@@ -82,11 +82,13 @@ def main():
     ap.add_argument('--soma-um', type=float, default=8.8)
     ap.add_argument('--limit', type=int, default=10,
                     help='images to measure; the model is slow per candidate')
-    ap.add_argument('--nuclear-cut', type=float, default=0.5,
-                    help='also require this much of the disc to be nuclear, '
-                         'and report the two filters together. The nuclear '
-                         'score costs almost nothing at 0.5 and asks a '
-                         'different question, so the two may not overlap')
+    ap.add_argument('--nuclear-cuts', default='0,0.1,0.2,0.3,0.4,0.5',
+                    help='nuclear fractions to pair with each confidence '
+                         'cut. 0 means no nuclear filter, so that row is '
+                         'the judge on its own. A fraction calibrated on '
+                         'processed images is the wrong bar for raw ones, '
+                         'where the background has not been suppressed, so '
+                         'the cut is swept rather than assumed')
     ap.add_argument('--nucleus-radius-um', type=float, default=2.0)
     ap.add_argument('--cuts', default='0,0.4,0.5,0.6,0.7,0.75,0.8,0.85',
                     help='confidence cuts to report recall and candidates '
@@ -119,10 +121,14 @@ def main():
     # surviving candidate still lands on it. Counting candidates instead
     # would reward a cut that keeps three candidates on one cell and none
     # on another.
+    ncuts = sorted(set([0.0] + [float(x) for x in a.nuclear_cuts.split(',')
+                                if x.strip() != '']))
     found = {c: 0 for c in cuts}
     kept = {c: 0 for c in cuts}
-    found2 = {c: 0 for c in cuts}
-    kept2 = {c: 0 for c in cuts}
+    # Every (confidence, nuclear) pair, so the two filters can be compared
+    # on one frontier instead of at a single guessed nuclear cut.
+    gfound = {(c, n): 0 for c in cuts for n in ncuts}
+    gkept = {(c, n): 0 for c in cuts for n in ncuts}
     total_picks = 0
 
     for tp in tps:
@@ -187,17 +193,18 @@ def main():
                 scored.append((cr, cc, float(conf), float(nuc[ci])))
 
             for c in cuts:
-                for store_f, store_k, keep in (
-                        (found, kept,
-                         [(r, cc2) for (r, cc2, v, _n) in scored if v >= c]),
-                        (found2, kept2,
-                         [(r, cc2) for (r, cc2, v, n) in scored
-                          if v >= c and n >= a.nuclear_cut])):
-                    store_k[c] += len(keep)
-                    for (pr, pc) in pts:
+                for n in ncuts:
+                    keep = [(r, cc2) for (r, cc2, v, nv) in scored
+                            if v >= c and nv >= n]
+                    gkept[(c, n)] += len(keep)
+                    hits = sum(
+                        1 for (pr, pc) in pts
                         if any(np.hypot(sr - pr, sc - pc) <= tol_px
-                               for (sr, sc) in keep):
-                            store_f[c] += 1
+                               for (sr, sc) in keep))
+                    gfound[(c, n)] += hits
+                    if n == 0.0:
+                        kept[c] += len(keep)
+                        found[c] += hits
             print("  %d images, %d scored" % (images,
                                               len(hit_conf) + len(miss_conf)))
 
@@ -218,25 +225,79 @@ def main():
     if total_picks:
         base_r = found[0.0] / total_picks
         base_k = kept[0.0]
-        print("%10s %9s %11s %4s %9s %11s"
-              % ('confidence', 'recall', 'cands/pick', '', 'recall',
-                 'cands/pick'))
-        print("%10s %9s %11s %4s %9s %11s"
-              % ('', 'judge', 'only', '', 'judge +', 'nuclear'))
+        print("%10s %9s %12s %10s %12s"
+              % ('confidence', 'recall', 'cands/pick', 'cands',
+                 'vs baseline'))
         for c in cuts:
             rec = found[c] / total_picks
             per = kept[c] / total_picks
-            rec2 = found2[c] / total_picks
-            per2 = kept2[c] / total_picks
-            print("%10s %9.1f%% %11.1f %4s %9.1f%% %11.1f"
+            if c == 0.0:
+                note = 'baseline, no judge'
+            else:
+                cut_pct = 1.0 - (kept[c] / base_k if base_k else 1.0)
+                note = ('%+.1f%% recall, %.0f%% fewer candidates'
+                        % (-100 * (base_r - rec), 100 * cut_pct))
+            print("%10s %9.1f%% %12.1f %10d  %s"
                   % (('none' if c == 0 else '%.2f' % c),
-                     100 * rec, per, '', 100 * rec2, per2))
+                     100 * rec, per, kept[c], note))
         print()
-        print("The right-hand pair also requires %.2f of the disc to be "
-              "nuclear." % a.nuclear_cut)
-        print("If it drops the candidate count at the same recall, the two")
-        print("filters are catching different things and belong together.")
-        print("If it only costs recall, the judge already covers it.")
+
+        # A pair is on the frontier when nothing else finds at least as
+        # many cells with no more candidates. Everything off it is a
+        # strictly worse setting, so the frontier is the whole decision.
+        pts_all = []
+        for c in cuts:
+            for n in ncuts:
+                pts_all.append((c, n, gfound[(c, n)] / total_picks,
+                                gkept[(c, n)] / total_picks))
+        front = []
+        for (c, n, rec, per) in pts_all:
+            if not any(r2 >= rec and p2 <= per and (r2 > rec or p2 < per)
+                       for (c2, n2, r2, p2) in pts_all
+                       if (c2, n2) != (c, n)):
+                front.append((c, n, rec, per))
+        front.sort(key=lambda t: (t[3], -t[2]))
+        print("The recall/candidate frontier over both filters:")
+        print()
+        print("%10s %9s %9s %12s   %s"
+              % ('confidence', 'nuclear', 'recall', 'cands/pick', 'filter'))
+        for (c, n, rec, per) in front:
+            print("%10s %9s %8.1f%% %12.1f   %s"
+                  % (('none' if c == 0 else '%.2f' % c),
+                     ('none' if n == 0 else '%.2f' % n),
+                     100 * rec, per,
+                     'judge only' if n == 0 else 'both'))
+        print()
+        # The frontier alone would flatter the nuclear filter, which always
+        # owns the cheapest corner however much recall it throws away. The
+        # question that decides the app is the other way round: hold recall
+        # at a level worth shipping, and see which setting is cheapest.
+        print("Cheapest setting that still finds a given share of cells:")
+        print()
+        print("%8s %10s %9s %12s   %s"
+              % ('recall', 'confidence', 'nuclear', 'cands/pick', 'verdict'))
+        for floor in (0.99, 0.97, 0.95, 0.90):
+            ok = [t for t in pts_all if t[2] >= floor]
+            if not ok:
+                print("%7.0f%% %10s %9s %12s   not reached by any setting"
+                      % (100 * floor, '-', '-', '-'))
+                continue
+            best = min(ok, key=lambda t: (t[3], -t[2]))
+            cheap_judge = min((t for t in ok if t[1] == 0.0),
+                              key=lambda t: (t[3], -t[2]), default=None)
+            if best[1] == 0.0:
+                verdict = 'judge alone'
+            elif cheap_judge is None:
+                verdict = 'only the pair reaches it'
+            else:
+                saved = cheap_judge[3] - best[3]
+                verdict = ('pair saves %.1f cands/pick' % saved
+                           if saved > 0.05 else 'tie; judge alone is simpler')
+            print("%7.0f%% %10s %9s %12.1f   %s"
+                  % (100 * floor,
+                     ('none' if best[0] == 0 else '%.2f' % best[0]),
+                     ('none' if best[1] == 0 else '%.2f' % best[1]),
+                     best[3], verdict))
         print()
 
     print("%-28s %7s %9s %8s %8s %8s"
