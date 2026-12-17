@@ -389,7 +389,15 @@ check("one of them rejects",
       any('Reject' in r for r in cap.get('radios') or []))
 check("one of them holds for review",
       any('review' in r for r in cap.get('radios') or []))
-check("the calculation is a checkbox", len(cap.get('checks') or []) == 1,
+check("the calculation is a checkbox",
+      any('Calculate' in c for c in cap.get('checks') or []),
+      str(cap.get('checks')))
+# Asked here so the measurement plan is settled with everything else,
+# rather than stopping the run at the very end to ask.
+check("so is the detailed measurement question",
+      any('detailed' in c for c in cap.get('checks') or []),
+      str(cap.get('checks')))
+check("and there are only those two", len(cap.get('checks') or []) == 2,
       str(cap.get('checks')))
 check("it says nothing is guessed at",
       'not confident' in (cap.get('labels') or ''), cap.get('labels', '')[:80])
