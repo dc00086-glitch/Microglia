@@ -254,9 +254,16 @@ check("no stage starts before the last question",
       "%s then %s" % (asks[-1], runs[0]))
 
 print("\n2. the stages run in the order that feeds them")
-order = [c for c in p.calls if c.startswith('run:')]
+# Rejecting the leftovers is what lets the run reach the calculation: with
+# cells still held it deliberately stops short, which section 5 pins.
+p_all = Pipeline(somas_already=0, masks=[mask(200, True), mask(300)])
+drive(p_all, finish=(True, True))
+order = [c for c in p_all.calls if c.startswith('run:')]
 want = ['run:find', 'run:outline', 'run:grow', 'run:size', 'run:calculate']
 check("find, outline, grow, size, calculate", order == want, str(order))
+check("the held run stops before calculating",
+      [c for c in p.calls if c.startswith('run:')] == want[:-1],
+      str([c for c in p.calls if c.startswith('run:')]))
 
 print("\n3. somas already marked are not thrown away")
 p2 = Pipeline(somas_already=4, masks=[mask(200, True)])

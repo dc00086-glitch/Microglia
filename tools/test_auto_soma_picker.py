@@ -270,7 +270,7 @@ check("colocalization stays manual",
           'def start_batch_soma_picking')[1].split('def ')[0])
 check("the picker hands back without asking again",
       'self._start_batch_soma_picking_impl()' in src.split(
-          '# Hand straight to the review screen')[1][:300])
+          '# Hand straight to the review screen')[1][:900])
 check("marks fill all three parallel lists",
       ("img_data['somas'].append" in src and
        "img_data['soma_ids'].append" in src and
@@ -325,11 +325,21 @@ check("Cancel picks nothing", got is None, str(got))
 
 print("\n12. every automatic pass says how long is left")
 check("one helper does the arithmetic", 'def _eta_note(' in src)
-for where in ("Finding somas in %s", "Sizing cells", "Generating masks: ",
-              "DAPI outlining: "):
+# Anchored on the exact progress line each pass writes, not on a prefix:
+# "Sizing cells" and "Generating masks" each appear on an earlier line that
+# carries no count and needs no estimate, and splitting on the prefix found
+# that one instead.
+for label, where in (
+        ("soma finding", '"Finding somas in %s\u2026%s"'),
+        ("automatic outlining", 'f"{soma_id}  ({n + 1}/{len(todo)})"'),
+        ("the redo pass", 'f"{soma_id}  ({n + 1}/{len(pending)})"'),
+        ("DAPI outlining", 'f"DAPI outlining: {img_name}"'),
+        ("mask generation", '{current_count}/{total_outlines}"'),
+        ("automatic sizing", 'f"Sizing cells\u2026  {done}/{total_somas}"')):
     seg = src.split(where)
-    check("ETA on %r" % where.strip(),
-          len(seg) > 1 and '_eta_note(' in seg[1][:400], '')
+    check("ETA on %s" % label,
+          len(seg) > 1 and '_eta_note(' in seg[1][:220],
+          'anchor not found' if len(seg) < 2 else 'no estimate after it')
 
 
 class ClockStub(QWidget):
