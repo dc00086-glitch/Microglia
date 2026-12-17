@@ -89,7 +89,12 @@ def main():
                          'processed images is the wrong bar for raw ones, '
                          'where the background has not been suppressed, so '
                          'the cut is swept rather than assumed')
-    ap.add_argument('--nucleus-radius-um', type=float, default=2.0)
+    ap.add_argument('--nucleus-radii', default='1,2',
+                    help='how close the nuclear stain has to be, as the '
+                         'radius of the disc sampled under each candidate. '
+                         '2 um asks whether a nucleus is nearby; 1 um asks '
+                         'whether one is under the candidate. Which is the '
+                         'better question is measured, not assumed')
     ap.add_argument('--cuts', default='0,0.4,0.5,0.6,0.7,0.75,0.8,0.85',
                     help='confidence cuts to report recall and candidates '
                          'per pick for. 0 is the baseline every other row '
@@ -123,12 +128,16 @@ def main():
     # on another.
     ncuts = sorted(set([0.0] + [float(x) for x in a.nuclear_cuts.split(',')
                                 if x.strip() != '']))
+    radii = sorted(set(float(x) for x in a.nucleus_radii.split(',')
+                       if x.strip() != '')) or [2.0]
     found = {c: 0 for c in cuts}
     kept = {c: 0 for c in cuts}
     # Every (confidence, nuclear) pair, so the two filters can be compared
     # on one frontier instead of at a single guessed nuclear cut.
-    gfound = {(c, n): 0 for c in cuts for n in ncuts}
-    gkept = {(c, n): 0 for c in cuts for n in ncuts}
+    gfound = {(c, n, rad): 0
+              for c in cuts for n in ncuts for rad in radii}
+    gkept = {(c, n, rad): 0
+             for c in cuts for n in ncuts for rad in radii}
     total_picks = 0
 
     for tp in tps:
@@ -170,10 +179,11 @@ def main():
             # The nuclear channel is already loaded as the model's extra,
             # so the second filter costs nothing to evaluate here.
             dap = extras[0] if extras else None
-            nuc = (C.dapi_fraction(dap, raw, a.pixel_size,
-                                   a.nucleus_radius_um)
-                   if dap is not None and len(raw)
-                   else np.zeros(len(raw)))
+            nuc = {}
+            for rad in radii:
+                nuc[rad] = (C.dapi_fraction(dap, raw, a.pixel_size, rad)
+                            if dap is not None and len(raw)
+                            else np.zeros(len(raw)))
             scored = []
             for ci, (cr, cc) in enumerate(raw):
                 on_pick = any(np.hypot(cr - r, cc - c) <= tol_px
@@ -190,21 +200,23 @@ def main():
                         miss_none += 1
                     continue
                 (hit_conf if on_pick else miss_conf).append(float(conf))
-                scored.append((cr, cc, float(conf), float(nuc[ci])))
+                scored.append((cr, cc, float(conf),
+                               {rad: float(nuc[rad][ci]) for rad in radii}))
 
             for c in cuts:
                 for n in ncuts:
-                    keep = [(r, cc2) for (r, cc2, v, nv) in scored
-                            if v >= c and nv >= n]
-                    gkept[(c, n)] += len(keep)
-                    hits = sum(
-                        1 for (pr, pc) in pts
-                        if any(np.hypot(sr - pr, sc - pc) <= tol_px
-                               for (sr, sc) in keep))
-                    gfound[(c, n)] += hits
-                    if n == 0.0:
-                        kept[c] += len(keep)
-                        found[c] += hits
+                    for rad in radii:
+                        keep = [(r, cc2) for (r, cc2, v, nv) in scored
+                                if v >= c and nv[rad] >= n]
+                        gkept[(c, n, rad)] += len(keep)
+                        hits = sum(
+                            1 for (pr, pc) in pts
+                            if any(np.hypot(sr - pr, sc - pc) <= tol_px
+                                   for (sr, sc) in keep))
+                        gfound[(c, n, rad)] += hits
+                        if n == 0.0 and rad == radii[0]:
+                            kept[c] += len(keep)
+                            found[c] += hits
             print("  %d images, %d scored" % (images,
                                               len(hit_conf) + len(miss_conf)))
 
@@ -248,24 +260,31 @@ def main():
         pts_all = []
         for c in cuts:
             for n in ncuts:
-                pts_all.append((c, n, gfound[(c, n)] / total_picks,
-                                gkept[(c, n)] / total_picks))
+                for rad in radii:
+                    # With no nuclear cut the radius is not consulted, so
+                    # every radius gives the same point. Keep one.
+                    if n == 0.0 and rad != radii[0]:
+                        continue
+                    pts_all.append((c, n, rad,
+                                    gfound[(c, n, rad)] / total_picks,
+                                    gkept[(c, n, rad)] / total_picks))
         front = []
-        for (c, n, rec, per) in pts_all:
+        for (c, n, rad, rec, per) in pts_all:
             if not any(r2 >= rec and p2 <= per and (r2 > rec or p2 < per)
-                       for (c2, n2, r2, p2) in pts_all
-                       if (c2, n2) != (c, n)):
-                front.append((c, n, rec, per))
-        front.sort(key=lambda t: (t[3], -t[2]))
+                       for (c2, n2, rad2, r2, p2) in pts_all
+                       if (c2, n2, rad2) != (c, n, rad)):
+                front.append((c, n, rad, rec, per))
+        front.sort(key=lambda t: (t[4], -t[3]))
         print("The recall/candidate frontier over both filters:")
         print()
-        print("%10s %9s %9s %12s   %s"
-              % ('confidence', 'nuclear', 'recall', 'cands/pick', 'filter'))
-        for (c, n, rec, per) in front:
-            print("%10s %9s %8.1f%% %12.1f   %s"
+        print("%10s %9s %8s %9s %12s   %s"
+              % ('confidence', 'nuclear', 'radius', 'recall', 'cands/pick',
+                 'filter'))
+        for (c, n, rad, rec, per) in front:
+            print("%10s %9s %7.1f\u00b5m %8.1f%% %12.1f   %s"
                   % (('none' if c == 0 else '%.2f' % c),
                      ('none' if n == 0 else '%.2f' % n),
-                     100 * rec, per,
+                     rad, 100 * rec, per,
                      'judge only' if n == 0 else 'both'))
         print()
         # The frontier alone would flatter the nuclear filter, which always
@@ -274,30 +293,31 @@ def main():
         # at a level worth shipping, and see which setting is cheapest.
         print("Cheapest setting that still finds a given share of cells:")
         print()
-        print("%8s %10s %9s %12s   %s"
-              % ('recall', 'confidence', 'nuclear', 'cands/pick', 'verdict'))
+        print("%8s %10s %9s %8s %12s   %s"
+              % ('recall', 'confidence', 'nuclear', 'radius', 'cands/pick',
+                 'verdict'))
         for floor in (0.99, 0.97, 0.95, 0.90):
-            ok = [t for t in pts_all if t[2] >= floor]
+            ok = [t for t in pts_all if t[3] >= floor]
             if not ok:
-                print("%7.0f%% %10s %9s %12s   not reached by any setting"
-                      % (100 * floor, '-', '-', '-'))
+                print("%7.0f%% %10s %9s %8s %12s   not reached by any setting"
+                      % (100 * floor, '-', '-', '-', '-'))
                 continue
-            best = min(ok, key=lambda t: (t[3], -t[2]))
+            best = min(ok, key=lambda t: (t[4], -t[3]))
             cheap_judge = min((t for t in ok if t[1] == 0.0),
-                              key=lambda t: (t[3], -t[2]), default=None)
+                              key=lambda t: (t[4], -t[3]), default=None)
             if best[1] == 0.0:
                 verdict = 'judge alone'
             elif cheap_judge is None:
                 verdict = 'only the pair reaches it'
             else:
-                saved = cheap_judge[3] - best[3]
+                saved = cheap_judge[4] - best[4]
                 verdict = ('pair saves %.1f cands/pick' % saved
                            if saved > 0.05 else 'tie; judge alone is simpler')
-            print("%7.0f%% %10s %9s %12.1f   %s"
+            print("%7.0f%% %10s %9s %7.1f\u00b5m %12.1f   %s"
                   % (100 * floor,
                      ('none' if best[0] == 0 else '%.2f' % best[0]),
                      ('none' if best[1] == 0 else '%.2f' % best[1]),
-                     best[3], verdict))
+                     best[2], best[4], verdict))
         print()
 
     print("%-28s %7s %9s %8s %8s %8s"
