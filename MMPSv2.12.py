@@ -6438,6 +6438,15 @@ class MicrogliaAnalysisGUI(QMainWindow):
             "image, not for a batch.")
         exact_rb_action.toggled.connect(
             lambda v: setattr(self, 'exact_rolling_ball', bool(v)))
+        advanced_menu.addSeparator()
+        full_auto_action = advanced_menu.addAction("Full Automatic Run…")
+        full_auto_action.setToolTip(
+            "Find the cells, outline them, grow the masks, size them and "
+            "calculate the results in one run.\n"
+            "Every tolerance is asked before it starts; anything that fails "
+            "one is held for review or rejected, as you choose.")
+        full_auto_action.triggered.connect(self.run_auto_pipeline)
+        advanced_menu.addSeparator()
         clear_outlines_action = advanced_menu.addAction("Clear Soma Outlines...")
         clear_outlines_action.setToolTip(
             "Delete the outlines for a range of somas so they can be redone")
@@ -20986,6 +20995,328 @@ if __name__ == '__main__':
         self.mq_auto_frac = float(r.get('frac', 0.2))
         return float(r['threshold']), True
 
+    def _auto_pipeline_finish_dialog(self):
+        """What to do with whatever the models were not sure about.
+
+        Returns (reject_leftovers, calculate) or None if cancelled.
+        """
+        from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QRadioButton,
+                                     QCheckBox, QGroupBox, QDialogButtonBox)
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Full Automatic Run \u2014 when it finishes")
+        outer = QVBoxLayout(dlg)
+        lead = QLabel(
+            "Anything the models were not confident enough about is never "
+            "guessed at. Say what should happen to it.")
+        lead.setWordWrap(True)
+        outer.addWidget(lead)
+
+        g = QGroupBox("Cells that did not clear a tolerance")
+        f = QVBoxLayout(g)
+        rb_review = QRadioButton("Hold them for me to review at the end")
+        rb_reject = QRadioButton("Reject them outright")
+        rb_review.setChecked(True)
+        rb_reject.setToolTip(
+            "Rejected cells are left out of the results entirely. Use this "
+            "when you would rather have fewer cells than check any.")
+        f.addWidget(rb_review)
+        f.addWidget(rb_reject)
+        outer.addWidget(g)
+
+        cb_calc = QCheckBox("Calculate the results when it finishes")
+        cb_calc.setChecked(True)
+        cb_calc.setToolTip(
+            "Runs the morphology calculation on everything approved, so the "
+            "run ends with the results file written.")
+        outer.addWidget(cb_calc)
+        note = QLabel(
+            "<i>Held cells are not calculated until you have reviewed them, "
+            "so the results cover what was approved.</i>")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: gray;")
+        outer.addWidget(note)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        outer.addWidget(buttons)
+        dlg.setMinimumWidth(470)
+        if dlg.exec_() != QDialog.Accepted:
+            return None
+        return bool(rb_reject.isChecked()), bool(cb_calc.isChecked())
+
+    def run_auto_pipeline(self):
+        """Find, outline, grow, size and calculate in one unattended run.
+
+        Everything that needs a decision is asked before it starts, so the
+        run does not stop an hour in to ask how big the masks should be.
+        What the models are not confident about is not guessed at: it is
+        held for review or rejected, whichever was asked for.
+        """
+        ml = get_ml_outliner()
+        mq = get_mask_qa_model()
+        for _m in drain_ml_messages():
+            self.log(_m)
+        missing = []
+        if ml is None:
+            missing.append("the outlining model")
+        if mq is None:
+            missing.append("the sizing model")
+        if missing:
+            QMessageBox.warning(
+                self, "Full Automatic Run",
+                "This needs both trained models, and %s could not be "
+                "loaded.\n\nPut them beside MMPS or in your Downloads "
+                "folder." % " and ".join(missing))
+            return
+
+        selected = [n for n, d in self.images.items() if d.get('selected')]
+        if not selected:
+            QMessageBox.warning(self, "Full Automatic Run",
+                                "No images are selected.")
+            return
+        unprocessed = [n for n in selected
+                       if self.images[n]['status'] == 'loaded']
+        if unprocessed:
+            QMessageBox.warning(
+                self, "Full Automatic Run",
+                "%d of the selected images have not been processed yet. Run "
+                "Process Images first \u2014 the models read the cleaned "
+                "images." % len(unprocessed))
+            return
+
+        # --- the questions, in the order the stages run ------------------
+        find_first = not any(self.images[n]['somas'] for n in selected)
+        cut = None
+        if find_first:
+            cut = self._auto_soma_cut_dialog(len(selected))
+            if cut is None:
+                return
+        else:
+            n_have = sum(len(self.images[n]['somas']) for n in selected)
+            ans = QMessageBox.question(
+                self, "Full Automatic Run",
+                "%d somas are already marked.\n\nUse those, or find them "
+                "again from scratch?" % n_have,
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                QMessageBox.Yes)
+            if ans == QMessageBox.Cancel:
+                return
+            if ans == QMessageBox.No:
+                cut = self._auto_soma_cut_dialog(len(selected))
+                if cut is None:
+                    return
+                find_first = True
+
+        got_thr = self._automatic_settings_dialog(ml)
+        if got_thr is None:
+            return
+        _ok, thr = got_thr
+
+        if self._generate_masks(configure_only=True) is not True:
+            return
+
+        got = self._mq_gate_dialog(
+            mq, "Full Automatic Run \u2014 sizing",
+            "<b>How much should the sizing model decide on its own?</b><br>"
+            "This applies to the cells whose outlines came through.")
+        if got is None:
+            return
+        gate, apply_decisions = got
+
+        got_fin = self._auto_pipeline_finish_dialog()
+        if got_fin is None:
+            return
+        reject_leftovers, want_calc = got_fin
+
+        # --- run ----------------------------------------------------------
+        t0 = time.time()
+        self.log("=" * 50)
+        self.log("\u26a1 FULL AUTOMATIC RUN")
+        self.log("  %d images | outline gate %s | sizing gate %s | "
+                 "leftovers %s"
+                 % (len(selected),
+                    "review all" if thr is None else "%.3f" % thr,
+                    "review all" if gate == float('inf') else "%.3f" % gate,
+                    "rejected" if reject_leftovers else "held for review"))
+        self.log("=" * 50)
+
+        from PyQt5.QtWidgets import QProgressDialog
+
+        # 1. find the cells -------------------------------------------------
+        if find_first:
+            prog = QProgressDialog("Finding somas\u2026", "Stop", 0,
+                                   len(selected), self)
+            prog.setWindowTitle("Full Automatic Run \u2014 finding cells")
+            prog.setWindowModality(Qt.WindowModal)
+            prog.setMinimumDuration(0)
+            t_find = time.time()
+            n_found = 0
+            for i, name in enumerate(selected):
+                if prog.wasCanceled():
+                    break
+                prog.setValue(i)
+                prog.setLabelText("Finding somas in %s\u2026%s"
+                                  % (name, self._eta_note(t_find, i,
+                                                          len(selected))))
+                QApplication.processEvents()
+                img_data = self.images[name]
+                found, why = self._auto_somas_for_image(
+                    img_data, ml, cut, self._get_pixel_size(name))
+                if found is None:
+                    self.log("   %s skipped: %s" % (name, why))
+                    continue
+                img_data['somas'].clear()
+                img_data['soma_ids'].clear()
+                img_data['soma_groups'].clear()
+                for (r, c) in found:
+                    img_data['somas'].append((r, c))
+                    img_data['soma_ids'].append("soma_%d_%d" % (r, c))
+                    img_data['soma_groups'].append("")
+                if found and img_data['status'] == 'processed':
+                    img_data['status'] = 'somas_picked'
+                self._update_file_list_item(name)
+                n_found += len(found)
+            prog.setValue(len(selected))
+            prog.close()
+            self.log("  found %d somas" % n_found)
+            if not n_found:
+                QMessageBox.warning(self, "Full Automatic Run",
+                                    "No somas were found, so there is "
+                                    "nothing to outline.")
+                return
+
+        queue = []
+        for img_name in selected:
+            for soma_idx in range(len(self.images[img_name]['somas'])):
+                queue.append((img_name, soma_idx))
+        if not queue:
+            QMessageBox.warning(self, "Full Automatic Run",
+                                "No somas to work from.")
+            return
+        self.outlining_queue = queue
+
+        # 2. outline ---------------------------------------------------------
+        todo = [(i, k) for i, k in enumerate(queue)
+                if not self._soma_has_outline(*k)]
+        progress = QProgressDialog("Outlining with the trained model\u2026",
+                                   "Stop", 0, max(len(todo), 1), self)
+        progress.setWindowTitle("Full Automatic Run \u2014 outlining")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        self.auto_outlined_points = {}
+        self.failed_auto_outlines = []
+        px = self._get_pixel_size()
+        done, auto_ok, needs_review = self._ml_outline_pass(
+            ml, todo, thr, px, progress)
+        progress.close()
+        for _m in drain_ml_messages():
+            self.log(_m)
+        self._update_outline_progress()
+        self.log("  outlined %d, accepted %d, %d held, %d failed"
+                 % (done, auto_ok, len(needs_review),
+                    len(self.failed_auto_outlines)))
+
+        if auto_ok == 0:
+            self._ml_review_order = None
+            QMessageBox.information(
+                self, "Full Automatic Run",
+                "No outline was confident enough to accept unseen, so there "
+                "is nothing to grow masks from.\n\n%d are waiting for "
+                "review." % len(needs_review))
+            if needs_review:
+                self._start_review_mode()
+            return
+
+        # 3. grow ------------------------------------------------------------
+        self.log("  growing masks\u2026")
+        self._generate_masks(ask=False)
+
+        # 4. size --------------------------------------------------------------
+        stats = self._run_ml_mask_qa(gate, apply_decisions=apply_decisions)
+        if stats is None:
+            QMessageBox.warning(self, "Full Automatic Run",
+                                "Masks were grown but none could be sized.")
+            return
+        path = self._write_mq_decisions(gate, apply_decisions)
+        self.log("  sized %d cells, %d approved automatically, %d for review"
+                 % (stats['scored'], stats['auto'], stats['review']))
+        if path:
+            self.log("  decisions written to %s" % os.path.basename(path))
+
+        # Everything the models left undecided.
+        self._flatten_masks()
+        leftover = [f for f in self.all_masks_flat
+                    if f['mask_data'].get('approved') is None
+                    and not f['mask_data'].get('duplicate', False)]
+        if reject_leftovers and leftover:
+            for f in leftover:
+                # Flagged the way every other automatic rejection is, one
+                # boolean named for the reason, so a later pass can tell a
+                # tolerance rejection from a duplicate or a border touch.
+                f['mask_data']['approved'] = False
+                f['mask_data']['tolerance_rejected'] = True
+            self.log("  rejected %d masks that cleared no tolerance"
+                     % len(leftover))
+        self._auto_save()
+
+        elapsed = time.time() - t0
+        self.log("\u26a1 run finished in %s" % _format_duration(elapsed))
+        self.log("=" * 50)
+
+        # 5. calculate ----------------------------------------------------------
+        held = (0 if reject_leftovers
+                else len(needs_review) + stats['review'])
+        lines = ["Ran %d cells in %s." % (len(queue),
+                                          _format_duration(elapsed)), "",
+                 "%d outlines accepted, %d of those sized and approved "
+                 "automatically." % (auto_ok, stats['auto'])]
+        if reject_leftovers:
+            lines.append("%d rejected for not clearing a tolerance."
+                         % len(leftover))
+        else:
+            if needs_review:
+                lines.append("%d cells need their outline reviewed."
+                             % len(needs_review))
+            if stats['review']:
+                lines.append("%d cells need their size checked."
+                             % stats['review'])
+        if self.failed_auto_outlines:
+            lines.append("%d could not be outlined at all."
+                         % len(self.failed_auto_outlines))
+
+        if want_calc and (reject_leftovers or not held):
+            QMessageBox.information(self, "Full Automatic Run",
+                                    "\n".join(lines + ["", "Calculating the "
+                                                        "results now."]))
+            self.batch_calculate_morphology()
+            return
+
+        if want_calc and held:
+            lines += ["", "The results are not calculated yet: %d cells are "
+                      "waiting for review, and calculating now would leave "
+                      "them out." % held]
+        box = QMessageBox(self)
+        box.setWindowTitle("Full Automatic Run")
+        box.setText("\n".join(lines))
+        b_soma = (box.addButton("Review outlines", QMessageBox.AcceptRole)
+                  if (not reject_leftovers and needs_review) else None)
+        b_mask = (box.addButton("Review mask sizes", QMessageBox.AcceptRole)
+                  if (not reject_leftovers and stats['review']) else None)
+        b_calc = (box.addButton("Calculate anyway", QMessageBox.AcceptRole)
+                  if want_calc and held else None)
+        box.addButton("Later", QMessageBox.RejectRole)
+        box.exec_()
+        clicked = box.clickedButton()
+        if b_soma is not None and clicked is b_soma:
+            self._ml_review_order = None
+            self._start_review_mode()
+        elif b_mask is not None and clicked is b_mask:
+            self._begin_mask_qa()
+        elif b_calc is not None and clicked is b_calc:
+            self.batch_calculate_morphology()
+
     def _ml_mask_qa_dialog(self):
         """Offer the accuracy/coverage trade the model measured, then run it.
 
@@ -21091,27 +21422,38 @@ if __name__ == '__main__':
             return bool(self._ml_mask_qa_dialog())
         return clicked is b_manual
 
+    def _flatten_masks(self):
+        """Every mask of every selected image, in review order.
+
+        The QA grid builds this on its way in, and the unattended run needs
+        the same list without entering the grid -- the morphology step reads
+        it to find what was approved. One copy, so the two cannot drift into
+        different orders or different filters.
+        """
+        self.all_masks_flat = []
+        for img_name, img_data in self.images.items():
+            if not img_data['selected']:
+                continue
+            # By soma pick order, then largest area first within each soma,
+            # so review flows big -> small.
+            sorted_masks = sorted(
+                img_data['masks'],
+                key=lambda m: (m.get('soma_idx', 0),
+                               -m.get('target_area_um2', 0)))
+            for mask_data in sorted_masks:
+                self.all_masks_flat.append({
+                    'image_name': img_name,
+                    'mask_data': mask_data,
+                })
+        return self.all_masks_flat
+
     def _begin_mask_qa(self):
         """Start the QA pass itself. Call this, not start_batch_qa, from code
         that has already settled how the cells get sized."""
         # When this run began, so the progress bar can estimate from the pace
         # actually being worked at rather than a guess.
         self._qa_run_started = time.time()
-        # Flatten all masks from all images
-        self.all_masks_flat = []
-        for img_name, img_data in self.images.items():
-            if not img_data['selected']:
-                continue
-            # Sort masks: by soma pick order (soma_idx), then largest area first
-            # within each soma so QA flows big→small
-            size_key = 'target_area_um2'
-            sorted_masks = sorted(img_data['masks'],
-                                  key=lambda m: (m.get('soma_idx', 0), -m.get(size_key, 0)))
-            for mask_data in sorted_masks:
-                self.all_masks_flat.append({
-                    'image_name': img_name,
-                    'mask_data': mask_data,
-                })
+        self._flatten_masks()
 
         if not self.all_masks_flat:
             QMessageBox.warning(self, "Warning", "No masks to QA")
