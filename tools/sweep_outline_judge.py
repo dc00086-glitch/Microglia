@@ -82,6 +82,12 @@ def main():
     ap.add_argument('--soma-um', type=float, default=8.8)
     ap.add_argument('--limit', type=int, default=10,
                     help='images to measure; the model is slow per candidate')
+    ap.add_argument('--nuclear-cut', type=float, default=0.5,
+                    help='also require this much of the disc to be nuclear, '
+                         'and report the two filters together. The nuclear '
+                         'score costs almost nothing at 0.5 and asks a '
+                         'different question, so the two may not overlap')
+    ap.add_argument('--nucleus-radius-um', type=float, default=2.0)
     ap.add_argument('--cuts', default='0,0.4,0.5,0.6,0.7,0.75,0.8,0.85',
                     help='confidence cuts to report recall and candidates '
                          'per pick for. 0 is the baseline every other row '
@@ -115,6 +121,8 @@ def main():
     # on another.
     found = {c: 0 for c in cuts}
     kept = {c: 0 for c in cuts}
+    found2 = {c: 0 for c in cuts}
+    kept2 = {c: 0 for c in cuts}
     total_picks = 0
 
     for tp in tps:
@@ -153,8 +161,15 @@ def main():
                           a.threshold), sig, a.pixel_size, a.nms_um)
             images += 1
             total_picks += len(pts)
+            # The nuclear channel is already loaded as the model's extra,
+            # so the second filter costs nothing to evaluate here.
+            dap = extras[0] if extras else None
+            nuc = (C.dapi_fraction(dap, raw, a.pixel_size,
+                                   a.nucleus_radius_um)
+                   if dap is not None and len(raw)
+                   else np.zeros(len(raw)))
             scored = []
-            for (cr, cc) in raw:
+            for ci, (cr, cc) in enumerate(raw):
                 on_pick = any(np.hypot(cr - r, cc - c) <= tol_px
                               for (r, c) in pts)
                 try:
@@ -169,15 +184,20 @@ def main():
                         miss_none += 1
                     continue
                 (hit_conf if on_pick else miss_conf).append(float(conf))
-                scored.append((cr, cc, float(conf)))
+                scored.append((cr, cc, float(conf), float(nuc[ci])))
 
             for c in cuts:
-                surv = [(r, cc2) for (r, cc2, v) in scored if v >= c]
-                kept[c] += len(surv)
-                for (pr, pc) in pts:
-                    if any(np.hypot(sr - pr, sc - pc) <= tol_px
-                           for (sr, sc) in surv):
-                        found[c] += 1
+                for store_f, store_k, keep in (
+                        (found, kept,
+                         [(r, cc2) for (r, cc2, v, _n) in scored if v >= c]),
+                        (found2, kept2,
+                         [(r, cc2) for (r, cc2, v, n) in scored
+                          if v >= c and n >= a.nuclear_cut])):
+                    store_k[c] += len(keep)
+                    for (pr, pc) in pts:
+                        if any(np.hypot(sr - pr, sc - pc) <= tol_px
+                               for (sr, sc) in keep):
+                            store_f[c] += 1
             print("  %d images, %d scored" % (images,
                                               len(hit_conf) + len(miss_conf)))
 
@@ -196,23 +216,27 @@ def main():
     print("%d images, %d picks" % (images, total_picks))
     print()
     if total_picks:
-        print("%10s %9s %12s %10s %12s"
-              % ('confidence', 'recall', 'cands/pick', 'cands',
-                 'vs baseline'))
         base_r = found[0.0] / total_picks
         base_k = kept[0.0]
+        print("%10s %9s %11s %4s %9s %11s"
+              % ('confidence', 'recall', 'cands/pick', '', 'recall',
+                 'cands/pick'))
+        print("%10s %9s %11s %4s %9s %11s"
+              % ('', 'judge', 'only', '', 'judge +', 'nuclear'))
         for c in cuts:
             rec = found[c] / total_picks
             per = kept[c] / total_picks
-            if c == 0.0:
-                note = 'baseline, no judge'
-            else:
-                cut_pct = 1.0 - (kept[c] / base_k if base_k else 1.0)
-                note = ('%+.1f%% recall, %.0f%% fewer candidates'
-                        % (-100 * (base_r - rec), 100 * cut_pct))
-            print("%10s %9.1f%% %12.1f %10d  %s"
+            rec2 = found2[c] / total_picks
+            per2 = kept2[c] / total_picks
+            print("%10s %9.1f%% %11.1f %4s %9.1f%% %11.1f"
                   % (('none' if c == 0 else '%.2f' % c),
-                     100 * rec, per, kept[c], note))
+                     100 * rec, per, '', 100 * rec2, per2))
+        print()
+        print("The right-hand pair also requires %.2f of the disc to be "
+              "nuclear." % a.nuclear_cut)
+        print("If it drops the candidate count at the same recall, the two")
+        print("filters are catching different things and belong together.")
+        print("If it only costs recall, the judge already covers it.")
         print()
 
     print("%-28s %7s %9s %8s %8s %8s"
