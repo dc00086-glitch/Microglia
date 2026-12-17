@@ -87,11 +87,7 @@ def main():
         base_dir = os.path.join(a.root, tp) if tp != '.' else a.root
         somas_dir = os.path.join(base_dir, 'Output', 'somas')
         img_dir = os.path.join(base_dir, a.image_subdir)
-        if not os.path.isdir(somas_dir):
-            print("no somas/ in %s" % os.path.join(base_dir, 'Output'))
-            continue
-        if not os.path.isdir(img_dir):
-            print("no images in %s" % img_dir)
+        if not os.path.isdir(somas_dir) or not os.path.isdir(img_dir):
             continue
         idx = C.index_images(img_dir)
         picks = C.picks_by_image(somas_dir)
@@ -140,8 +136,15 @@ def main():
                 print("  %d images, %d picks" % (images, total_picks))
 
     if not total_picks:
-        sys.exit("No picks found. Check --root, --timepoints and "
-                 "--image-subdir.")
+        # Picks and images are found separately and then matched, so an
+        # empty run has three causes that look identical from outside.
+        # check_soma_candidates already knows how to tell them apart and
+        # name the folders that do hold images, so say that rather than
+        # leaving the user to guess which of the three it was.
+        print("Nothing was scanned.")
+        print()
+        print(C.explain_empty(a.root, tps, a.image_subdir))
+        sys.exit(1)
 
     print()
     print("%d images, %d picks" % (images, total_picks))
