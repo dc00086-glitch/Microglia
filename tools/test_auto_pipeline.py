@@ -120,6 +120,10 @@ class Pipeline(QWidget):
         self.calls.append('ask:masksizes' if configure_only else 'run:grow')
         return True
 
+    def collect_metadata_for_images(self):
+        self.calls.append('ask:metadata')
+        return self.answer_metadata
+
     # --- the stages -----------------------------------------------------
     def _auto_somas_for_image(self, img_data, ml, cut, px):
         self.calls.append('run:find')
@@ -182,6 +186,8 @@ def drive(pipe, finish=(False, True, True), box_press="Later", setup=True):
         reject=bool(finish[0]), calc=bool(finish[1]),
         detail=bool(finish[2] if len(finish) > 2 else True),
     ) if setup else None)
+    if not hasattr(pipe, 'answer_metadata'):
+        pipe.answer_metadata = True
 
     real_ml = app.get_ml_outliner
     real_mq = app.get_mask_qa_model
@@ -434,6 +440,44 @@ check("the outline gate is a confidence, not a rank",
       0.5 <= got3['thr'] <= 0.99, str(got3['thr']))
 check("the sizing gate came from the model's own calibration",
       got3['gate'] in (0.9, 0.75), str(got3['gate']))
+
+print("\n10b. the metadata is asked with the settings, not hours later")
+pm = Pipeline(somas_already=2, masks=[mask(200, True)])
+drive(pm, finish=(True, True))
+check("it is asked", 'ask:metadata' in pm.calls, str(pm.calls))
+check("before any stage runs",
+      pm.calls.index('ask:metadata') <
+      min(i for i, c in enumerate(pm.calls) if c.startswith('run:')),
+      str(pm.calls))
+check("right after the settings",
+      pm.calls.index('ask:metadata') == pm.calls.index('ask:setup') + 1,
+      str(pm.calls))
+pm2 = Pipeline(somas_already=2, masks=[mask(200, True)])
+pm2.answer_metadata = False
+drive(pm2, finish=(True, True))
+check("cancelling it runs nothing",
+      not [c for c in pm2.calls if c.startswith('run:')], str(pm2.calls))
+pm3 = Pipeline(somas_already=2, masks=[mask(200, True)])
+drive(pm3, finish=(True, False))
+check("not asked when nothing is being calculated",
+      'ask:metadata' not in pm3.calls, str(pm3.calls))
+
+print("\n10c. the run is never left looking as though it is still working")
+src0 = open(os.path.join(ROOT, "MMPSv2.12.py"), encoding='utf-8').read()
+seg = src0.split('Metadata entry cancelled')[1][:700]
+check("cancelling the metadata releases the window",
+      '_finish_pipeline_window()' in seg, seg[:120])
+check("and says the results were not written",
+      'not written' in seg, seg[:120])
+rel = Pipeline()
+rel._pipeline_quiet = True
+rel._pipeline_window = None
+rel._pipeline_tally = None
+rel._finish_pipeline_window()
+# Without this, a run that set the flag and then failed before its window
+# existed would leave every LATER run with its popups suppressed.
+check("the quiet flag is cleared even with no window to close",
+      rel._pipeline_quiet is False, str(rel._pipeline_quiet))
 
 print("\n11. it is reachable from the Advanced menu")
 src = open(os.path.join(ROOT, "MMPSv2.12.py"), encoding='utf-8').read()

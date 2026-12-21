@@ -21910,6 +21910,16 @@ if __name__ == '__main__':
         reject_leftovers = setup['reject']
         want_calc = setup['calc']
         self._pipeline_want_detail = setup['detail']
+
+        # Metadata is asked HERE, not when the results are written. The
+        # calculation asks for whatever is missing at the very end, which
+        # in an unattended run means a question arriving hours after the
+        # last one -- and cancelling it abandons the results file. Asked
+        # now, it is part of the setup; asked later, it returns at once
+        # because nothing is missing any more.
+        if setup['calc'] and not self.collect_metadata_for_images():
+            return
+
         # From here to the end nothing asks to be acknowledged: every
         # decision has been made, so the run should not need a person.
         self._pipeline_quiet = True
@@ -24578,6 +24588,11 @@ if __name__ == '__main__':
 
     def _finish_pipeline_window(self):
         """Close the run's window and show its report, if a run opened one."""
+        # Cleared first and unconditionally. If it were only cleared along
+        # with a window, a run that set it and then failed before the window
+        # existed would leave every later run with its popups suppressed --
+        # the same silent state the frozen window came from.
+        self._pipeline_quiet = False
         win = getattr(self, '_pipeline_window', None)
         if win is None:
             return
@@ -24660,6 +24675,19 @@ if __name__ == '__main__':
         self.log("Checking metadata... (any missing info will be requested)")
         if not self.collect_metadata_for_images():
             self.log("⚠️ Metadata entry cancelled - analysis aborted")
+            # This return skips everything below, the results file included.
+            # An unattended run leaves its progress window open and its
+            # popups suppressed until something releases them, so skipping
+            # the metadata used to end the run looking as though it were
+            # still working: the window stayed up, every bar said done, and
+            # nothing ever closed it.
+            self._finish_pipeline_window()
+            QMessageBox.warning(
+                self, "Results not written",
+                "Metadata entry was cancelled, so the results file was not "
+                "written.\n\nThe masks and their approvals are saved. Run "
+                "Calculate Morphology again and fill the metadata in to "
+                "produce the results.")
             return
 
         # Predict each cell's morphology BEFORE saving so predicted_morphology
