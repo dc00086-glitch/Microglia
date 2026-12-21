@@ -613,6 +613,33 @@ if (exists("PAIRS") && !is.null(PAIRS) && nrow(PAIRS) > 0) {
                       "own cells are smaller than the agreed ones -- the",
                       "direction that drags a group mean down."))
   }
+
+  # Statistics can say the automatic run's own cells are blob-shaped; only
+  # looking at one says whether it is a cell at all. Name them, worst first,
+  # so they can be opened in MMPS rather than argued about from means.
+  .want <- c("mask_area_um2", "num_branches", "mask_circularity",
+             "total_skeleton_length_um", "soma_area")
+  if (all(.want %in% names(both_sides))) {
+    alone <- both_sides[both_sides$method == "Automatic" &
+                          !both_sides$.shared, , drop = FALSE]
+    if (nrow(alone) > 0) {
+      alone <- alone[, c("image_name", "soma_id", "group", .want)]
+      for (.c in .want) alone[[.c]] <- round(
+        suppressWarnings(as.numeric(alone[[.c]])), 2)
+      alone <- alone[order(alone$num_branches, alone$mask_circularity), ]
+      keep_result("04c_automatic_only_cells", utils::head(alone, 40),
+                  paste("The cells the automatic run found and the manual run",
+                        "did not, fewest branches first. Open the first few in",
+                        "MMPS: a normal soma with no processes is either not a",
+                        "cell or one whose processes were never segmented, and",
+                        "which it is decides whether to tighten the picker or",
+                        "the mask step. Full list in the CSV."))
+      utils::write.csv(alone,
+                       file.path(path.expand(out_dir),
+                                 "04c_automatic_only_cells_FULL.csv"),
+                       row.names = FALSE)
+    }
+  }
 }
 
 treat_tbl <- dplyr::bind_rows(lapply(metrics, function(m) {
