@@ -124,7 +124,9 @@ aov1 <- function(d, value_col = "value", by = "group") {
 # reported beside it. Where they disagree, trust the blocked one.
 aov2 <- function(d) {
   na4 <- c(p_group = NA_real_, p_method = NA_real_,
-           p_interaction = NA_real_, p_interaction_rm = NA_real_)
+           p_interaction = NA_real_, p_interaction_rm = NA_real_,
+           p_interaction_log = NA_real_, p_interaction_z = NA_real_,
+           fold_change = NA_real_)
   d <- as.data.frame(d)
   d <- d[!is.na(d$value), c("value", "group", "method", "animal_id")]
   if (nrow(d) < 6) return(na4)
@@ -140,7 +142,45 @@ aov2 <- function(d) {
   if (is.null(at)) return(na4)
   g <- function(term) if (term %in% rownames(at)) at[term, "Pr(>F)"] else NA_real_
   out <- c(p_group = g("group"), p_method = g("method"),
-           p_interaction = g("group:method"), p_interaction_rm = NA_real_)
+           p_interaction = g("group:method"), p_interaction_rm = NA_real_,
+           p_interaction_log = NA_real_, p_interaction_z = NA_real_,
+           fold_change = NA_real_)
+
+  # How far apart the two methods are, as a ratio. The interaction above
+  # cannot see this at all -- it asks whether the TREATMENT difference
+  # changes, so a metric that is eight times larger under one method but
+  # equally flat under both passes it.
+  mm <- mean(d$value[d$method == "Manual"], na.rm = TRUE)
+  ma <- mean(d$value[d$method == "Automatic"], na.rm = TRUE)
+  if (is.finite(mm) && is.finite(ma) && abs(mm) > .Machine$double.eps) {
+    out["fold_change"] <- ma / mm
+  }
+
+  # On the raw scale a metric measured eight times larger also varies
+  # eight times more, so the interaction is dominated by whichever method
+  # has the bigger numbers and has little power to see a PROPORTIONAL
+  # change in the treatment effect. Two scale-free versions of the same
+  # test: on the log, where a constant ratio between methods cancels, and
+  # on values standardised within each method, which is the scale
+  # conclusions are actually drawn on.
+  if (all(d$value > 0, na.rm = TRUE)) {
+    fl <- tryCatch(anova(lm(log(value) ~ group * method, data = d)),
+                   error = function(e) NULL)
+    if (!is.null(fl) && "group:method" %in% rownames(fl)) {
+      out["p_interaction_log"] <- fl["group:method", "Pr(>F)"]
+    }
+  }
+  dz <- d
+  dz$value <- ave(dz$value, dz$method, FUN = function(v) {
+    sdv <- sd(v, na.rm = TRUE)
+    if (!is.finite(sdv) || sdv == 0) return(v * 0)
+    (v - mean(v, na.rm = TRUE)) / sdv
+  })
+  fz <- tryCatch(anova(lm(value ~ group * method, data = dz)),
+                 error = function(e) NULL)
+  if (!is.null(fz) && "group:method" %in% rownames(fz)) {
+    out["p_interaction_z"] <- fz["group:method", "Pr(>F)"]
+  }
   rm_p <- tryCatch({
     d$animal_id <- factor(d$animal_id)
     fit2 <- aov(value ~ group * method + Error(animal_id), data = d)
@@ -514,6 +554,9 @@ two_way <- dplyr::bind_rows(lapply(metrics, function(m) {
     p_group = a["p_group"], p_method = a["p_method"],
     p_interaction = a["p_interaction"],
     p_interaction_rm = a["p_interaction_rm"],
+    p_interaction_log = a["p_interaction_log"],
+    p_interaction_z = a["p_interaction_z"],
+    fold_change = a["fold_change"],
     nl1_minus_veh_manual = man_d, nl1_minus_veh_auto = aut_d,
     p_nl1_veh_manual = pm, p_nl1_veh_auto = pa,
     verdict = dplyr::case_when(
@@ -540,19 +583,67 @@ keep_result("06b_two_way_treatment_by_method",
 
 keep_result("06c_two_way_summary",
             data.frame(
-              question = c("treatment effect, pooled over methods",
-                           "method shifts the value",
-                           "treatment effect DIFFERS between methods",
-                           "  (blocked on animal)",
-                           "direction of NL-1 vs Vehicle reversed"),
+              question = c(
+                "THE METHODS MEASURE DIFFERENT NUMBERS",
+                "  the method shifts the value (p_method)",
+                "  more than 2x apart",
+                "  more than 5x apart",
+                "THE TREATMENT EFFECT ITSELF",
+                "  any treatment effect, pooled over methods",
+                "  effect differs between methods (raw scale)",
+                "    the same, blocked on animal",
+                "    the same, on the log scale",
+                "    the same, standardised within method",
+                "  direction of NL-1 vs Vehicle reversed"),
               metrics_at_p_lt_0.05 = c(
-                sum(two_way$p_group < 0.05, na.rm = TRUE),
+                NA,
                 sum(two_way$p_method < 0.05, na.rm = TRUE),
+                sum(abs(log(pmax(two_way$fold_change, 1e-12))) >
+                      log(2), na.rm = TRUE),
+                sum(abs(log(pmax(two_way$fold_change, 1e-12))) >
+                      log(5), na.rm = TRUE),
+                NA,
+                sum(two_way$p_group < 0.05, na.rm = TRUE),
                 sum(two_way$p_interaction < 0.05, na.rm = TRUE),
                 sum(two_way$p_interaction_rm < 0.05, na.rm = TRUE),
+                sum(two_way$p_interaction_log < 0.05, na.rm = TRUE),
+                sum(two_way$p_interaction_z < 0.05, na.rm = TRUE),
                 sum(two_way$verdict == "DIRECTION REVERSED")),
               of_total = nrow(two_way)),
-            "The third row is the headline: how many metrics the method changes the answer for.")
+            paste("Two questions, and they are not the same one.",
+                  "The top block asks whether the two methods produce the",
+                  "same NUMBER; the bottom asks whether they produce the",
+                  "same TREATMENT EFFECT. A metric measured eight times",
+                  "larger under one method can still show the same (flat)",
+                  "treatment effect under both, which is why the",
+                  "interaction alone does not detect it."))
+
+# The metrics where the two methods are not measuring the same quantity,
+# whatever they then say about treatment.
+keep_result("06e_method_scale_difference",
+            two_way %>%
+              dplyr::select(metric, fold_change, p_method,
+                            p_interaction, p_interaction_log,
+                            p_interaction_z) %>%
+              dplyr::mutate(
+                how_far_apart = dplyr::case_when(
+                  is.na(fold_change) ~ "not comparable",
+                  abs(log(pmax(fold_change, 1e-12))) > log(5) ~
+                    "MORE THAN 5x",
+                  abs(log(pmax(fold_change, 1e-12))) > log(2) ~
+                    "more than 2x",
+                  abs(log(pmax(fold_change, 1e-12))) > log(1.2) ~
+                    "20-100% apart",
+                  TRUE ~ "within 20%")) %>%
+              dplyr::arrange(dplyr::desc(abs(log(pmax(fold_change,
+                                                      1e-12))))) %>%
+              dplyr::mutate(dplyr::across(where(is.numeric),
+                                          ~round(.x, 4))),
+            paste("fold_change is the automatic mean over the manual mean.",
+                  "1 means the two agree; 0.13 means the automatic run",
+                  "reports an eighth of the manual value for the same",
+                  "cells. Anything past 2x is not the same measurement,",
+                  "however well the treatment calls agree."))
 
 keep_result("06d_conclusion_changes",
             two_way %>%
@@ -573,12 +664,16 @@ keep_result("06d_conclusion_changes",
 cap_text <- function(m) {
   r <- two_way[two_way$metric == m, ]
   if (nrow(r) == 0) return("")
-  sprintf("treatment x method interaction p = %s%s   |   %s",
+  fc <- r$fold_change[1]
+  sprintf(paste("automatic / manual = %s   |   treatment x method",
+                "interaction p = %s (log %s, standardised %s)   |   %s"),
+          ifelse(is.na(fc), "NA", sprintf("%.2fx", fc)),
           ifelse(is.na(r$p_interaction[1]), "NA",
-                 format(round(r$p_interaction[1], 4), nsmall = 4)),
-          ifelse(is.na(r$p_interaction_rm[1]), "",
-                 sprintf("  (blocked on animal: %s)",
-                         format(round(r$p_interaction_rm[1], 4), nsmall = 4))),
+                 format(round(r$p_interaction[1], 3), nsmall = 3)),
+          ifelse(is.na(r$p_interaction_log[1]), "NA",
+                 format(round(r$p_interaction_log[1], 3), nsmall = 3)),
+          ifelse(is.na(r$p_interaction_z[1]), "NA",
+                 format(round(r$p_interaction_z[1], 3), nsmall = 3)),
           r$verdict[1])
 }
 
@@ -1025,6 +1120,27 @@ say("significant only by hand        %d",
 say("significant only automatically  %d",
     sum(agree$call == "GAINED by automatic"))
 say("effect changed sign             %d", sum(agree$sign_flip, na.rm = TRUE))
+say("")
+say("ARE THE TWO METHODS MEASURING THE SAME THING?")
+.lfc <- abs(log(pmax(two_way$fold_change, 1e-12)))
+say("  metrics the method shifts (p<0.05)          %d of %d",
+    sum(two_way$p_method < 0.05, na.rm = TRUE), nrow(two_way))
+say("  more than 2x apart                          %d",
+    sum(.lfc > log(2), na.rm = TRUE))
+say("  more than 5x apart                          %d",
+    sum(.lfc > log(5), na.rm = TRUE))
+.worst <- two_way[order(-.lfc), c("metric", "fold_change")]
+.worst <- .worst[!is.na(.worst$fold_change), ]
+if (nrow(.worst) > 0) {
+  say("  furthest apart:")
+  for (i in seq_len(min(6, nrow(.worst)))) {
+    say("    %-34s %.2fx", .worst$metric[i], .worst$fold_change[i])
+  }
+}
+say("  A metric this far apart is not the same measurement, whatever the")
+say("  treatment calls then agree about. The interaction cannot see it:")
+say("  it asks whether the TREATMENT difference changes, and a metric")
+say("  eight times larger under one method is still equally flat in both.")
 say("")
 say("two-way, treatment x method:")
 say("  treatment effect differs between methods   %d of %d metrics",
