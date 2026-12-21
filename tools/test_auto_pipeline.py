@@ -339,6 +339,7 @@ check("it names the step to run first",
       any('Process Images' in str(m) for m in msgs), str(msgs)[:120])
 
 print("\n10. one screen carries every stage's settings")
+src0 = open(os.path.join(ROOT, "MMPSv2.12.py"), encoding='utf-8').read()
 from PyQt5.QtWidgets import (QSlider, QSpinBox, QGroupBox,  # noqa: E402
                              QPushButton)
 
@@ -401,6 +402,14 @@ check("the three mask sizes are on it",
 check("the other mask settings are one click away",
       any('Other mask settings' in b for b in cap.get('buttons') or []),
       str(cap.get('buttons')))
+# Reached from here, that dialog only records settings -- the growing
+# happens two stages later -- so it must not offer to generate anything.
+_ms = src0.split('def _generate_masks(')[1]
+_ms = _ms[:_ms.index('\n    def ')]
+check("and that dialog does not offer to generate from here",
+      '"Use These Settings" if configure_only' in _ms, '')
+check("nor call itself Mask Generation",
+      '"Mask Settings" if configure_only' in _ms, '')
 check("hold or reject is on it", len(cap.get('radios') or []) == 2,
       str(cap.get('radios')))
 check("the calculation and the detail are on it",
@@ -463,7 +472,6 @@ check("not asked when nothing is being calculated",
       'ask:metadata' not in pm3.calls, str(pm3.calls))
 
 print("\n10c. the run is never left looking as though it is still working")
-src0 = open(os.path.join(ROOT, "MMPSv2.12.py"), encoding='utf-8').read()
 seg = src0.split('Metadata entry cancelled')[1][:700]
 check("cancelling the metadata releases the window",
       '_finish_pipeline_window()' in seg, seg[:120])

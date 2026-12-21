@@ -19493,7 +19493,12 @@ if __name__ == '__main__':
         outlining to ask how big the masks should be.
         """
         dialog = QDialog(self)
-        dialog.setWindowTitle("Mask Generation Settings")
+        # In configure_only the dialog collects the settings and nothing is
+        # grown: it is reached from the unattended run's setup screen, where
+        # a button reading "Generate Masks" promises work that will not
+        # happen for another two stages.
+        dialog.setWindowTitle("Mask Settings" if configure_only
+                              else "Mask Generation Settings")
         dialog.setModal(True)
 
         layout = QVBoxLayout()
@@ -19739,7 +19744,8 @@ if __name__ == '__main__':
         cancel_btn.clicked.connect(dialog.reject)
         button_layout.addWidget(cancel_btn)
 
-        ok_btn = QPushButton("Generate Masks")
+        ok_btn = QPushButton("Use These Settings" if configure_only
+                             else "Generate Masks")
         ok_btn.setDefault(True)
         ok_btn.clicked.connect(dialog.accept)
         ok_btn.setStyleSheet(
