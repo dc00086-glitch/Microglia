@@ -2929,8 +2929,18 @@ def _normalise_name(name):
     So that "new drug", "New_Drug" and "NEW-DRUG" are one phrase rather
     than three.
     """
-    base = os.path.splitext(os.path.basename(str(name or '')))[0]
-    return re.sub(r'[^a-z0-9]+', ' ', base.lower()).strip()
+    base = os.path.splitext(os.path.basename(str(name or '')))[0].lower()
+    # A hyphen between a letter and a digit, either way round, is part of
+    # the name -- NL-1, 5-HT, A-485 -- not a separator. Flattening it split
+    # the drug into "nl" and "1", and the digit then got the whole phrase
+    # thrown out, so the list offered the stump "NL" instead of "NL-1".
+    # Letter-to-letter still splits, so "new-drug" and "new drug" are one
+    # phrase; digit-to-digit still splits, which is what keeps the animal
+    # number 14-0 out of the phrase list.
+    base = re.sub(r'(?<=[a-z])-(?=[0-9])|(?<=[0-9])-(?=[a-z])',
+                  '\x00', base)
+    base = re.sub(r'[^a-z0-9\x00]+', ' ', base)
+    return base.replace('\x00', '-').strip()
 
 
 def metadata_from_filename(name):
@@ -25361,11 +25371,12 @@ if __name__ == '__main__':
 
         layout = QVBoxLayout(dialog)
 
-        info_label = QLabel(
-            "<b>Animal ID and Treatment for each image.</b> Read from the "
-            "file names where they could be \u2014 check them and press OK. "
-            "For a treatment this does not know, use the row below: say "
-            "what appears in the name and what it means.")
+        # The important fact is whether anything still needs typing. Three
+        # rows of controls above the list buried it, and one of them --
+        # "Set every image to" -- would overwrite values that were already
+        # correct.
+        info_label = QLabel("")
+        info_label.setStyleSheet("font-size: 14px;")
         info_label.setWordWrap(True)
         layout.addWidget(info_label)
 
@@ -25381,15 +25392,39 @@ if __name__ == '__main__':
         phrases = filename_phrases(selected_images)
         norm_names = {n: _normalise_name(n) for n in selected_images}
 
+        # Everything below here is for when the names could not be read.
+        # Folded away when there is nothing to fix, so the usual case is
+        # a list to check and one button to press.
+        # Re-reading the names is the way back from any mistake, so it
+        # stays in plain sight. Separately for the two fields, because
+        # fixing a treatment should not undo a corrected animal id.
         top = QHBoxLayout()
-        fill_btn = QPushButton("Fill from file names")
-        fill_btn.setToolTip("Read the animal and treatment out of every "
-                            "file name again, replacing what is typed.")
+        fill_btn = QPushButton("Fill both from file names")
+        fill_btn.setToolTip("Read the animal and the treatment out of "
+                            "every file name again.")
         top.addWidget(fill_btn)
-        clear_btn = QPushButton("Clear all")
-        top.addWidget(clear_btn)
+        fill_a_btn = QPushButton("Animal IDs only")
+        top.addWidget(fill_a_btn)
+        fill_t_btn = QPushButton("Treatments only")
+        top.addWidget(fill_t_btn)
         top.addStretch(1)
         layout.addLayout(top)
+
+        # The rest is only for names this could not read, so it is folded
+        # away -- it was three rows of controls competing with a list that
+        # was already correct.
+        helper_btn = QPushButton("More \u25be")
+        helper_btn.setCheckable(True)
+        helper_btn.setToolTip("Label by what appears in the name, or set "
+                              "every image at once.")
+        layout.addWidget(helper_btn, 0, Qt.AlignLeft)
+
+        helper = QWidget()
+        helper_box = QVBoxLayout(helper)
+        helper_box.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(helper)
+        clear_btn = QPushButton("Clear all")
+        helper_box.addWidget(clear_btn, 0, Qt.AlignLeft)
 
         # Any study can call its groups anything. Rather than guess, offer
         # the phrases that actually split these file names and let the
@@ -25417,7 +25452,7 @@ if __name__ == '__main__':
         byname.addWidget(phrase_treat)
         phrase_btn = QPushButton("Apply to those")
         byname.addWidget(phrase_btn)
-        layout.addLayout(byname)
+        helper_box.addLayout(byname)
 
         same = QHBoxLayout()
         same.addWidget(QLabel("Set every image to:"))
@@ -25431,11 +25466,11 @@ if __name__ == '__main__':
         same.addWidget(all_treat)
         apply_btn = QPushButton("Apply to all")
         same.addWidget(apply_btn)
-        layout.addLayout(same)
+        helper_box.addLayout(same)
 
         read_note = QLabel("")
         read_note.setStyleSheet("color: gray;")
-        layout.addWidget(read_note)
+        helper_box.addWidget(read_note)
 
         image_inputs = {}
         for img_name in selected_images:
@@ -25470,21 +25505,30 @@ if __name__ == '__main__':
             done = sum(1 for v in image_inputs.values()
                        if v['animal_id'].text().strip()
                        and v['treatment'].text().strip())
-            left = len(image_inputs) - done
-            read_note.setText(
-                "%d of %d complete%s"
-                % (done, len(image_inputs),
-                   "" if left == 0 else " \u2014 %d still to fill in" % left))
+            total = len(image_inputs)
+            left = total - done
+            read_note.setText("%d of %d complete" % (done, total))
+            if left == 0:
+                info_label.setText(
+                    "<b style='color:#2E7D32'>All %d images are filled in "
+                    "from their file names.</b> Check the list and press "
+                    "OK." % total)
+            else:
+                info_label.setText(
+                    "<b style='color:#E07B54'>%d of %d images still need "
+                    "an Animal ID and a Treatment.</b> Fill them in below, "
+                    "or use More for a name this could not read."
+                    % (left, total))
         for v in image_inputs.values():
             v['animal_id'].textChanged.connect(lambda _t: _note())
             v['treatment'].textChanged.connect(lambda _t: _note())
 
-        def _fill_from_names():
+        def _fill_from_names(which="both"):
             for nm, v in image_inputs.items():
                 g = guesses[nm]
-                if g['animal_id']:
+                if which in ("both", "animal") and g['animal_id']:
                     v['animal_id'].setText(g['animal_id'])
-                if g['treatment']:
+                if which in ("both", "treatment") and g['treatment']:
                     v['treatment'].setText(g['treatment'])
             _note()
 
@@ -25497,6 +25541,27 @@ if __name__ == '__main__':
         def _apply_all():
             a = all_animal.text().strip()
             t = all_treat.text().strip()
+            if not a and not t:
+                return
+            # One click here can replace thirty correct animal ids with
+            # one wrong one, and the only way back is to re-read the
+            # names -- which the user may not realise. So it says what it
+            # is about to overwrite first.
+            over = sum(1 for v in image_inputs.values()
+                       if (a and v['animal_id'].text().strip()
+                           and v['animal_id'].text().strip() != a)
+                       or (t and v['treatment'].text().strip()
+                           and v['treatment'].text().strip() != t))
+            if over:
+                if QMessageBox.question(
+                        self, "Set every image",
+                        "This replaces values on %d image%s that already "
+                        "differ \u2014 including ones read from the file "
+                        "names.\n\nGo ahead?"
+                        % (over, "" if over == 1 else "s"),
+                        QMessageBox.Yes | QMessageBox.No,
+                        QMessageBox.No) != QMessageBox.Yes:
+                    return
             for v in image_inputs.values():
                 if a:
                     v['animal_id'].setText(a)
@@ -25534,11 +25599,21 @@ if __name__ == '__main__':
                 self.log("Metadata: %d image%s named \u201c%s\u201d set to %s"
                          % (hit, "" if hit == 1 else "s", ph, t))
 
-        fill_btn.clicked.connect(_fill_from_names)
+        fill_btn.clicked.connect(lambda: _fill_from_names("both"))
+        fill_a_btn.clicked.connect(lambda: _fill_from_names("animal"))
+        fill_t_btn.clicked.connect(lambda: _fill_from_names("treatment"))
         clear_btn.clicked.connect(_clear)
         apply_btn.clicked.connect(_apply_all)
         phrase_btn.clicked.connect(_apply_phrase)
+        helper_btn.toggled.connect(helper.setVisible)
         _note()
+        # Open only when something still needs doing, so a run where the
+        # names were all readable is a list to check and one button.
+        _n_left = sum(1 for v in image_inputs.values()
+                      if not v['animal_id'].text().strip()
+                      or not v['treatment'].text().strip())
+        helper_btn.setChecked(_n_left > 0)
+        helper.setVisible(_n_left > 0)
 
         scroll.setWidget(scroll_content)
         layout.addWidget(scroll)

@@ -137,8 +137,20 @@ check("a single file offers nothing at all", phrases(["one.tif"]) == [])
 print("\n7. the dialog is wired to all of it")
 check("it fills from the names on open",
       "or g['animal_id']" in src and "or g['treatment']" in src)
+# Re-reading the names is the way back from any mistake, so it stays in
+# plain sight rather than behind the fold -- and separately per field, so
+# fixing a treatment cannot undo a corrected animal id.
 check("there is a button to do it again",
-      'QPushButton("Fill from file names")' in src)
+      'QPushButton("Fill both from file names")' in src)
+check("and one for each field on its own",
+      'QPushButton("Animal IDs only")' in src and
+      'QPushButton("Treatments only")' in src)
+check("the rest folds away when nothing needs doing",
+      "helper.setVisible(_n_left > 0)" in src)
+check("setting every image at once asks before overwriting",
+      "This replaces values on %d image" in src)
+check("a letter-digit hyphen survives normalising",
+      "(?<=[a-z])-(?=[0-9])|(?<=[0-9])-(?=[a-z])" in src)
 check("there is a row for a phrase the word list cannot know",
       'phrase_btn = QPushButton("Apply to those")' in src)
 # The phrases are read out of the user's own file names, but a prefilled
