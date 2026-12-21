@@ -23,8 +23,8 @@
 
 suppressPackageStartupMessages({ library(dplyr); library(tidyr) })
 
-manual_path <- "/Volumes/Expansion/CCI Young Rat NL1 Study Data/Raw Data/MicrogliaMorphology63x.csv"
-auto_path   <- "/Users/dc00086/Desktop/MMPS Test/Output/MicrogliaMorphologyResults.csv"
+manual_path <- "/Users/dc00086/Desktop/MMPS Test/Output Manual/MicrogliaMorphologyResults.csv"
+auto_path   <- "/Users/dc00086/Desktop/MMPS Test/Output Auto/MicrogliaMorphologyResults.csv"
 auto_day     <- "1"
 auto_anatomy <- "Cortex"
 pixel_size   <- 0.104

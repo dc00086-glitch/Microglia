@@ -29,8 +29,13 @@ suppressPackageStartupMessages({
 # CONFIG
 # =====================================================================
 
-manual_path <- "/Volumes/Expansion/CCI Young Rat NL1 Study Data/Raw Data/MicrogliaMorphology63x.csv"
-auto_path   <- "/Users/dc00086/Desktop/MMPS Test/Output/MicrogliaMorphologyResults.csv"
+# Both sides are now MMPS results files, from the same version of the app.
+# The old master sheet is left here because a run against it answers a
+# different question: whether the BASELINE moved between app versions.
+manual_path <- "/Users/dc00086/Desktop/MMPS Test/Output Manual/MicrogliaMorphologyResults.csv"
+auto_path   <- "/Users/dc00086/Desktop/MMPS Test/Output Auto/MicrogliaMorphologyResults.csv"
+# old hand-done master sheet:
+# "/Volumes/Expansion/CCI Young Rat NL1 Study Data/Raw Data/MicrogliaMorphology63x.csv"
 
 auto_day     <- "1"
 auto_anatomy <- "Cortex"
@@ -310,8 +315,15 @@ auto <- prep_common(auto, "Automatic")
 if (!"anatomy" %in% names(auto)) auto$anatomy <- auto_anatomy
 if (!"day" %in% names(auto)) auto$day <- auto_day
 auto$day <- as.character(auto$day)
-manual$day <- as.character(if ("day" %in% names(manual)) manual$day
-                           else manual$Day)
+# The manual side used to be the hand-done master sheet, which carries a Day
+# column. An MMPS results file carries neither, so default it the same way
+# the automatic side is defaulted -- otherwise manual$Day is NULL and the
+# assignment fails with "replacement has 0 rows", naming nothing useful.
+if (!"anatomy" %in% names(manual)) manual$anatomy <- auto_anatomy
+manual$day <- as.character(
+  if ("day" %in% names(manual)) manual$day
+  else if ("Day" %in% names(manual)) manual$Day
+  else auto_day)
 manual$day[manual$group == "Sham"] <- "Sham"
 auto$day[auto$group == "Sham"] <- "Sham"
 
