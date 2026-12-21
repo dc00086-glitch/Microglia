@@ -253,6 +253,25 @@ def main():
             fails.append(f"a 1-D mask at ladder position {pos} crashed the QA "
                          f"grid: {type(e).__name__}: {e}")
 
+    # --- single view always opens on the cell the grid was showing ----------
+    # Whichever cell that is and whatever state it is in: the mask it lands on
+    # has to belong to that cell, or the two views disagree about where you are.
+    for decided in (False, True):
+        gui = build(app, n_somas=3)
+        gui._qa_use_grid = True
+        gui._qa_grid_soma_idx = 1
+        want = gui._qa_soma_order[1]
+        if decided:
+            for fi in gui._qa_soma_mask_index[want]:
+                gui.all_masks_flat[fi]['mask_data']['approved'] = True
+                gui._qa_approved_count += 1
+        gui._toggle_qa_mode()                 # into single view
+        flat = gui.all_masks_flat[gui.mask_qa_idx]
+        got = (flat['image_name'], flat['mask_data']['soma_id'])
+        if got != want:
+            fails.append(f"single view opened on {got[1]} when the grid was on "
+                         f"{want[1]} ({'decided' if decided else 'unreviewed'})")
+
     # --- masks read off disk are checked before they are stored -------------
     # Catching it at load names the file; catching it later only names a crash.
     gui = build(app, n_somas=1)

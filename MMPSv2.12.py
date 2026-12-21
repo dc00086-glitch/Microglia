@@ -23886,33 +23886,40 @@ if __name__ == '__main__':
             # list from zero jumps to the earliest unreviewed mask anywhere --
             # any soma skipped earlier -- so switching views threw away your
             # position and appeared to go backwards.
-            def _first_unreviewed(indices):
+            def _pick(indices, unreviewed_only):
                 for fi in indices:
                     md = self.all_masks_flat[fi]['mask_data']
-                    if md.get('approved') is None and not md.get('duplicate'):
-                        return fi
+                    if md.get('duplicate'):
+                        continue
+                    if unreviewed_only and md.get('approved') is not None:
+                        continue
+                    return fi
                 return None
 
-            idx = None
             order = getattr(self, '_qa_soma_order', []) or []
             start = min(max(getattr(self, '_qa_grid_soma_idx', 0), 0),
                         max(len(order) - 1, 0))
-            if order:
-                # this soma first, then onwards, then wrap to the beginning
-                for k in list(range(start, len(order))) + list(range(0, start)):
-                    idx = _first_unreviewed(
-                        self._qa_soma_mask_index.get(order[k], []))
+            same = self._qa_soma_mask_index.get(order[start], []) if order else []
+
+            # The cell on screen IS the position, decided or not. Looking only
+            # for unreviewed work on it and then scanning onward undid a Back:
+            # Back lands on a finished cell on purpose, so the search moved to
+            # the next cell with work left and the view switch carried you
+            # there. Take a finished mask of this cell over work elsewhere.
+            idx = _pick(same, True)
+            if idx is None:
+                idx = _pick(same, False)
+            if idx is None and order:
+                # This cell has no mask to show at all: only then go looking,
+                # onwards first and then wrapping to the beginning.
+                for k in list(range(start + 1, len(order))) + list(range(0, start)):
+                    idx = _pick(self._qa_soma_mask_index.get(order[k], []), True)
                     if idx is not None:
                         break
             if idx is None:
-                idx = _first_unreviewed(range(len(self.all_masks_flat)))
+                idx = _pick(range(len(self.all_masks_flat)), True)
             if idx is None:
-                # nothing left unreviewed: stay on this soma rather than
-                # snapping to the end of the run
-                same = self._qa_soma_mask_index.get(order[start], []) if order \
-                    else []
-                idx = (same[0] if same
-                       else max(0, len(self.all_masks_flat) - 1))
+                idx = max(0, len(self.all_masks_flat) - 1)
             self.mask_qa_idx = idx
 
             # Update progress bar to mask count
