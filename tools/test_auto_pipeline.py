@@ -77,7 +77,6 @@ class Pipeline(QWidget):
 
     run_auto_pipeline = CLS.run_auto_pipeline
     _flatten_masks = CLS._flatten_masks
-    _auto_pipeline_finish_dialog = CLS._auto_pipeline_finish_dialog
     _eta_note = CLS._eta_note
     _finish_pipeline_window = CLS._finish_pipeline_window
 
@@ -108,25 +107,18 @@ class Pipeline(QWidget):
         self.auto_outlined_points = {}
         self._ml_review_order = None
 
-    # --- the questions ------------------------------------------------
-    def _auto_soma_cut_dialog(self, n):
-        self.calls.append('ask:cut')
-        return self.answer_cut
-
-    def _automatic_settings_dialog(self, ml):
-        self.calls.append('ask:outline')
-        return self.answer_outline
+    # --- the one question ----------------------------------------------
+    def _auto_pipeline_setup_dialog(self, ml, mq, n_images, n_somas,
+                                    need_find):
+        self.calls.append('ask:setup')
+        self.setup_seen = dict(n_images=n_images, n_somas=n_somas,
+                               need_find=need_find)
+        return self.answer_setup
 
     def _generate_masks(self, ask=True, configure_only=False):
-        if configure_only:
-            self.calls.append('ask:masksizes')
-            return self.answer_sizes
-        self.calls.append('run:grow')
+        # configure_only would mean the run had stopped to ask again.
+        self.calls.append('ask:masksizes' if configure_only else 'run:grow')
         return True
-
-    def _mq_gate_dialog(self, mq, title, lead):
-        self.calls.append('ask:sizing')
-        return self.answer_sizing
 
     # --- the stages -----------------------------------------------------
     def _auto_somas_for_image(self, img_data, ml, cut, px):
@@ -178,13 +170,18 @@ class Pipeline(QWidget):
     colocalization_mode = False
 
 
-def drive(pipe, finish=(False, True), box_press="Later"):
-    """Run the pipeline with the models faked and the dialogs answered."""
-    pipe.answer_cut = 0.70
-    pipe.answer_outline = (True, 0.8)
-    pipe.answer_sizes = True
-    pipe.answer_sizing = (0.9, True)
-    pipe._finish = finish
+def drive(pipe, finish=(False, True, True), box_press="Later", setup=True):
+    """Run the pipeline with the models faked and the one question answered.
+
+    `finish` is (reject leftovers, calculate, include the detail) -- the
+    three answers that used to be a dialog of their own and are now part of
+    the single setup screen. `setup=False` answers it with a cancel.
+    """
+    pipe.answer_setup = (dict(
+        cut=0.70, thr=0.8, gate=0.9, apply=True,
+        reject=bool(finish[0]), calc=bool(finish[1]),
+        detail=bool(finish[2] if len(finish) > 2 else True),
+    ) if setup else None)
 
     real_ml = app.get_ml_outliner
     real_mq = app.get_mask_qa_model
@@ -206,19 +203,11 @@ def drive(pipe, finish=(False, True), box_press="Later"):
     QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
 
     def fake_dlg_exec(self):
-        # The only real dialog left is the finish question. Its two
-        # checkboxes are set by name: setting both from one answer would
-        # hide the difference between "do not calculate" and "calculate
-        # without the detailed measurements".
-        for rb in self.findChildren(QRadioButton):
-            if 'Reject' in rb.text():
-                rb.setChecked(bool(finish[0]))
-        want_detail = finish[2] if len(finish) > 2 else True
-        for cb in self.findChildren(QCheckBox):
-            cb.setChecked(bool(want_detail) if 'detailed' in cb.text()
-                          else bool(finish[1]))
-        pipe.calls.append('ask:finish')
-        return QDialog.Accepted
+        # With the setup screen stubbed, no real dialog should open during
+        # a run at all. One appearing here is the fault this test exists
+        # to catch, so it is recorded rather than quietly accepted.
+        pipe.calls.append('ask:UNEXPECTED-DIALOG')
+        return QDialog.Rejected
 
     def fake_box_exec(self):
         shown.append(self.text())
@@ -251,18 +240,21 @@ def drive(pipe, finish=(False, True), box_press="Later"):
     return shown
 
 
-print("\n1. every question is asked before any work is done")
+print("\n1. everything is asked once, on one screen, before any work")
 p = Pipeline(somas_already=0, masks=[mask(200, True), mask(300)])
 drive(p)
 asks = [c for c in p.calls if c.startswith('ask:')]
 runs = [c for c in p.calls if c.startswith('run:')]
-check("every tolerance is asked, in run order",
-      asks == ['ask:cut', 'ask:outline', 'ask:masksizes', 'ask:sizing',
-               'ask:finish'],
-      str(asks))
-check("no stage starts before the last question",
-      p.calls.index(asks[-1]) < p.calls.index(runs[0]),
-      "%s then %s" % (asks[-1], runs[0]))
+check("exactly one question", asks == ['ask:setup'], str(asks))
+check("nothing stops to ask again mid-run",
+      'ask:masksizes' not in p.calls and
+      'ask:UNEXPECTED-DIALOG' not in p.calls, str(p.calls))
+check("no stage starts before it is answered",
+      p.calls.index('ask:setup') < p.calls.index(runs[0]),
+      str(p.calls))
+check("the screen is told what it is deciding for",
+      p.setup_seen['n_images'] == 1 and p.setup_seen['need_find'] is True,
+      str(p.setup_seen))
 
 print("\n2. the stages run in the order that feeds them")
 # Rejecting the leftovers is what lets the run reach the calculation: with
@@ -280,43 +272,19 @@ print("\n3. somas already marked are not thrown away")
 p2 = Pipeline(somas_already=4, masks=[mask(200, True)])
 drive(p2)
 check("no finding stage", 'run:find' not in p2.calls, str(p2.calls))
-check("it was not even asked", 'ask:cut' not in p2.calls)
+check("the screen is told they are already there",
+      p2.setup_seen['need_find'] is False and p2.setup_seen['n_somas'] == 4,
+      str(p2.setup_seen))
 check("it still outlines", 'run:outline' in p2.calls)
 
-print("\n4. a cancelled question stops the run before anything changes")
-for stop_at, field, value in (('cut', 'answer_cut', None),
-                              ('outline', 'answer_outline', None),
-                              ('masksizes', 'answer_sizes', False),
-                              ('sizing', 'answer_sizing', None)):
-    pc = Pipeline(somas_already=0, masks=[mask(200, True)])
-    # Answer everything, then refuse the one question under test.
-    pc.answer_cut = 0.7
-    pc.answer_outline = (True, 0.8)
-    pc.answer_sizes = True
-    pc.answer_sizing = (0.9, True)
-    setattr(pc, field, value)
-    real_ml, real_mq = app.get_ml_outliner, app.get_mask_qa_model
-    real_drain = app.drain_ml_messages
-    real_exec, real_box = QDialog.exec_, QMessageBox.exec_
-    real_warn, real_info = QMessageBox.warning, QMessageBox.information
-    app.get_ml_outliner = lambda *a, **k: FakeModel()
-    app.get_mask_qa_model = lambda *a, **k: FakeModel()
-    app.drain_ml_messages = lambda: []
-    QDialog.exec_ = lambda self: QDialog.Accepted
-    QMessageBox.exec_ = lambda self: 0
-    QMessageBox.warning = staticmethod(lambda *a, **k: None)
-    QMessageBox.information = staticmethod(lambda *a, **k: None)
-    try:
-        pc.run_auto_pipeline()
-    finally:
-        app.get_ml_outliner, app.get_mask_qa_model = real_ml, real_mq
-        app.drain_ml_messages = real_drain
-        QDialog.exec_, QMessageBox.exec_ = real_exec, real_box
-        QMessageBox.warning, QMessageBox.information = real_warn, real_info
-    check("cancelling %s runs nothing after it" % stop_at,
-          not any(c.startswith('run:') and c != 'run:find'
-                  for c in pc.calls[pc.calls.index('ask:%s' % stop_at) + 1:]),
-          str(pc.calls))
+print("\n4. cancelling the screen changes nothing at all")
+pc = Pipeline(somas_already=0, masks=[mask(200, True)])
+drive(pc, setup=False)
+check("the question was asked", 'ask:setup' in pc.calls, str(pc.calls))
+check("and nothing ran after it",
+      not [c for c in pc.calls if c.startswith('run:')], str(pc.calls))
+check("no somas were marked", not pc.images['a.tif']['somas'],
+      str(pc.images['a.tif']['somas']))
 
 print("\n5. leftovers are held, not approved")
 held = Pipeline(somas_already=2,
@@ -364,43 +332,106 @@ check("nothing ran", not [c for c in un.calls if c.startswith('run:')],
 check("it names the step to run first",
       any('Process Images' in str(m) for m in msgs), str(msgs)[:120])
 
-print("\n10. the finish question offers hold, reject and the calculation")
-fp = Pipeline()
-cap = {}
-real = QDialog.exec_
+print("\n10. one screen carries every stage's settings")
+from PyQt5.QtWidgets import (QSlider, QSpinBox, QGroupBox,  # noqa: E402
+                             QPushButton)
 
 
-def grab(self):
-    cap['radios'] = [r.text() for r in self.findChildren(QRadioButton)]
-    cap['checks'] = [c.text() for c in self.findChildren(QCheckBox)]
-    cap['labels'] = " ".join(l.text() for l in self.findChildren(QLabel))
-    return QDialog.Rejected
+class Setup(QWidget):
+    """Enough of the window to open the real setup screen."""
+
+    _auto_pipeline_setup_dialog = CLS._auto_pipeline_setup_dialog
+    _generate_masks = lambda self, ask=True, configure_only=False: True
+    SIZE_STEPS = CLS.SIZE_STEPS
+    mask_min_area = 100
+    mask_max_area = 800
+    mask_step_size = 100
+    mq_auto_frac = 0.2
+
+    def log(self, m):
+        pass
 
 
-QDialog.exec_ = grab
-try:
-    got = fp._auto_pipeline_finish_dialog()
-finally:
-    QDialog.exec_ = real
+def open_setup(need_find=True, press=None):
+    st = Setup()
+    cap = {}
+    real = QDialog.exec_
+
+    def grab(self):
+        cap['groups'] = [g.title() for g in self.findChildren(QGroupBox)]
+        cap['sliders'] = [s.accessibleName()
+                          for s in self.findChildren(QSlider)]
+        cap['spins'] = [s.accessibleName()
+                        for s in self.findChildren(QSpinBox)]
+        cap['radios'] = [r.text() for r in self.findChildren(QRadioButton)]
+        cap['checks'] = [c.text() for c in self.findChildren(QCheckBox)]
+        cap['buttons'] = [b.text() for b in self.findChildren(QPushButton)]
+        cap['labels'] = " ".join(l.text() for l in self.findChildren(QLabel))
+        if press is not None:
+            for b in self.findChildren(QPushButton):
+                if b.text() == press:
+                    b.click()
+                    return self.result()
+        return QDialog.Rejected
+
+    QDialog.exec_ = grab
+    try:
+        return st._auto_pipeline_setup_dialog(
+            FakeModel(), FakeModel(), 7, 0 if need_find else 40,
+            need_find), cap, st
+    finally:
+        QDialog.exec_ = real
+
+
+got, cap, _st = open_setup()
 check("cancel answers nothing", got is None, str(got))
-check("two choices for leftovers", len(cap.get('radios') or []) == 2,
+groups = " | ".join(cap.get('groups') or [])
+for want in ('mark', 'Outlining', 'Mask sizes', 'Sizing', 'finishes'):
+    check("a group for %r" % want, want in groups, groups)
+check("five groups when it has to find the cells",
+      len(cap.get('groups') or []) == 5, groups)
+check("the three mask sizes are on it",
+      len(cap.get('spins') or []) == 3, str(cap.get('spins')))
+check("the other mask settings are one click away",
+      any('Other mask settings' in b for b in cap.get('buttons') or []),
+      str(cap.get('buttons')))
+check("hold or reject is on it", len(cap.get('radios') or []) == 2,
       str(cap.get('radios')))
-check("one of them rejects",
-      any('Reject' in r for r in cap.get('radios') or []))
-check("one of them holds for review",
-      any('review' in r for r in cap.get('radios') or []))
-check("the calculation is a checkbox",
-      any('Calculate' in c for c in cap.get('checks') or []),
-      str(cap.get('checks')))
-# Asked here so the measurement plan is settled with everything else,
-# rather than stopping the run at the very end to ask.
-check("so is the detailed measurement question",
+check("the calculation and the detail are on it",
+      any('Calculate' in c for c in cap.get('checks') or []) and
       any('detailed' in c for c in cap.get('checks') or []),
       str(cap.get('checks')))
-check("and there are only those two", len(cap.get('checks') or []) == 2,
-      str(cap.get('checks')))
-check("it says nothing is guessed at",
-      'not confident' in (cap.get('labels') or ''), cap.get('labels', '')[:80])
+check("it says the deletion rules up front",
+      '\u00b5m' in (cap.get('labels') or '') and
+      'border' in (cap.get('labels') or ''), '')
+check("and that nothing is asked twice",
+      'asked again' in (cap.get('labels') or ''),
+      (cap.get('labels') or '')[:90])
+check("one Start button", any(b == 'Start'
+                              for b in cap.get('buttons') or []),
+      str(cap.get('buttons')))
+
+got2, cap2, _s2 = open_setup(need_find=False)
+check("the finding group goes when somas are already marked",
+      len(cap2.get('groups') or []) == 4,
+      " | ".join(cap2.get('groups') or []))
+check("and the screen says so",
+      'already marked' in (cap2.get('labels') or ''),
+      (cap2.get('labels') or '')[:90])
+
+got3, cap3, st3 = open_setup(press='Start')
+check("Start answers every stage",
+      isinstance(got3, dict) and
+      set(got3) == {'cut', 'thr', 'gate', 'apply', 'reject', 'calc',
+                    'detail'},
+      str(sorted(got3) if isinstance(got3, dict) else got3))
+check("the sizes it returns are the ones on screen",
+      st3.mask_min_area == 100 and st3.mask_max_area == 800,
+      "%s/%s" % (st3.mask_min_area, st3.mask_max_area))
+check("the outline gate is a confidence, not a rank",
+      0.5 <= got3['thr'] <= 0.99, str(got3['thr']))
+check("the sizing gate came from the model's own calibration",
+      got3['gate'] in (0.9, 0.75), str(got3['gate']))
 
 print("\n11. it is reachable from the Advanced menu")
 src = open(os.path.join(ROOT, "MMPSv2.12.py"), encoding='utf-8').read()

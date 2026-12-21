@@ -21465,66 +21465,279 @@ if __name__ == '__main__':
         self.mq_auto_frac = float(r.get('frac', 0.2))
         return float(r['threshold']), True
 
-    def _auto_pipeline_finish_dialog(self):
-        """What to do with whatever the models were not sure about.
+    def _auto_pipeline_setup_dialog(self, ml, mq, n_images, n_somas,
+                                    need_find):
+        """Every tolerance the run needs, asked once.
 
-        Returns (reject_leftovers, calculate) or None if cancelled.
+        These used to be five dialogs in a row -- one per stage, each
+        appearing only once the one before it was answered -- so nothing
+        could be reconsidered and the shape of the whole run was never
+        visible at any moment. One screen, one Start, one Cancel.
+
+        It is tall, so it goes in the same scrolling frame the Mask
+        Generation dialog uses: everything scrolls, the buttons stay put.
+
+        Returns a dict of the answers, or None if cancelled.
         """
-        from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QRadioButton,
-                                     QCheckBox, QGroupBox, QDialogButtonBox)
+        from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout,
+                                     QGroupBox, QSlider, QCheckBox,
+                                     QRadioButton, QSpinBox,
+                                     QDialogButtonBox)
 
         dlg = QDialog(self)
-        dlg.setWindowTitle("Full Automatic Run \u2014 when it finishes")
+        dlg.setWindowTitle("Full Automatic Run")
         outer = QVBoxLayout(dlg)
         lead = QLabel(
-            "Anything the models were not confident enough about is never "
-            "guessed at. Say what should happen to it.")
+            "<b>%d image%s%s.</b> Nothing below is asked again once this "
+            "starts."
+            % (n_images, "" if n_images == 1 else "s",
+               "" if need_find else ", %d somas already marked" % n_somas))
         lead.setWordWrap(True)
         outer.addWidget(lead)
 
-        g = QGroupBox("Cells that did not clear a tolerance")
-        f = QVBoxLayout(g)
-        rb_review = QRadioButton("Hold them for me to review at the end")
-        rb_reject = QRadioButton("Reject them outright")
-        rb_review.setChecked(True)
-        rb_reject.setToolTip(
-            "Rejected cells are left out of the results entirely. Use this "
-            "when you would rather have fewer cells than check any.")
-        f.addWidget(rb_review)
-        f.addWidget(rb_reject)
-        outer.addWidget(g)
+        def _grey(w):
+            w.setStyleSheet("color: gray;")
+            return w
 
+        # --- 1. finding the cells -------------------------------------
+        cut_slider = None
+        if need_find:
+            g = QGroupBox("1. How much to mark")
+            f = QVBoxLayout(g)
+            cut_slider = QSlider(Qt.Horizontal)
+            cut_slider.setRange(0, len(SOMA_AUTO_STOPS) - 1)
+            cut_slider.setTickPosition(QSlider.TicksBelow)
+            cut_slider.setTickInterval(1)
+            cut_slider.setAccessibleName("How much to mark")
+            cut_slider.setValue(min(
+                range(len(SOMA_AUTO_STOPS)),
+                key=lambda i: abs(SOMA_AUTO_STOPS[i][0]
+                                  - float(getattr(self, 'auto_soma_cut',
+                                                  SOMA_AUTO_DEFAULT)))))
+            f.addWidget(cut_slider)
+            row = QHBoxLayout()
+            cut_note = _grey(QLabel(""))
+            cut_note.setAlignment(Qt.AlignCenter)
+            row.addWidget(_grey(QLabel("More cells")))
+            row.addWidget(cut_note, 1)
+            row.addWidget(_grey(QLabel("Fewer extras")))
+            f.addLayout(row)
+            outer.addWidget(g)
+
+            def _cut_note():
+                cut_note.setText(SOMA_AUTO_STOPS[cut_slider.value()][1])
+            cut_slider.valueChanged.connect(lambda _: _cut_note())
+            _cut_note()
+
+        # --- 2. outlining ----------------------------------------------
+        g2 = QGroupBox("%d. Outlining" % (2 if need_find else 1))
+        f2 = QVBoxLayout(g2)
+        f2.addWidget(_grey(QLabel("Soma size")))
+        size_slider = QSlider(Qt.Horizontal)
+        size_slider.setRange(0, len(self.SIZE_STEPS) - 1)
+        size_slider.setTickPosition(QSlider.TicksBelow)
+        size_slider.setTickInterval(1)
+        size_slider.setAccessibleName("Soma size")
+        size_slider.setValue(min(
+            range(len(self.SIZE_STEPS)),
+            key=lambda i: abs(self.SIZE_STEPS[i]
+                              - float(getattr(ml, 'size_bias', 0.0) or 0.0))))
+        f2.addWidget(size_slider)
+        size_note = _grey(QLabel(""))
+        f2.addWidget(size_note)
+        f2.addWidget(_grey(QLabel("Accept without review above")))
+        conf_slider = QSlider(Qt.Horizontal)
+        conf_slider.setRange(50, 99)
+        conf_slider.setValue(int(round(
+            float(getattr(self, '_ml_accept_conf', 0.80)) * 100)))
+        conf_slider.setAccessibleName("Accept without review above")
+        f2.addWidget(conf_slider)
+        conf_note = _grey(QLabel(""))
+        f2.addWidget(conf_note)
+        review_all_outlines = QCheckBox("Review every outline instead")
+        f2.addWidget(review_all_outlines)
+        order_box = QCheckBox("Show the least certain outlines first")
+        order_box.setChecked(bool(getattr(self, '_ml_confidence_order',
+                                          False)))
+        f2.addWidget(order_box)
+        f2.addWidget(_grey(QLabel(
+            "An outline under %g \u00b5m\u00b2, or one touching the image "
+            "border, deletes its soma." % AUTO_OUTLINE_MIN_AREA_UM2)))
+        outer.addWidget(g2)
+
+        def _size_note():
+            b = self.SIZE_STEPS[size_slider.value()]
+            size_note.setText("standard" if not b
+                              else "%+d%% area" % round(b / 0.05 * 7))
+
+        def _conf_note():
+            conf_note.setText("%d%% and above" % conf_slider.value())
+        size_slider.valueChanged.connect(lambda _: _size_note())
+        conf_slider.valueChanged.connect(lambda _: _conf_note())
+        review_all_outlines.toggled.connect(
+            lambda on: conf_slider.setEnabled(not on))
+        _size_note()
+        _conf_note()
+
+        # --- 3. mask sizes ----------------------------------------------
+        g3 = QGroupBox("%d. Mask sizes" % (3 if need_find else 2))
+        f3 = QVBoxLayout(g3)
+        row3 = QHBoxLayout()
+        min_spin = QSpinBox()
+        min_spin.setRange(10, 2000)
+        min_spin.setSingleStep(50)
+        min_spin.setSuffix(" \u00b5m\u00b2")
+        min_spin.setValue(self.mask_min_area)
+        min_spin.setAccessibleName("Smallest mask")
+        max_spin = QSpinBox()
+        max_spin.setRange(200, 5000)
+        max_spin.setSingleStep(50)
+        max_spin.setSuffix(" \u00b5m\u00b2")
+        max_spin.setValue(self.mask_max_area)
+        max_spin.setAccessibleName("Largest mask")
+        step_spin = QSpinBox()
+        step_spin.setRange(10, 500)
+        step_spin.setSingleStep(10)
+        step_spin.setSuffix(" \u00b5m\u00b2")
+        step_spin.setValue(self.mask_step_size)
+        step_spin.setAccessibleName("Step")
+        for lbl, w in (("Smallest:", min_spin), ("Largest:", max_spin),
+                       ("Step:", step_spin)):
+            row3.addWidget(QLabel(lbl))
+            row3.addWidget(w)
+        f3.addLayout(row3)
+        more_btn = QPushButton("Other mask settings\u2026")
+        more_btn.setToolTip(
+            "Intensity floor, smoothing, segmentation and the circular "
+            "constraint. They keep whatever they are set to unless you "
+            "change them.")
+        f3.addWidget(more_btn)
+        outer.addWidget(g3)
+
+        def _more():
+            # The one screen covers the three numbers a run chooses between.
+            # The rest are image-processing settings that rarely change per
+            # run, and reproducing all ten here would mean two sets of
+            # widgets writing the same attributes.
+            if self._generate_masks(configure_only=True) is True:
+                min_spin.setValue(self.mask_min_area)
+                max_spin.setValue(self.mask_max_area)
+                step_spin.setValue(self.mask_step_size)
+        more_btn.clicked.connect(_more)
+
+        # --- 4. sizing ----------------------------------------------------
+        g4 = QGroupBox("%d. Sizing" % (4 if need_find else 3))
+        f4 = QVBoxLayout(g4)
+        mq_steps = sorted((r for r in (getattr(mq, 'conf_cal', None) or [])
+                           if isinstance(r, dict)
+                           and r.get('frac', 1.0) < 1.0
+                           and r.get('threshold') is not None),
+                          key=lambda r: r.get('frac', 0.0))
+        mq_slider = None
+        if mq_steps:
+            mq_slider = QSlider(Qt.Horizontal)
+            mq_slider.setRange(0, len(mq_steps) - 1)
+            mq_slider.setTickPosition(QSlider.TicksBelow)
+            mq_slider.setTickInterval(1)
+            mq_slider.setAccessibleName("Approve without review")
+            _want = float(getattr(self, 'mq_auto_frac', 0.2))
+            mq_slider.setValue(min(range(len(mq_steps)),
+                                   key=lambda i: abs(
+                                       mq_steps[i].get('frac', 0.0) - _want)))
+            f4.addWidget(mq_slider)
+            row4 = QHBoxLayout()
+            mq_note = _grey(QLabel(""))
+            mq_note.setAlignment(Qt.AlignCenter)
+            row4.addWidget(_grey(QLabel("Fewer")))
+            row4.addWidget(mq_note, 1)
+            row4.addWidget(_grey(QLabel("More")))
+            f4.addLayout(row4)
+
+            def _mq_note():
+                mq_note.setText("approve the top %d%%" % round(
+                    100 * mq_steps[mq_slider.value()].get('frac', 0)))
+            mq_slider.valueChanged.connect(lambda _: _mq_note())
+            _mq_note()
+        else:
+            f4.addWidget(_grey(QLabel(
+                "This model has no sizes saved with it, so every mask is "
+                "pre-sized for review.")))
+        review_all_masks = QCheckBox("Review every mask instead")
+        review_all_masks.setChecked(not mq_steps)
+        review_all_masks.setEnabled(bool(mq_steps))
+        f4.addWidget(review_all_masks)
+        if mq_slider is not None:
+            review_all_masks.toggled.connect(
+                lambda on: mq_slider.setEnabled(not on))
+        outer.addWidget(g4)
+
+        # --- 5. when it finishes -------------------------------------------
+        g5 = QGroupBox("%d. When it finishes" % (5 if need_find else 4))
+        f5 = QVBoxLayout(g5)
+        f5.addWidget(_grey(QLabel(
+            "Anything the models were not confident enough about is never "
+            "guessed at.")))
+        rb_review = QRadioButton("Hold it for me to review at the end")
+        rb_reject = QRadioButton("Reject it outright")
+        rb_review.setChecked(True)
+        f5.addWidget(rb_review)
+        f5.addWidget(rb_reject)
         cb_calc = QCheckBox("Calculate the results when it finishes")
         cb_calc.setChecked(True)
-        cb_calc.setToolTip(
-            "Runs the morphology calculation on everything approved, so the "
-            "run ends with the results file written.")
-        outer.addWidget(cb_calc)
+        f5.addWidget(cb_calc)
         cb_detail = QCheckBox("Include the detailed measurements")
         cb_detail.setChecked(True)
         cb_detail.setToolTip(
-            "Skeleton, branching, fractal and Sholl. These take seconds per "
-            "cell, so a large batch takes hours; without them the run "
-            "measures the quick parameters only.")
-        outer.addWidget(cb_detail)
-        # Nothing to include when nothing is being calculated.
+            "Skeleton, branching, fractal and Sholl. Seconds per cell, so a "
+            "large batch takes hours.")
+        f5.addWidget(cb_detail)
         cb_calc.toggled.connect(cb_detail.setEnabled)
-        note = QLabel(
-            "<i>Held cells are not calculated until you have reviewed them, "
-            "so the results cover what was approved.</i>")
-        note.setWordWrap(True)
-        note.setStyleSheet("color: gray;")
-        outer.addWidget(note)
+        f5.addWidget(_grey(QLabel(
+            "Held cells are not calculated until you have reviewed them, so "
+            "the results cover what was approved.")))
+        outer.addWidget(g5)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
+        buttons = QDialogButtonBox()
+        b_go = QPushButton("Start")
+        buttons.addButton(b_go, QDialogButtonBox.AcceptRole)
+        b_go.setDefault(True)
+        b_cancel = QPushButton("Cancel")
+        buttons.addButton(b_cancel, QDialogButtonBox.RejectRole)
         outer.addWidget(buttons)
-        dlg.setMinimumWidth(470)
+        b_go.clicked.connect(dlg.accept)
+        b_cancel.clicked.connect(dlg.reject)
+
+        dlg.setMinimumWidth(520)
+        _fit_dialog_to_screen(dlg, outer)
         if dlg.exec_() != QDialog.Accepted:
             return None
-        return (bool(rb_reject.isChecked()), bool(cb_calc.isChecked()),
-                bool(cb_detail.isChecked()))
+
+        cut = (SOMA_AUTO_STOPS[cut_slider.value()][0]
+               if cut_slider is not None else None)
+        if cut is not None:
+            self.auto_soma_cut = cut
+        self._ml_accept_conf = conf_slider.value() / 100.0
+        self._ml_confidence_order = bool(order_box.isChecked())
+        ml.size_bias = float(self.SIZE_STEPS[size_slider.value()])
+        self.mask_min_area = min_spin.value()
+        self.mask_max_area = max_spin.value()
+        self.mask_step_size = step_spin.value()
+        if mq_steps and not review_all_masks.isChecked():
+            row = mq_steps[mq_slider.value()]
+            self.mq_auto_frac = float(row.get('frac', 0.2))
+            gate = float(row.get('threshold'))
+        else:
+            gate = float('inf')
+        return dict(
+            cut=cut,
+            thr=(None if review_all_outlines.isChecked()
+                 else self._ml_accept_conf),
+            gate=gate,
+            apply=True,
+            reject=bool(rb_reject.isChecked()),
+            calc=bool(cb_calc.isChecked()),
+            detail=bool(cb_detail.isChecked()),
+        )
 
     def _pipeline_report_rows(self, tally):
         """The run as a list of (step, what, count) rows.
@@ -21667,15 +21880,10 @@ if __name__ == '__main__':
                 "images." % len(unprocessed))
             return
 
-        # --- the questions, in the order the stages run ------------------
-        find_first = not any(self.images[n]['somas'] for n in selected)
-        cut = None
-        if find_first:
-            cut = self._auto_soma_cut_dialog(len(selected))
-            if cut is None:
-                return
-        else:
-            n_have = sum(len(self.images[n]['somas']) for n in selected)
+        # --- the questions, all of them, once ----------------------------
+        n_have = sum(len(self.images[n]['somas']) for n in selected)
+        find_first = not n_have
+        if n_have:
             ans = QMessageBox.question(
                 self, "Full Automatic Run",
                 "%d somas are already marked.\n\nUse those, or find them "
@@ -21684,33 +21892,19 @@ if __name__ == '__main__':
                 QMessageBox.Yes)
             if ans == QMessageBox.Cancel:
                 return
-            if ans == QMessageBox.No:
-                cut = self._auto_soma_cut_dialog(len(selected))
-                if cut is None:
-                    return
-                find_first = True
+            find_first = ans == QMessageBox.No
 
-        got_thr = self._automatic_settings_dialog(ml)
-        if got_thr is None:
+        setup = self._auto_pipeline_setup_dialog(
+            ml, mq, len(selected), n_have, find_first)
+        if setup is None:
             return
-        _ok, thr = got_thr
-
-        if self._generate_masks(configure_only=True) is not True:
-            return
-
-        got = self._mq_gate_dialog(
-            mq, "Full Automatic Run \u2014 sizing",
-            "<b>How much should the sizing model decide on its own?</b><br>"
-            "This applies to the cells whose outlines came through.")
-        if got is None:
-            return
-        gate, apply_decisions = got
-
-        got_fin = self._auto_pipeline_finish_dialog()
-        if got_fin is None:
-            return
-        reject_leftovers, want_calc, want_detail = got_fin
-        self._pipeline_want_detail = want_detail
+        cut = setup['cut']
+        thr = setup['thr']
+        gate = setup['gate']
+        apply_decisions = setup['apply']
+        reject_leftovers = setup['reject']
+        want_calc = setup['calc']
+        self._pipeline_want_detail = setup['detail']
         # From here to the end nothing asks to be acknowledged: every
         # decision has been made, so the run should not need a person.
         self._pipeline_quiet = True

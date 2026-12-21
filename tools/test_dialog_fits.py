@@ -103,8 +103,24 @@ def main():
     bbb.ntracer_spin.setValue(bbb.ntracer_spin.maximum())
     measured['Blood-Brain-Barrier Analysis'] = describe(bbb)
 
+    # The unattended run's setup screen: every stage's settings at once, so
+    # it is the tallest dialog in the app and the one most likely to push
+    # its own Start button off the bottom of a laptop screen.
+    class _FakeModel(object):
+        path = 'fake.joblib'
+        size_bias = 0.0
+        conf_cal = [{'frac': 0.1, 'threshold': 0.95},
+                    {'frac': 0.2, 'threshold': 0.90},
+                    {'frac': 0.5, 'threshold': 0.75}]
+
+        def describe(self):
+            return 'fake'
+
+    gui._auto_pipeline_setup_dialog(_FakeModel(), _FakeModel(), 7, 0, True)
+
     fails = []
-    for name in ('Mask Generation Settings', 'Blood-Brain-Barrier Analysis'):
+    for name in ('Mask Generation Settings', 'Blood-Brain-Barrier Analysis',
+                 'Full Automatic Run'):
         if name not in measured:
             fails.append(f"{name}: never opened")
     for name, (height, scrolls, outside) in sorted(measured.items()):
