@@ -99,6 +99,24 @@ aov1 <- function(d, value_col = "value", by = "group") {
 # Every table the run produces is kept here and printed together at the
 # end, rather than scattered through the log where sorting them means
 # scrolling back through three screens of working.
+# A column that is not a plain vector -- a one-column data frame left by a
+# repeated header, or a df-column from a reshape -- travels quietly until
+# something tries to group by it, and then reports only "Argument 'x' is
+# not a vector: list" with no hint of which column. This says which, where,
+# and flattens the frame to a plain data.frame on the way past.
+audit <- function(d, what) {
+  d <- as.data.frame(d)
+  bad <- names(d)[!vapply(d, is.atomic, logical(1))]
+  if (length(bad) > 0) {
+    say("%s: %d column(s) are not plain vectors", what, length(bad))
+    for (b in bad) {
+      say("  %-28s class: %s", b, paste(class(d[[b]]), collapse = "/"))
+    }
+    stop(what, ": not plain vectors: ", paste(bad, collapse = ", "))
+  }
+  d
+}
+
 RESULTS <- list()
 keep_result <- function(name, df, note = NULL) {
   RESULTS[[name]] <<- list(df = as.data.frame(df), note = note)
@@ -235,10 +253,30 @@ cells <- bind_rows(std(manual_d, matched$manual, metrics),
                    std(auto_d, matched$auto, metrics)) %>%
   mutate(method = factor(method, levels = c("Manual", "Automatic")),
          group = factor(group, levels = c("Sham", "Vehicle", "NL-1")))
+cells <- audit(cells, "cells")
 
-animal <- cells %>% group_by(method, animal_id, group) %>%
-  summarise(across(all_of(metrics), ~mean(.x, na.rm = TRUE)),
-            .groups = "drop")
+# Every metric must be numeric to be averaged or tested. A column that
+# read as text -- one stray "NaN", "Inf" or empty string in the CSV is
+# enough -- would otherwise average to NA for a whole method and look
+# like missing data rather than a parsing problem.
+non_num <- metrics[!vapply(cells[, metrics, drop = FALSE], is.numeric,
+                           logical(1))]
+if (length(non_num) > 0) {
+  say("coercing %d metric(s) that read as text: %s", length(non_num),
+      paste(non_num, collapse = ", "))
+  for (m in non_num) cells[[m]] <- suppressWarnings(as.numeric(cells[[m]]))
+  all_na <- non_num[vapply(non_num, function(m) all(is.na(cells[[m]])),
+                           logical(1))]
+  if (length(all_na) > 0) {
+    say("dropping %d that held no numbers at all", length(all_na))
+    metrics <- setdiff(metrics, all_na)
+    matched <- matched[matched$manual %in% metrics, ]
+  }
+}
+
+animal <- audit(cells %>% group_by(method, animal_id, group) %>%
+                  summarise(across(all_of(metrics), ~mean(.x, na.rm = TRUE)),
+                            .groups = "drop"), "animal means")
 
 # =====================================================================
 # A  CELLS COMPARED
@@ -653,11 +691,15 @@ if (!all(req %in% names(cells))) {
              roundness < 0.15 & eccentricity > 0.85 ~ "Rod",
              scr > 0.35 ~ "Reactive", TRUE ~ "Ramified"),
            phenotype = factor(phenotype, levels = ph_levels))
+  pcells <- audit(pcells, "phenotype table")
   ap <- pcells %>% count(method, animal_id, group, phenotype, name = "n") %>%
     group_by(method, animal_id, group) %>%
     mutate(pct = 100 * n / sum(n)) %>% ungroup() %>%
     complete(nesting(method, animal_id, group), phenotype,
              fill = list(n = 0, pct = 0))
+  # nesting() leaves a packed column in some tidyr versions; flatten and
+  # check before anything groups by it.
+  ap <- audit(ap, "phenotype shares")
 
   keep_result("09_morphotype_tests",
               bind_rows(lapply(ph_levels, function(ph) {
