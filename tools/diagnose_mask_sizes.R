@@ -107,14 +107,24 @@ say("model's single choice against your largest kept size -- two different")
 say("quantities, and no mask-generation setting will reconcile them.")
 
 # =====================================================================
-rule("2  THE LADDER EACH RUN ACTUALLY USED")
+rule("2  THE SIZES THAT SURVIVED TO THE RESULTS FILE")
 # =====================================================================
+# NOT the ladder that was generated. Only approved masks reach the
+# results file, so a side that keeps one mask per cell shows the sizes
+# its QA CHOSE. A ladder set to 800 whose top rung is never chosen looks
+# here exactly like a ladder that stopped at 450.
 for (nm in c("Manual", "Automatic")) {
   d <- if (nm == "Manual") manual else auto
   if (!"target_area_um2" %in% names(d)) { say("%s: no target column", nm); next }
   t <- sort(unique(d$target_area_um2))
-  say("%s: %d rungs, %g to %g", nm, length(t), min(t), max(t))
+  k <- nrow(dplyr::distinct(d, image_name, soma_id))
+  say("%s: %d distinct sizes kept, %g to %g (%.1f masks per cell)",
+      nm, length(t), min(t), max(t), nrow(d) / max(k, 1))
   say("   %s", paste(t, collapse = ", "))
+  if (nrow(d) / max(k, 1) < 1.5) {
+    say("   one mask per cell, so this is what QA PICKED, not the ladder.")
+    say("   The ladder's upper rungs may exist and simply never be chosen.")
+  }
 }
 
 # =====================================================================
@@ -215,8 +225,10 @@ say("        comparison takes the largest of yours. Compare like with like")
 say("        by taking the model's chosen size on both sides, or by")
 say("        re-running QA by hand on the automatic masks.")
 say("")
-say("  a large share of cells on the top rung")
-say("     -> the ladder stopped too low; raise the ceiling and re-run.")
+say("  a large share of cells on the top SURVIVING size")
+say("     -> only evidence of a low ceiling when several masks per cell")
+say("        reach the file. With one per cell it means QA liked the top")
+say("        rung, which is a different thing.")
 say("")
 say("  achieved well under target")
 say("     -> growth is halting early. The intensity floor and the mask")
