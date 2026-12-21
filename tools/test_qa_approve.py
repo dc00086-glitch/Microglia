@@ -206,6 +206,34 @@ def main():
     if rejected != {f"{target}@{s}" for s in SIZES}:
         fails.append(f"grid Reject on soma {target}: rejected {sorted(rejected)}")
 
+    # --- a view change must not move you off the cell you went Back to ------
+    # _show_qa_grid skips forward past a cell whose masks are all decided,
+    # which is right when the pass is walking itself along but wrong on a plain
+    # redraw. Back lands you on a decided cell on purpose; the colour toggle and
+    # the view switch redrew without allow_reviewed, so either one jumped ahead
+    # again and the Back looked like it had been undone.
+    for label, change_view in (
+            ('toggling colour', lambda g: g.toggle_color_view()),
+            ('switching to single view and back',
+             lambda g: (g._toggle_qa_mode(), g._toggle_qa_mode()))):
+        gui = build(app, n_somas=3)
+        gui._qa_use_grid = True
+        gui._qa_grid_soma_idx = 0
+        gui._show_qa_grid()
+        gui.approve_current_mask()            # cell 1 decided, grid moves on
+        moved_to = gui._qa_grid_soma_idx
+        gui._qa_grid_back()                   # back onto the decided cell
+        back_to = gui._qa_grid_soma_idx
+        if back_to >= moved_to:
+            fails.append(f"Back did not go back (cell {moved_to + 1} -> "
+                         f"{back_to + 1})")
+            continue
+        change_view(gui)
+        if gui._qa_grid_soma_idx != back_to:
+            fails.append(f"{label} after Back moved from cell {back_to + 1} to "
+                         f"cell {gui._qa_grid_soma_idx + 1} — a view change "
+                         f"must only redraw")
+
     # --- the space bar must not approve anything ---------------------------
     from PyQt5.QtCore import Qt
     from PyQt5.QtGui import QKeyEvent

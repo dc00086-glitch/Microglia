@@ -14874,7 +14874,11 @@ if __name__ == '__main__':
         if self.processed_label.soma_mode:
             self._load_image_for_soma_picking()
         elif getattr(self, '_qa_use_grid', False) and self.mask_qa_active:
-            self._show_qa_grid()
+            # Changing colour must not change which cell you are looking at.
+            # Without allow_reviewed the redraw takes the skip-forward branch
+            # whenever the cell on screen is already decided -- so after Back,
+            # toggling colour jumped ahead instead of recolouring in place.
+            self._show_qa_grid(allow_reviewed=True)
         else:
             self.update_display()
 
@@ -23764,7 +23768,8 @@ if __name__ == '__main__':
                 self.paint_erase_btn.setVisible(False)
                 self.mask_label.setVisible(False)
                 self.qa_grid_scroll.setVisible(True)
-                self._show_qa_grid()
+                # Stay on the cell the undo was for, decided or not.
+                self._show_qa_grid(allow_reviewed=True)
             else:
                 self.paint_fill_btn.setVisible(True)
                 self.paint_brush_spin.setVisible(True)
@@ -23819,7 +23824,8 @@ if __name__ == '__main__':
             self.mask_qa_progress_bar.setMaximum(total_somas)
             self.mask_qa_progress_bar.setValue(reviewed_somas)
 
-            self._show_qa_grid()
+            # Switching views must not move you either.
+            self._show_qa_grid(allow_reviewed=True)
             self.log("Switched to Grid View")
         else:
             # Switch to single mask
