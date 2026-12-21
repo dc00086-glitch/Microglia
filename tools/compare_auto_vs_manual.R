@@ -105,6 +105,26 @@ auto   <- read.csv(auto_path,   check.names = FALSE, stringsAsFactors = FALSE)
 say("manual sheet : %d rows, %d columns", nrow(manual), ncol(manual))
 say("automatic run: %d rows, %d columns", nrow(auto), ncol(auto))
 
+# check.names = FALSE keeps the header exactly as written, duplicates and
+# all -- and a duplicated name makes df[, "x"] return a two-column frame
+# instead of a vector, which lands much later as "Argument 'x' is not a
+# vector: list" from whatever first tries to use it. Caught and named here
+# instead, keeping the first copy of each.
+dedupe <- function(df, what) {
+  dup <- unique(names(df)[duplicated(names(df))])
+  if (length(dup) > 0) {
+    say("\n%s has %d duplicated column name(s); keeping the first of each:",
+        what, length(dup))
+    print(dup)
+    df <- df[, !duplicated(names(df)), drop = FALSE]
+  }
+  blank <- which(is.na(names(df)) | trimws(names(df)) == "")
+  if (length(blank) > 0) df <- df[, -blank, drop = FALSE]
+  df
+}
+manual <- dedupe(manual, "the manual sheet")
+auto <- dedupe(auto, "the automatic run")
+
 # MMPS writes the measurement columns unprefixed; the master sheet carries
 # them with the prefix of whichever Fiji plugin produced them. Rather than
 # hard-code a mapping that silently rots when a column is renamed, match
@@ -135,6 +155,25 @@ map_tbl <- data.frame(
 
 matched <- map_tbl[!is.na(map_tbl$manual), ]
 unmatched <- map_tbl[is.na(map_tbl$manual), ]
+
+# A loose tail match can send two automatic columns to one manual column.
+# Left alone that produces two columns with the same name, which is the
+# same list-column fault by another route.
+clash <- matched$manual[duplicated(matched$manual)]
+if (length(clash) > 0) {
+  say("\nthese manual columns were claimed by more than one automatic")
+  say("column; keeping the first and leaving the rest uncompared:")
+  print(matched[matched$manual %in% clash, ])
+  matched <- matched[!duplicated(matched$manual), ]
+}
+# And never let a measurement collide with one of the keys.
+bad_key <- matched$manual %in% c("animal_id", "group", "day", "image_name",
+                                 "soma_id", "method")
+if (any(bad_key)) {
+  say("\ndropping %d metric(s) whose name collides with a key column",
+      sum(bad_key))
+  matched <- matched[!bad_key, ]
+}
 
 say("\nmetrics matched between the two files: %d", nrow(matched))
 if (nrow(unmatched) > 0) {
@@ -190,13 +229,29 @@ if (length(missing_auto) > 0) {
       auto_day, paste(missing_auto, collapse = ", "))
 }
 
+# Animal, region AND timepoint. In this design an injured animal belongs
+# to one day, so filtering on the animal alone would usually be enough --
+# but "usually" is how a day-7 cell ends up in a day-1 comparison with
+# nothing to show that it did. Sham carries the day "Sham" and is kept.
 keep_rows <- function(df) {
   d <- df[df$animal_id %in% animals, , drop = FALSE]
   if ("anatomy" %in% names(d)) d <- d[d$anatomy == auto_anatomy, , drop = FALSE]
-  d
+  d[d$day %in% c(auto_day, "Sham"), , drop = FALSE]
 }
 manual_d <- keep_rows(manual)
 auto_d <- keep_rows(auto)
+say("\nrows kept for the comparison: manual %d, automatic %d",
+    nrow(manual_d), nrow(auto_d))
+say("days present: manual {%s}, automatic {%s}",
+    paste(sort(unique(manual_d$day)), collapse = ", "),
+    paste(sort(unique(auto_d$day)), collapse = ", "))
+say("groups present: manual {%s}, automatic {%s}",
+    paste(sort(unique(manual_d$group)), collapse = ", "),
+    paste(sort(unique(auto_d$group)), collapse = ", "))
+if (nrow(manual_d) == 0 || nrow(auto_d) == 0) {
+  stop("One side has no rows after filtering to animal, region and day. ",
+       "Check auto_day and auto_anatomy against the master sheet.")
+}
 
 # One row per cell: the largest mask, as the main script does.
 largest_mask <- function(d) {
@@ -213,9 +268,18 @@ std <- function(d, cols_from, cols_to) {
   names(out)[(ncol(out) - length(cols_to) + 1):ncol(out)] <- cols_to
   out
 }
+check_atomic <- function(d, what) {
+  bad <- names(d)[!vapply(d, is.atomic, logical(1))]
+  if (length(bad) > 0) {
+    stop(what, ": these columns are not plain vectors, which usually means ",
+         "the header repeats them: ", paste(bad, collapse = ", "))
+  }
+  d
+}
+
 cells <- bind_rows(
-  std(manual_d, matched$manual, metrics),
-  std(auto_d, matched$auto, metrics)) %>%
+  check_atomic(std(manual_d, matched$manual, metrics), "manual sheet"),
+  check_atomic(std(auto_d, matched$auto, metrics), "automatic run")) %>%
   mutate(method = factor(method, levels = c("Manual", "Automatic")),
          group = factor(group, levels = c("Sham", "Vehicle", "NL-1")))
 
