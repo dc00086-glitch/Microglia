@@ -24635,6 +24635,18 @@ if __name__ == '__main__':
 
             self.batch_calculate_btn.setEnabled(False)
 
+            # The bar is shared, and whichever step used it last left its
+            # own range and wording on it. Outlining leaves "%v / %m somas
+            # outlined" with the soma count as the maximum, so this run's
+            # percentage was being drawn against it: 31% of the way
+            # through read as "31 / 555 somas outlined", which is three
+            # wrong things at once -- wrong number, wrong total, wrong
+            # noun. Set to what this step actually reports.
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setFormat("%p% of cells calculated")
+            self.progress_bar.setValue(0)
+            self.progress_bar.setVisible(True)
+
             # Build per-image pixel size map (stores (x, y) tuples)
             pixel_size_map = {}
             for img_name, img_data in self.images.items():
@@ -25090,6 +25102,7 @@ if __name__ == '__main__':
         # An unattended run has had no popup since its settings were given;
         # this one is the end of it, so it stays. The run's own report
         # follows it rather than competing with it.
+        self.progress_bar.setFormat("%p%")
         if not getattr(self, '_pipeline_quiet', False):
             QMessageBox.information(self, "Calculation Complete", success_msg)
         else:
@@ -25108,6 +25121,7 @@ if __name__ == '__main__':
         # Release the unattended run's window and its quiet flag here too,
         # or a failed calculation would leave every later run with no
         # popups and a progress window that never closes.
+        self.progress_bar.setFormat("%p%")
         self._finish_pipeline_window()
         QMessageBox.critical(self, "Error", f"Morphology calculation failed:\n{error_msg}")
 
