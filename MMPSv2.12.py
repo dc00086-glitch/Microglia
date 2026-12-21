@@ -2880,6 +2880,160 @@ class PipelineProgress(QDialog):
         return _Shim()
 
 
+# Treatment words that mean the same thing however they are written.
+# Matched whole-token, so "Slice" is never read as "Sham" and a bare "V"
+# counts while the V in a file extension does not.
+_TREATMENT_WORDS = (
+    (r'^(v|veh|vehicle)$', 'Vehicle'),
+    (r'^(nl-?1|nlg-?1|nlgn-?1)$', 'NL-1'),
+    (r'^(s|sh|sham)$', 'Sham'),
+    (r'^(ctrl|control|untreated)$', 'Control'),
+    (r'^(sal|saline)$', 'Saline'),
+    (r'^(wt|wildtype)$', 'WT'),
+    (r'^(ko|knockout)$', 'KO'),
+)
+
+# Words that are about the file rather than the experiment.
+_FILENAME_NOISE = {
+    'slice', 'sluice', 'section', 'sect', 'img', 'image', 'images', 'tif',
+    'tiff', 'lsm', 'czi', 'nd2', 'series', 'scene', 'stack', 'max', 'mip',
+    'proj', 'projection', 'composite', 'merge', 'merged', 'copy', 'final',
+    'processed', 'raw', 'ch', 'channel', 'z', 'x', 'of',
+}
+
+
+def _normalise_name(name):
+    """A file name as lowercase words, with every separator the same.
+
+    So that "new drug", "New_Drug" and "NEW-DRUG" are one phrase rather
+    than three.
+    """
+    base = os.path.splitext(os.path.basename(str(name or '')))[0]
+    return re.sub(r'[^a-z0-9]+', ' ', base.lower()).strip()
+
+
+def metadata_from_filename(name):
+    """Animal, treatment and timepoint read out of a file name.
+
+    Names in this study carry all three -- YR_13-1_V_1d__Slice_1.tif is
+    animal YR 13-1, vehicle, one day -- so asking for them one image at a
+    time is asking for something already written down.
+
+    Only the treatment words above are recognised. A study that writes
+    "new drug" or anything else of its own gets nothing here, which is
+    the point: a wrong animal or treatment is worse than a blank one,
+    because it silently pools two groups. The dialog offers the phrases
+    it can see instead, and the user says what each one means.
+
+    Returns {'animal_id': ..., 'treatment': ..., 'timepoint': ...}, any
+    of which may be ''.
+    """
+    out = {'animal_id': '', 'treatment': '', 'timepoint': ''}
+    base = os.path.splitext(os.path.basename(str(name or '')))[0]
+    tokens = [t for t in re.split(r'[_\s]+', base) if t]
+    if not tokens:
+        return out
+
+    # The animal is a number pair -- 13-1, 15_0 -- with its prefix in
+    # front. No stripping of "Slice" is needed: a section word matches
+    # none of these patterns.
+    animal_tok = None
+    for i, tok in enumerate(tokens):
+        if re.match(r'^\d{1,3}[-_]\d{1,3}$', tok):
+            animal_tok = tok
+            num = tok.replace('_', '-')
+            prefix = tokens[i - 1] if i > 0 else ''
+            if re.match(r'^[A-Za-z]{1,4}$', prefix):
+                out['animal_id'] = '%s %s' % (prefix.upper(), num)
+            else:
+                out['animal_id'] = num
+            break
+
+    for tok in tokens:
+        if tok == animal_tok:
+            continue
+        for pat, label in _TREATMENT_WORDS:
+            if re.match(pat, tok, re.IGNORECASE):
+                out['treatment'] = label
+                break
+        if out['treatment']:
+            break
+
+    for tok in tokens:
+        m = re.match(r'^(\d{1,3})\s*(d|dpi|dps|h|hr|hrs|w|wk|wks)$', tok,
+                     re.IGNORECASE)
+        if m:
+            out['timepoint'] = '%s%s' % (m.group(1), m.group(2).lower())
+            break
+    return out
+
+
+def filename_phrases(names, max_words=3):
+    """Phrases that tell these file names apart, commonest first.
+
+    A study can call its groups anything -- "new drug", "control", "low
+    dose". No list of words can know them, but the file names can still
+    be asked which phrases SPLIT the set: a phrase in every name says
+    nothing, and one in a single name is probably its section number.
+    What is left is almost always the group names.
+
+    Returns [(phrase, how many files contain it), ...].
+    """
+    norm = {n: _normalise_name(n) for n in names}
+    if len(norm) < 2:
+        return []
+    animal_nums = set()
+    for n in names:
+        g = metadata_from_filename(n)
+        if g['animal_id']:
+            animal_nums.add(g['animal_id'].split(' ')[-1].replace('-', ' '))
+
+    counts = {}
+    for n, text in norm.items():
+        words = [w for w in text.split() if w]
+        seen = set()
+        for size in range(1, max_words + 1):
+            for i in range(len(words) - size + 1):
+                phrase = ' '.join(words[i:i + size])
+                if phrase in seen:
+                    continue
+                seen.add(phrase)
+                parts = phrase.split()
+                # ANY number, timepoint or file word disqualifies the whole
+                # phrase, not just a phrase made only of them. Otherwise
+                # "new drug 7d" and "01 2 new" are offered beside the group
+                # name they are wrapped around.
+                if any(re.match(r'^\d+$', w) for w in parts):
+                    continue
+                if any(re.match(r'^\d{1,3}(d|dpi|dps|h|hr|hrs|w|wk|wks)$', w)
+                       for w in parts):
+                    continue
+                if any(w in _FILENAME_NOISE for w in parts):
+                    continue
+                if phrase in animal_nums:
+                    continue
+                counts[phrase] = counts.get(phrase, 0) + 1
+
+    total = len(norm)
+    out = [(ph, c) for ph, c in counts.items() if 1 < c < total]
+    out.sort(key=lambda t: (-t[1], -len(t[0].split()), t[0]))
+
+    # "new drug" appears in exactly the files "new" does, so offering all
+    # three is three ways to say one thing. Keep the longest of any run
+    # that covers the same files.
+    kept = []
+    for ph, c in out:
+        inside = False
+        for kph, kc in kept:
+            if kc == c and len(kph) > len(ph) and \
+                    (' %s ' % ph) in (' %s ' % kph):
+                inside = True
+                break
+        if not inside:
+            kept.append((ph, c))
+    return kept[:12]
+
+
 class _MLSomaOutliner:
     """Wraps the trained forest so it can be used like the other detectors.
 
@@ -25102,7 +25256,11 @@ if __name__ == '__main__':
 
         layout = QVBoxLayout(dialog)
 
-        info_label = QLabel("<b>Enter Animal ID and Treatment for each image:</b>")
+        info_label = QLabel(
+            "<b>Animal ID and Treatment for each image.</b> Read from the "
+            "file names where they could be \u2014 check them and press OK. "
+            "For a treatment this does not know, use the row below: say "
+            "what appears in the name and what it means.")
         info_label.setWordWrap(True)
         layout.addWidget(info_label)
 
@@ -25112,18 +25270,81 @@ if __name__ == '__main__':
         scroll_content = QWidget()
         scroll_layout = QVBoxLayout(scroll_content)
 
+        from PyQt5.QtWidgets import QComboBox
+
+        guesses = {n: metadata_from_filename(n) for n in selected_images}
+        phrases = filename_phrases(selected_images)
+        norm_names = {n: _normalise_name(n) for n in selected_images}
+
+        top = QHBoxLayout()
+        fill_btn = QPushButton("Fill from file names")
+        fill_btn.setToolTip("Read the animal and treatment out of every "
+                            "file name again, replacing what is typed.")
+        top.addWidget(fill_btn)
+        clear_btn = QPushButton("Clear all")
+        top.addWidget(clear_btn)
+        top.addStretch(1)
+        layout.addLayout(top)
+
+        # Any study can call its groups anything. Rather than guess, offer
+        # the phrases that actually split these file names and let the
+        # user say what each one means -- one line per group instead of
+        # one line per image.
+        byname = QHBoxLayout()
+        byname.addWidget(QLabel("Name contains:"))
+        phrase_box = QComboBox()
+        phrase_box.setEditable(True)
+        phrase_box.setMinimumWidth(170)
+        phrase_box.setAccessibleName("Text in the file name")
+        for ph, c in phrases:
+            phrase_box.addItem("%s  (%d files)" % (ph, c), ph)
+        if not phrases:
+            phrase_box.setEditText("")
+        byname.addWidget(phrase_box)
+        byname.addWidget(QLabel("means treatment:"))
+        phrase_treat = QLineEdit()
+        phrase_treat.setPlaceholderText("e.g. New Drug")
+        phrase_treat.setAccessibleName("Treatment for that text")
+        byname.addWidget(phrase_treat)
+        phrase_btn = QPushButton("Apply to those")
+        byname.addWidget(phrase_btn)
+        layout.addLayout(byname)
+
+        same = QHBoxLayout()
+        same.addWidget(QLabel("Set every image to:"))
+        all_animal = QLineEdit()
+        all_animal.setPlaceholderText("Animal ID")
+        all_animal.setAccessibleName("Animal ID for every image")
+        same.addWidget(all_animal)
+        all_treat = QLineEdit()
+        all_treat.setPlaceholderText("Treatment")
+        all_treat.setAccessibleName("Treatment for every image")
+        same.addWidget(all_treat)
+        apply_btn = QPushButton("Apply to all")
+        same.addWidget(apply_btn)
+        layout.addLayout(same)
+
+        read_note = QLabel("")
+        read_note.setStyleSheet("color: gray;")
+        layout.addWidget(read_note)
+
         image_inputs = {}
         for img_name in selected_images:
+            g = guesses[img_name]
             img_group = QGroupBox(img_name)
             img_layout = QFormLayout()
 
             animal_id_input = QLineEdit()
             animal_id_input.setPlaceholderText("e.g., Mouse_001, Rat_A1")
-            animal_id_input.setText(self.images[img_name].get('animal_id', ''))
+            animal_id_input.setText(
+                self.images[img_name].get('animal_id', '') or g['animal_id'])
+            animal_id_input.setAccessibleName("Animal ID")
 
             treatment_input = QLineEdit()
             treatment_input.setPlaceholderText("e.g., Control, Treatment_A, Saline")
-            treatment_input.setText(self.images[img_name].get('treatment', ''))
+            treatment_input.setText(
+                self.images[img_name].get('treatment', '') or g['treatment'])
+            treatment_input.setAccessibleName("Treatment")
 
             img_layout.addRow("Animal ID:", animal_id_input)
             img_layout.addRow("Treatment:", treatment_input)
@@ -25135,6 +25356,80 @@ if __name__ == '__main__':
                 'animal_id': animal_id_input,
                 'treatment': treatment_input
             }
+
+        def _note():
+            done = sum(1 for v in image_inputs.values()
+                       if v['animal_id'].text().strip()
+                       and v['treatment'].text().strip())
+            left = len(image_inputs) - done
+            read_note.setText(
+                "%d of %d complete%s"
+                % (done, len(image_inputs),
+                   "" if left == 0 else " \u2014 %d still to fill in" % left))
+        for v in image_inputs.values():
+            v['animal_id'].textChanged.connect(lambda _t: _note())
+            v['treatment'].textChanged.connect(lambda _t: _note())
+
+        def _fill_from_names():
+            for nm, v in image_inputs.items():
+                g = guesses[nm]
+                if g['animal_id']:
+                    v['animal_id'].setText(g['animal_id'])
+                if g['treatment']:
+                    v['treatment'].setText(g['treatment'])
+            _note()
+
+        def _clear():
+            for v in image_inputs.values():
+                v['animal_id'].setText("")
+                v['treatment'].setText("")
+            _note()
+
+        def _apply_all():
+            a = all_animal.text().strip()
+            t = all_treat.text().strip()
+            for v in image_inputs.values():
+                if a:
+                    v['animal_id'].setText(a)
+                if t:
+                    v['treatment'].setText(t)
+            _note()
+
+        def _apply_phrase():
+            ph = phrase_box.currentData()
+            typed = phrase_box.currentText().strip()
+            # The box is editable, so what is typed wins over what was
+            # chosen -- otherwise a stale selection quietly labels the
+            # wrong files.
+            if typed and (ph is None or not typed.startswith(ph)):
+                ph = typed
+            ph = _normalise_name(ph) if ph else ""
+            t = phrase_treat.text().strip()
+            if not ph or not t:
+                QMessageBox.information(
+                    self, "Label by name",
+                    "Type what appears in the file names and what it means, "
+                    "then press Apply.")
+                return
+            hit = 0
+            for nm, v in image_inputs.items():
+                if ph in norm_names.get(nm, ""):
+                    v['treatment'].setText(t)
+                    hit += 1
+            _note()
+            if hit == 0:
+                QMessageBox.information(
+                    self, "Label by name",
+                    "No file name contains \u201c%s\u201d." % ph)
+            else:
+                self.log("Metadata: %d image%s named \u201c%s\u201d set to %s"
+                         % (hit, "" if hit == 1 else "s", ph, t))
+
+        fill_btn.clicked.connect(_fill_from_names)
+        clear_btn.clicked.connect(_clear)
+        apply_btn.clicked.connect(_apply_all)
+        phrase_btn.clicked.connect(_apply_phrase)
+        _note()
 
         scroll.setWidget(scroll_content)
         layout.addWidget(scroll)
@@ -25148,6 +25443,11 @@ if __name__ == '__main__':
             for img_name, inputs in image_inputs.items():
                 self.images[img_name]['animal_id'] = inputs['animal_id'].text().strip()
                 self.images[img_name]['treatment'] = inputs['treatment'].text().strip()
+                # The timepoint is in the same file names and is not asked
+                # for here, so take it where there is nothing to overwrite.
+                tp = guesses.get(img_name, {}).get('timepoint', '')
+                if tp and not self.images[img_name].get('timepoint'):
+                    self.images[img_name]['timepoint'] = tp
             dialog.accept()
 
         ok_btn.clicked.connect(save_metadata)
