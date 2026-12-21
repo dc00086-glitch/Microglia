@@ -299,7 +299,12 @@ metrics <- matched$manual
 say("metrics compared: %d  (automatic-only: %d)", length(metrics),
     nrow(unmatched))
 keep_result("00_columns_not_compared",
-            data.frame(column = unmatched$auto, side = "automatic only"),
+            # rep() rather than a bare string: with both sides now coming from
+            # the same app every column matches, so this table is empty, and
+            # data.frame() will not recycle one value into no rows.
+            data.frame(column = unmatched$auto,
+                       side = rep("automatic only", nrow(unmatched)),
+                       stringsAsFactors = FALSE),
             "In the automatic run with no counterpart in the master sheet.")
 
 prep_common <- function(df, which_method) {
