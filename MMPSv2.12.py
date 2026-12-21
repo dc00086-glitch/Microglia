@@ -21522,6 +21522,61 @@ if __name__ == '__main__':
                     self._delete_rejected_mask_tiff(img_name, md)
             md['qa_source'] = 'ml'
 
+    def _keep_unsized_cells(self, leftover):
+        """Give every cell with no accepted size the model's best guess.
+
+        A cell whose ladder the sizing model could not decide used to have
+        the whole ladder rejected, and a cell with no approved mask is never
+        measured -- so it left the results file with no row at all, and
+        nothing in that file to say it had ever been picked.
+
+        That would be merely lossy if the rejections fell evenly. They do
+        not: the model is least sure about the largest, bushiest cells, so
+        the cells that vanished were the big ones. When one treatment group
+        holds more big cells than the other, losing them moves the group
+        means apart on its own -- a filter that correlates with both the
+        measurement and the group label manufactures a treatment effect, and
+        it is the one failure that cannot be seen in the results afterwards.
+
+        So keep the cell. Take the size the model proposed even though its
+        confidence fell short, or the largest size that was grown when it
+        proposed none, and mark every row of that cell size_unreviewed so
+        the choice can be found, filtered or checked later. A cell with no
+        mask at all is genuinely unmeasurable and is left alone; it is
+        listed in cells_not_measured.csv instead.
+
+        Returns the number of cells kept this way.
+        """
+        by_cell = {}
+        for f in (self.all_masks_flat or []):
+            md = f['mask_data']
+            if md.get('duplicate'):
+                continue
+            by_cell.setdefault((f['image_name'], md.get('soma_id')),
+                               []).append(md)
+
+        undecided = {(f['image_name'], f['mask_data'].get('soma_id'))
+                     for f in leftover}
+        kept = 0
+        for key in sorted(undecided, key=lambda k: (str(k[0]), str(k[1]))):
+            rungs = by_cell.get(key) or []
+            if any(md.get('approved') is True for md in rungs):
+                continue        # already has a size: the leftovers are extra
+            prop = (getattr(self, '_mq_proposals', None) or {}).get(key) or {}
+            chosen = prop.get('chosen')
+            if chosen is None:
+                sizes = [md.get('target_area_um2') for md in rungs
+                         if md.get('target_area_um2') is not None]
+                if not sizes:
+                    continue    # nothing was grown
+                chosen = max(sizes)
+            self._mq_apply_choice(key[0], rungs, chosen)
+            for md in rungs:
+                if md.get('approved') is True:
+                    md['size_unreviewed'] = True
+            kept += 1
+        return kept
+
     def _write_mq_decisions(self, gate, applied):
         """Record what the model decided and how sure it was, per cell.
 
@@ -22113,6 +22168,8 @@ if __name__ == '__main__':
             ('Sizing cells', 'masks approved', t.get('approved', 0)),
             ('Sizing cells', 'masks rejected', t.get('rejected_mask', 0)),
             ('Sizing cells', 'masks still undecided', t.get('held_mask', 0)),
+            ('Sizing cells', 'cells kept at the best size, not reviewed',
+             t.get('rescued', 0)),
         ]
         if t.get('conf_n'):
             rows.append(('Sizing cells', 'mean confidence of accepted cells',
@@ -22445,14 +22502,25 @@ if __name__ == '__main__':
                     if f['mask_data'].get('approved') is None
                     and not f['mask_data'].get('duplicate', False)]
         if reject_leftovers and leftover:
-            for f in leftover:
+            # Rejecting a leftover is only safe where the cell already has a
+            # size. Where it does not, rejecting the last rung deletes the
+            # cell from the results, and the cells that lose every rung are
+            # the big ones -- see _keep_unsized_cells.
+            kept = self._keep_unsized_cells(leftover)
+            still = [f for f in leftover
+                     if f['mask_data'].get('approved') is None]
+            for f in still:
                 # Flagged the way every other automatic rejection is, one
                 # boolean named for the reason, so a later pass can tell a
                 # tolerance rejection from a duplicate or a border touch.
                 f['mask_data']['approved'] = False
                 f['mask_data']['tolerance_rejected'] = True
+            tally['rescued'] = kept
+            if kept:
+                self.log("  %d cells kept at the model's best size and "
+                         "flagged for review" % kept)
             self.log("  rejected %d masks that cleared no tolerance"
-                     % len(leftover))
+                     % len(still))
         self._auto_save()
 
         tally['approved'] = sum(
@@ -25142,7 +25210,11 @@ if __name__ == '__main__':
         # and soma_cell_ratio are columns in the morphology CSV.
         self._classify_morphotypes(all_results)
 
+        self._flag_unreviewed_sizes(all_results)
         self._save_batch_results(all_results)
+        # After the results, so the counts describe the file that was just
+        # written rather than one that may yet fail to be.
+        self._write_cell_audit(all_results)
 
         # Show the stacked bar graph (re-uses the same classification).
         self._classify_and_log_morphotypes(all_results)
@@ -25710,6 +25782,140 @@ if __name__ == '__main__':
         layout.addLayout(button_layout)
 
         return dialog.exec_() == QDialog.Accepted
+
+    def _flag_unreviewed_sizes(self, results):
+        """Mark rows whose size came from the model with no review.
+
+        Kept out of the results file entirely when nothing is flagged, so a
+        run reviewed by hand has the columns it always had.
+        """
+        flagged = {}
+        for f in (self.all_masks_flat or []):
+            md = f['mask_data']
+            if md.get('approved') is not True:
+                continue
+            area = md.get('target_area_um2', md.get('area_um2'))
+            try:
+                area = int(float(area)) if area is not None else None
+            except (ValueError, TypeError):
+                area = None
+            flagged[(os.path.splitext(f['image_name'])[0],
+                     md.get('soma_id'), area)] = bool(md.get('size_unreviewed'))
+        if not any(flagged.values()):
+            return
+        for r in results:
+            area = r.get('target_area_um2')
+            try:
+                area = int(float(area)) if area is not None else None
+            except (ValueError, TypeError):
+                area = None
+            r['size_unreviewed'] = 'yes' if flagged.get(
+                (r.get('image_name'), r.get('soma_id'), area)) else ''
+
+    def _why_not_measured(self, img_name, soma_id):
+        """How far this cell got, in words, for the audit file."""
+        rungs = [f['mask_data'] for f in (self.all_masks_flat or [])
+                 if f['image_name'] == img_name
+                 and f['mask_data'].get('soma_id') == soma_id]
+        if not rungs:
+            return 'no masks were grown'
+        if all(md.get('duplicate') for md in rungs):
+            return 'every size came out identical - growth stopped early'
+        if any(md.get('approved') is None for md in rungs):
+            return 'no size was reviewed'
+        return 'every size was rejected'
+
+    def _write_cell_audit(self, results):
+        """Write how many cells were marked against how many were measured.
+
+        A count taken from the results file counts the cells that SURVIVED
+        sizing, not the cells that were there, and nothing in that file says
+        so. Cells per image, spacing and density all read low whenever a cell
+        is discarded, and nearest_neighbor_um is measured among the survivors
+        too, so it grows as cells are lost. The two numbers side by side are
+        what make a count from this app safe to quote; cells_not_measured.csv
+        then says which cells are missing and how far each one got.
+        """
+        if not self.output_dir:
+            return
+        import csv
+        measured = {}
+        for r in results:
+            measured.setdefault(r.get('image_name', ''), set()).add(
+                r.get('soma_id'))
+
+        rows, missing = [], []
+        for full_name, img_data in sorted(self.images.items()):
+            if not img_data.get('selected'):
+                continue
+            base = os.path.splitext(full_name)[0]
+            ids = list(img_data.get('soma_ids') or [])
+            n_marked = max(len(img_data.get('somas') or []), len(ids))
+            got = measured.get(base, set())
+            rows.append({
+                'image_name': base,
+                'animal_id': img_data.get('animal_id', ''),
+                'treatment': img_data.get('treatment', ''),
+                'region': img_data.get('region', ''),
+                'timepoint': img_data.get('timepoint', ''),
+                'somas_marked': n_marked,
+                'cells_measured': len(got),
+                'cells_lost': max(n_marked - len(got), 0),
+                'pct_measured': (round(100.0 * len(got) / n_marked, 1)
+                                 if n_marked else ''),
+            })
+            for sid in ids:
+                if sid in got:
+                    continue
+                missing.append({
+                    'image_name': base,
+                    'animal_id': img_data.get('animal_id', ''),
+                    'treatment': img_data.get('treatment', ''),
+                    'soma_id': sid,
+                    'reason': self._why_not_measured(full_name, sid),
+                })
+
+        if not rows:
+            return
+        try:
+            path = os.path.join(self.output_dir, 'soma_counts.csv')
+            with open(path, 'w', newline='') as fh:
+                w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+                w.writeheader()
+                w.writerows(rows)
+            self.log("  cell counts written to %s" % os.path.basename(path))
+        except Exception as e:
+            self.log("   \u26a0\ufe0f Could not write soma_counts.csv: %s" % e)
+
+        if missing:
+            try:
+                path = os.path.join(self.output_dir, 'cells_not_measured.csv')
+                with open(path, 'w', newline='') as fh:
+                    w = csv.DictWriter(fh, fieldnames=list(missing[0].keys()))
+                    w.writeheader()
+                    w.writerows(missing)
+            except Exception as e:
+                self.log("   \u26a0\ufe0f Could not write "
+                         "cells_not_measured.csv: %s" % e)
+
+        marked = sum(r['somas_marked'] for r in rows)
+        done = sum(r['cells_measured'] for r in rows)
+        if marked:
+            self.log("  %d of %d marked cells reached the results (%.0f%%)"
+                     % (done, marked, 100.0 * done / marked))
+            # Said out loud rather than left to be noticed, because a count
+            # or a density taken from the results file is wrong by exactly
+            # this much, and the file itself cannot show it.
+            if done < 0.9 * marked and not getattr(self, '_pipeline_quiet',
+                                                   False):
+                QMessageBox.warning(
+                    self, "Some cells were not measured",
+                    "%d of the %d cells you marked are not in the results "
+                    "(%.0f%%).\n\nThey are listed in cells_not_measured.csv "
+                    "with the reason for each.\n\nCounts, spacing and density "
+                    "taken from the results file will be low by that much. "
+                    "Use soma_counts.csv for how many cells were there."
+                    % (marked - done, marked, 100.0 * (marked - done) / marked))
 
     def _save_batch_results(self, results):
         if not self.output_dir or not results:
