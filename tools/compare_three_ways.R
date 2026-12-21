@@ -928,8 +928,9 @@ if (!is.null(agree) && nrow(agree) > 0) {
     say("  table 04 says which cells it discards.")
     if (length(r_semi) == 1 && length(r_auto) == 1 && r_auto < r_semi) {
       say("  The picker then adds to it: Automatic is further from the")
-      say("  manual run than Semi (r %.2f against %.2f). Both contribute,")
-      say("  but the drop-out is the larger of the two.", r_auto, r_semi)
+      say("  manual run than Semi (r %.2f against %.2f). Both contribute,",
+          r_auto, r_semi)
+      say("  but the drop-out is the larger of the two.")
     }
   } else if (length(r_semi) == 1 && length(r_auto) == 1) {
     if (r_semi > 0.9 && r_semi - r_auto > 0.15) {
