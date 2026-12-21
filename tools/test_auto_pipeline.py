@@ -343,9 +343,9 @@ class Setup(QWidget):
     _auto_pipeline_setup_dialog = CLS._auto_pipeline_setup_dialog
     _generate_masks = lambda self, ask=True, configure_only=False: True
     SIZE_STEPS = CLS.SIZE_STEPS
-    mask_min_area = 100
-    mask_max_area = 800
-    mask_step_size = 100
+    mask_min_area = 50
+    mask_max_area = 400
+    mask_step_size = 25
     mq_auto_frac = 0.2
 
     def log(self, m):
@@ -426,8 +426,10 @@ check("Start answers every stage",
                     'detail'},
       str(sorted(got3) if isinstance(got3, dict) else got3))
 check("the sizes it returns are the ones on screen",
-      st3.mask_min_area == 100 and st3.mask_max_area == 800,
-      "%s/%s" % (st3.mask_min_area, st3.mask_max_area))
+      st3.mask_min_area == 50 and st3.mask_max_area == 400
+      and st3.mask_step_size == 25,
+      "%s-%s by %s" % (st3.mask_min_area, st3.mask_max_area,
+                       st3.mask_step_size))
 check("the outline gate is a confidence, not a rank",
       0.5 <= got3['thr'] <= 0.99, str(got3['thr']))
 check("the sizing gate came from the model's own calibration",

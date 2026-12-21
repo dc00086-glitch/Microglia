@@ -6420,9 +6420,12 @@ class MicrogliaAnalysisGUI(QMainWindow):
         # Mask generation settings (defaults)
         self.use_min_intensity = True
         self.min_intensity_percent = 5
-        self.mask_min_area = 100
-        self.mask_max_area = 800
-        self.mask_step_size = 100
+        # 50 to 400 in 25 um2 steps: fifteen sizes per cell. A step this
+        # fine is the point of the ladder -- the sized mask is chosen from
+        # it, so a coarse step limits how well any cell can be fitted.
+        self.mask_min_area = 50
+        self.mask_max_area = 400
+        self.mask_step_size = 25
         self.mask_segmentation_method = 'none'  # 'none', 'competitive', 'watershed'
         self.use_circular_constraint = False
         self.circular_buffer_um2 = 200  # extra area (µm²) beyond target for circular boundary
@@ -13288,9 +13291,11 @@ if __name__ == '__main__':
             self.coloc_action.setChecked(self.colocalization_mode)
             self.use_min_intensity = session.get('use_min_intensity', True)
             self.min_intensity_percent = session.get('min_intensity_percent', 5)
-            self.mask_min_area = session.get('mask_min_area', 100)
-            self.mask_max_area = session.get('mask_max_area', 800)
-            self.mask_step_size = session.get('mask_step_size', 100)
+            # The same defaults as a fresh start, for a session saved
+            # before these were recorded in it.
+            self.mask_min_area = session.get('mask_min_area', 50)
+            self.mask_max_area = session.get('mask_max_area', 400)
+            self.mask_step_size = session.get('mask_step_size', 25)
             self.mask_segmentation_method = session.get('mask_segmentation_method', 'none')
             self.use_circular_constraint = session.get('use_circular_constraint', False)
             self.circular_buffer_um2 = session.get('circular_buffer_um2', 200)
@@ -21585,19 +21590,19 @@ if __name__ == '__main__':
         row3 = QHBoxLayout()
         min_spin = QSpinBox()
         min_spin.setRange(10, 2000)
-        min_spin.setSingleStep(50)
+        min_spin.setSingleStep(25)
         min_spin.setSuffix(" \u00b5m\u00b2")
         min_spin.setValue(self.mask_min_area)
         min_spin.setAccessibleName("Smallest mask")
         max_spin = QSpinBox()
         max_spin.setRange(200, 5000)
-        max_spin.setSingleStep(50)
+        max_spin.setSingleStep(25)
         max_spin.setSuffix(" \u00b5m\u00b2")
         max_spin.setValue(self.mask_max_area)
         max_spin.setAccessibleName("Largest mask")
         step_spin = QSpinBox()
-        step_spin.setRange(10, 500)
-        step_spin.setSingleStep(10)
+        step_spin.setRange(5, 500)
+        step_spin.setSingleStep(5)
         step_spin.setSuffix(" \u00b5m\u00b2")
         step_spin.setValue(self.mask_step_size)
         step_spin.setAccessibleName("Step")
