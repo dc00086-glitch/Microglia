@@ -21510,6 +21510,56 @@ if __name__ == '__main__':
             w.setStyleSheet("color: gray;")
             return w
 
+        def _pair(slider, spin, to_spin, from_spin):
+            """Keep a slider and a number box showing the same thing.
+
+            A slider alone makes you guess: the stops are unlabelled and
+            the only feedback is a word. The number box says what the
+            setting actually is and lets it be typed, which also makes a
+            value from a previous run reproducible rather than something
+            to be found again by eye.
+
+            Each one sets the other, so a flag stops them ringing: without
+            it, setting the spin moves the slider, which sets the spin,
+            which rounds, which moves the slider again.
+            """
+            state = {'busy': False}
+
+            def from_slider(_v=None):
+                if state['busy']:
+                    return
+                state['busy'] = True
+                try:
+                    spin.setValue(to_spin(slider.value()))
+                finally:
+                    state['busy'] = False
+
+            def to_slider(_v=None):
+                if state['busy']:
+                    return
+                state['busy'] = True
+                try:
+                    slider.setValue(from_spin(spin.value()))
+                finally:
+                    state['busy'] = False
+
+            slider.valueChanged.connect(from_slider)
+            spin.valueChanged.connect(to_slider)
+            from_slider()
+            return from_slider
+
+        def _row(slider, spin, lo, hi, note):
+            """Slider, then the two end words with the number between."""
+            box = QVBoxLayout()
+            box.addWidget(slider)
+            line = QHBoxLayout()
+            line.addWidget(_grey(QLabel(lo)))
+            line.addWidget(note, 1)
+            line.addWidget(_grey(QLabel(hi)))
+            line.addWidget(spin)
+            box.addLayout(line)
+            return box
+
         # --- 1. finding the cells -------------------------------------
         cut_slider = None
         if need_find:
@@ -21525,19 +21575,31 @@ if __name__ == '__main__':
                 key=lambda i: abs(SOMA_AUTO_STOPS[i][0]
                                   - float(getattr(self, 'auto_soma_cut',
                                                   SOMA_AUTO_DEFAULT)))))
-            f.addWidget(cut_slider)
-            row = QHBoxLayout()
             cut_note = _grey(QLabel(""))
             cut_note.setAlignment(Qt.AlignCenter)
-            row.addWidget(_grey(QLabel("More cells")))
-            row.addWidget(cut_note, 1)
-            row.addWidget(_grey(QLabel("Fewer extras")))
-            f.addLayout(row)
+            cut_spin = QSpinBox()
+            cut_spin.setRange(1, 99)
+            cut_spin.setSuffix(" %")
+            cut_spin.setAccessibleName("How much to mark")
+            cut_spin.setToolTip("Higher marks fewer, and misses more.")
+            f.addLayout(_row(cut_slider, cut_spin, "More cells",
+                             "Fewer extras", cut_note))
             outer.addWidget(g)
 
-            def _cut_note():
-                cut_note.setText(SOMA_AUTO_STOPS[cut_slider.value()][1])
-            cut_slider.valueChanged.connect(lambda _: _cut_note())
+            def _cut_note(_v=None):
+                # The words describe the measured stops; anything typed in
+                # between is a setting of the user's own and is not given
+                # one of their names.
+                v = cut_spin.value() / 100.0
+                named = [lbl for val, lbl in SOMA_AUTO_STOPS
+                         if abs(val - v) < 0.005]
+                cut_note.setText(named[0] if named else "custom")
+            _pair(cut_slider, cut_spin,
+                  lambda i: int(round(SOMA_AUTO_STOPS[i][0] * 100)),
+                  lambda v: min(range(len(SOMA_AUTO_STOPS)),
+                                key=lambda i: abs(SOMA_AUTO_STOPS[i][0]
+                                                  - v / 100.0)))
+            cut_spin.valueChanged.connect(_cut_note)
             _cut_note()
 
         # --- 2. outlining ----------------------------------------------
@@ -21553,18 +21615,30 @@ if __name__ == '__main__':
             range(len(self.SIZE_STEPS)),
             key=lambda i: abs(self.SIZE_STEPS[i]
                               - float(getattr(ml, 'size_bias', 0.0) or 0.0))))
-        f2.addWidget(size_slider)
         size_note = _grey(QLabel(""))
-        f2.addWidget(size_note)
+        size_note.setAlignment(Qt.AlignCenter)
+        size_spin = QSpinBox()
+        size_spin.setRange(-21, 21)
+        size_spin.setSuffix(" % area")
+        size_spin.setAccessibleName("Soma size")
+        size_spin.setToolTip("How much larger or smaller than the model's "
+                             "own answer.")
+        f2.addLayout(_row(size_slider, size_spin, "Smaller", "Larger",
+                          size_note))
         f2.addWidget(_grey(QLabel("Accept without review above")))
         conf_slider = QSlider(Qt.Horizontal)
         conf_slider.setRange(50, 99)
         conf_slider.setValue(int(round(
             float(getattr(self, '_ml_accept_conf', 0.80)) * 100)))
         conf_slider.setAccessibleName("Accept without review above")
-        f2.addWidget(conf_slider)
         conf_note = _grey(QLabel(""))
-        f2.addWidget(conf_note)
+        conf_note.setAlignment(Qt.AlignCenter)
+        conf_spin = QSpinBox()
+        conf_spin.setRange(50, 99)
+        conf_spin.setSuffix(" %")
+        conf_spin.setAccessibleName("Accept without review above")
+        f2.addLayout(_row(conf_slider, conf_spin, "Review more",
+                          "Accept more", conf_note))
         review_all_outlines = QCheckBox("Review every outline instead")
         f2.addWidget(review_all_outlines)
         order_box = QCheckBox("Show the least certain outlines first")
@@ -21576,17 +21650,28 @@ if __name__ == '__main__':
             "border, deletes its soma." % AUTO_OUTLINE_MIN_AREA_UM2)))
         outer.addWidget(g2)
 
-        def _size_note():
-            b = self.SIZE_STEPS[size_slider.value()]
-            size_note.setText("standard" if not b
-                              else "%+d%% area" % round(b / 0.05 * 7))
+        # The stops are fractions of the probability cut; the number box
+        # is in percent of area, which is what the old note already said
+        # and the only one of the two anybody has a feel for.
+        _BIAS_PER_PCT = 0.05 / 7.0
 
-        def _conf_note():
-            conf_note.setText("%d%% and above" % conf_slider.value())
-        size_slider.valueChanged.connect(lambda _: _size_note())
-        conf_slider.valueChanged.connect(lambda _: _conf_note())
+        def _size_note(_v=None):
+            size_note.setText("standard" if not size_spin.value()
+                              else "%+d%% area" % size_spin.value())
+
+        def _conf_note(_v=None):
+            conf_note.setText("%d%% and above" % conf_spin.value())
+        _pair(size_slider, size_spin,
+              lambda i: int(round(self.SIZE_STEPS[i] / _BIAS_PER_PCT)),
+              lambda v: min(range(len(self.SIZE_STEPS)),
+                            key=lambda i: abs(self.SIZE_STEPS[i]
+                                              - v * _BIAS_PER_PCT)))
+        _pair(conf_slider, conf_spin, lambda i: i, lambda v: v)
+        size_spin.valueChanged.connect(_size_note)
+        conf_spin.valueChanged.connect(_conf_note)
         review_all_outlines.toggled.connect(
-            lambda on: conf_slider.setEnabled(not on))
+            lambda on: (conf_slider.setEnabled(not on),
+                        conf_spin.setEnabled(not on)))
         _size_note()
         _conf_note()
 
@@ -21655,19 +21740,34 @@ if __name__ == '__main__':
             mq_slider.setValue(min(range(len(mq_steps)),
                                    key=lambda i: abs(
                                        mq_steps[i].get('frac', 0.0) - _want)))
-            f4.addWidget(mq_slider)
-            row4 = QHBoxLayout()
             mq_note = _grey(QLabel(""))
             mq_note.setAlignment(Qt.AlignCenter)
-            row4.addWidget(_grey(QLabel("Fewer")))
-            row4.addWidget(mq_note, 1)
-            row4.addWidget(_grey(QLabel("More")))
-            f4.addLayout(row4)
+            mq_spin = QSpinBox()
+            mq_spin.setRange(1, 100)
+            mq_spin.setSuffix(" %")
+            mq_spin.setAccessibleName("Approve without review")
+            mq_spin.setToolTip("The confidence a cell has to reach to be "
+                               "sized and approved without review.")
+            f4.addLayout(_row(mq_slider, mq_spin, "Fewer", "More", mq_note))
 
-            def _mq_note():
-                mq_note.setText("approve the top %d%%" % round(
-                    100 * mq_steps[mq_slider.value()].get('frac', 0)))
-            mq_slider.valueChanged.connect(lambda _: _mq_note())
+            def _mq_note(_v=None):
+                # On a calibrated stop, say what share of the batch it
+                # approves -- that is measured. Off one, it is the user's
+                # own threshold and no share is claimed for it.
+                v = mq_spin.value() / 100.0
+                near = [r for r in mq_steps
+                        if abs(float(r.get('threshold')) - v) < 0.005]
+                mq_note.setText(
+                    "approve the top %d%%" % round(100 * near[0].get('frac', 0))
+                    if near else "custom")
+            _pair(mq_slider, mq_spin,
+                  lambda i: int(round(
+                      100 * float(mq_steps[i].get('threshold')))),
+                  lambda v: min(range(len(mq_steps)),
+                                key=lambda i: abs(
+                                    float(mq_steps[i].get('threshold'))
+                                    - v / 100.0)))
+            mq_spin.valueChanged.connect(_mq_note)
             _mq_note()
         else:
             f4.addWidget(_grey(QLabel(
@@ -21679,7 +21779,8 @@ if __name__ == '__main__':
         f4.addWidget(review_all_masks)
         if mq_slider is not None:
             review_all_masks.toggled.connect(
-                lambda on: mq_slider.setEnabled(not on))
+                lambda on: (mq_slider.setEnabled(not on),
+                            mq_spin.setEnabled(not on)))
         outer.addWidget(g4)
 
         # --- 5. when it finishes -------------------------------------------
@@ -21723,20 +21824,26 @@ if __name__ == '__main__':
         if dlg.exec_() != QDialog.Accepted:
             return None
 
-        cut = (SOMA_AUTO_STOPS[cut_slider.value()][0]
-               if cut_slider is not None else None)
+        # Read from the number boxes, not the sliders: a typed value that
+        # sits between two stops is the answer, and taking the slider's
+        # position would quietly round it to the nearest one.
+        cut = (cut_spin.value() / 100.0 if cut_slider is not None else None)
         if cut is not None:
             self.auto_soma_cut = cut
-        self._ml_accept_conf = conf_slider.value() / 100.0
+        self._ml_accept_conf = conf_spin.value() / 100.0
         self._ml_confidence_order = bool(order_box.isChecked())
-        ml.size_bias = float(self.SIZE_STEPS[size_slider.value()])
+        ml.size_bias = float(size_spin.value()) * _BIAS_PER_PCT
         self.mask_min_area = min_spin.value()
         self.mask_max_area = max_spin.value()
         self.mask_step_size = step_spin.value()
         if mq_steps and not review_all_masks.isChecked():
-            row = mq_steps[mq_slider.value()]
-            self.mq_auto_frac = float(row.get('frac', 0.2))
-            gate = float(row.get('threshold'))
+            gate = mq_spin.value() / 100.0
+            near = [r for r in mq_steps
+                    if abs(float(r.get('threshold')) - gate) < 0.005]
+            # Only a calibrated stop has a measured share behind it, so a
+            # custom threshold leaves the remembered share alone.
+            if near:
+                self.mq_auto_frac = float(near[0].get('frac', 0.2))
         else:
             gate = float('inf')
         return dict(

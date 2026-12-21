@@ -359,12 +359,14 @@ class Setup(QWidget):
         pass
 
 
-def open_setup(need_find=True, press=None):
+def open_setup(need_find=True, press=None, tweak=None):
     st = Setup()
     cap = {}
     real = QDialog.exec_
 
     def grab(self):
+        if tweak is not None:
+            tweak(self)
         cap['groups'] = [g.title() for g in self.findChildren(QGroupBox)]
         cap['sliders'] = [s.accessibleName()
                           for s in self.findChildren(QSlider)]
@@ -382,9 +384,11 @@ def open_setup(need_find=True, press=None):
         return QDialog.Rejected
 
     QDialog.exec_ = grab
+    ml = FakeModel()
+    cap['ml'] = ml
     try:
         return st._auto_pipeline_setup_dialog(
-            FakeModel(), FakeModel(), 7, 0 if need_find else 40,
+            ml, FakeModel(), 7, 0 if need_find else 40,
             need_find), cap, st
     finally:
         QDialog.exec_ = real
@@ -398,7 +402,16 @@ for want in ('mark', 'Outlining', 'Mask sizes', 'Sizing', 'finishes'):
 check("five groups when it has to find the cells",
       len(cap.get('groups') or []) == 5, groups)
 check("the three mask sizes are on it",
-      len(cap.get('spins') or []) == 3, str(cap.get('spins')))
+      all(n in (cap.get('spins') or [])
+          for n in ('Smallest mask', 'Largest mask', 'Step')),
+      str(cap.get('spins')))
+# A slider alone makes you guess where to put it, so each one is paired
+# with a box showing the number and taking a typed one.
+check("every slider has a number box beside it",
+      all(n in (cap.get('spins') or []) for n in (cap.get('sliders') or [])),
+      "sliders %s / spins %s" % (cap.get('sliders'), cap.get('spins')))
+check("and there are four sliders to pair",
+      len(cap.get('sliders') or []) == 4, str(cap.get('sliders')))
 check("the other mask settings are one click away",
       any('Other mask settings' in b for b in cap.get('buttons') or []),
       str(cap.get('buttons')))
@@ -449,6 +462,50 @@ check("the outline gate is a confidence, not a rank",
       0.5 <= got3['thr'] <= 0.99, str(got3['thr']))
 check("the sizing gate came from the model's own calibration",
       got3['gate'] in (0.9, 0.75), str(got3['gate']))
+
+print("\n10a. a typed value is the answer, not the nearest stop")
+
+
+def type_in(name, value):
+    def go(dlg):
+        for sp in dlg.findChildren(QSpinBox):
+            if sp.accessibleName() == name:
+                sp.setValue(value)
+    return go
+
+
+# 0.63 sits between the 0.60 and 0.65 stops, 0.82 between 0.80 and 0.85 --
+# so a value that survives cannot have come from a slider position.
+got4, _c4, _s4 = open_setup(press='Start',
+                            tweak=type_in('How much to mark', 63))
+check("a marking threshold between two stops survives",
+      abs(got4['cut'] - 0.63) < 1e-9, str(got4['cut']))
+got5, _c5, _s5 = open_setup(press='Start',
+                            tweak=type_in('Accept without review above', 73))
+check("an outline threshold typed in survives",
+      abs(got5['thr'] - 0.73) < 1e-9, str(got5['thr']))
+got6, _c6, _s6 = open_setup(press='Start',
+                            tweak=type_in('Approve without review', 82))
+check("a sizing threshold between two stops survives",
+      abs(got6['gate'] - 0.82) < 1e-9, str(got6['gate']))
+# The size box is in percent of area; the model wants the probability-cut
+# fraction, and 7% of area is the 0.05 step the slider's stops are made of.
+_c7 = open_setup(press='Start', tweak=type_in('Soma size', 7))[1]
+check("a typed soma size reaches the model in its own units",
+      abs(_c7['ml'].size_bias - 0.05) < 1e-6, str(_c7['ml'].size_bias))
+_c7b = open_setup(press='Start', tweak=type_in('Soma size', -14))[1]
+check("and so does a negative one",
+      abs(_c7b['ml'].size_bias + 0.10) < 1e-6, str(_c7b['ml'].size_bias))
+check("the mask sizes can be typed too",
+      open_setup(press='Start',
+                 tweak=type_in('Smallest mask', 75))[2].mask_min_area == 75,
+      '')
+# A custom threshold has no measured share behind it, so the remembered
+# share must not be rewritten with one.
+_s8 = open_setup(press='Start',
+                 tweak=type_in('Approve without review', 82))[2]
+check("a custom sizing threshold claims no measured share",
+      _s8.mq_auto_frac == 0.2, str(_s8.mq_auto_frac))
 
 print("\n10b. the metadata is asked with the settings, not hours later")
 pm = Pipeline(somas_already=2, masks=[mask(200, True)])
