@@ -468,6 +468,7 @@ if (sum(!is.na(manual_d$.r)) > 0 && sum(!is.na(auto_d$.r)) > 0) {
   }
   if (length(pair_rows) > 0) {
     pr <- dplyr::bind_rows(pair_rows)
+    PAIRS <- pr          # kept for the like-for-like section below
     say("cells matched within %.1f um: %d", match_um, nrow(pr))
     keep_result("04_cells_matched_per_image",
                 pr %>% dplyr::count(image_name, name = "matched") %>%
@@ -510,6 +511,35 @@ if (sum(!is.na(manual_d$.r)) > 0 && sum(!is.na(auto_d$.r)) > 0) {
 # =====================================================================
 
 rule("C  METRIC BY TREATMENT")
+
+# --- the same cells on both sides -----------------------------------
+# The automatic run finds 2.6x the cells in Vehicle but only 2.1x in
+# NL-1, so its extra cells are not shared out evenly between the groups.
+# If those extras are smaller than the ones that were picked by hand,
+# every size-related effect swings in one direction -- which is exactly
+# what the forest plot shows, with the whole skeleton family flipping
+# sign together.
+#
+# Restricting BOTH methods to the cells they both found separates the two
+# explanations. If the effects then agree, the measurements were never
+# the problem and the disagreement is about WHICH CELLS are in the set.
+cells_matched <- NULL
+if (exists("PAIRS") && !is.null(PAIRS) && nrow(PAIRS) > 0) {
+  mk <- manual_d[PAIRS$m_row, , drop = FALSE]
+  ak <- auto_d[PAIRS$a_row, , drop = FALSE]
+  cells_matched <- dplyr::bind_rows(
+    std(mk, matched$manual, metrics), std(ak, matched$auto, metrics)) %>%
+    dplyr::mutate(method = factor(method,
+                                  levels = c("Manual", "Automatic")),
+                  group = factor(group,
+                                 levels = c("Sham", "Vehicle", "NL-1")))
+  for (m in metrics) {
+    if (!is.numeric(cells_matched[[m]])) {
+      cells_matched[[m]] <- suppressWarnings(as.numeric(cells_matched[[m]]))
+    }
+  }
+  say("like-for-like set: %d cells per method", nrow(PAIRS))
+}
 
 treat_tbl <- dplyr::bind_rows(lapply(metrics, function(m) {
   dplyr::bind_rows(lapply(c("Manual", "Automatic"), function(meth) {
@@ -655,6 +685,86 @@ keep_result("06d_conclusion_changes",
                             p_interaction, p_interaction_rm) %>%
               dplyr::mutate(dplyr::across(where(is.numeric), ~round(.x, 4))),
             "Every metric whose NL-1 vs Vehicle conclusion is not the same under both methods.")
+
+# --- what the effect looks like on the shared cells -------------------
+if (!is.null(cells_matched)) {
+  animal_mt <- cells_matched %>%
+    dplyr::group_by(method, animal_id, group) %>%
+    dplyr::summarise(dplyr::across(dplyr::all_of(metrics),
+                                   ~mean(.x, na.rm = TRUE)),
+                     .groups = "drop")
+  like <- dplyr::bind_rows(lapply(metrics, function(m) {
+    row <- list(metric = m)
+    for (meth in c("Manual", "Automatic")) {
+      d <- animal_mt %>% dplyr::filter(method == meth) %>%
+        dplyr::select(group, value = dplyr::all_of(m))
+      ve <- d$value[d$group == "Vehicle"]; nl <- d$value[d$group == "NL-1"]
+      row[[paste0("g_matched_", tolower(substr(meth, 1, 3)))]] <-
+        hedges_g(nl, ve)
+    }
+    full <- treat_tbl %>% dplyr::filter(metric == m)
+    row$g_all_man <- full$g_nl1_veh[full$method == "Manual"][1]
+    row$g_all_aut <- full$g_nl1_veh[full$method == "Automatic"][1]
+    as.data.frame(row, stringsAsFactors = FALSE)
+  })) %>%
+    dplyr::mutate(
+      flip_all = !is.na(g_all_man) & !is.na(g_all_aut) &
+        g_all_man * g_all_aut < 0,
+      flip_matched = !is.na(g_matched_man) & !is.na(g_matched_aut) &
+        g_matched_man * g_matched_aut < 0)
+
+  keep_result("18_like_for_like_effects",
+              like %>% dplyr::mutate(dplyr::across(where(is.numeric),
+                                                   ~round(.x, 3))),
+              paste("Hedges' g on ALL the cells each method found, and on",
+                    "only the cells both found. If the flips disappear on",
+                    "the shared cells, the disagreement is about which",
+                    "cells are included, not how they are measured."))
+
+  ok <- like %>% dplyr::filter(!is.na(g_matched_man), !is.na(g_matched_aut),
+                               !is.na(g_all_man), !is.na(g_all_aut))
+  keep_result("19_like_for_like_summary",
+              data.frame(
+                comparison = c("all cells each method found",
+                               "only the cells both found"),
+                metrics = nrow(ok),
+                pearson_r = c(round(cor(ok$g_all_man, ok$g_all_aut), 3),
+                              round(cor(ok$g_matched_man,
+                                        ok$g_matched_aut), 3)),
+                median_abs_diff = c(
+                  round(median(abs(ok$g_all_aut - ok$g_all_man)), 3),
+                  round(median(abs(ok$g_matched_aut -
+                                     ok$g_matched_man)), 3)),
+                sign_flips = c(sum(ok$flip_all), sum(ok$flip_matched))),
+              paste("The second row is the test. Agreement that improves",
+                    "when the cell sets are made the same says the",
+                    "measurements agree and the SELECTION does not."))
+
+  lf <- like %>%
+    dplyr::select(metric, g_matched_man, g_matched_aut) %>%
+    tidyr::pivot_longer(-metric, names_to = "method", values_to = "g") %>%
+    dplyr::mutate(method = ifelse(grepl("man$", method), "Manual",
+                                  "Automatic"),
+                  method = factor(method,
+                                  levels = c("Manual", "Automatic"))) %>%
+    dplyr::filter(!is.na(g))
+  if (nrow(lf) > 0) {
+    lf$metric <- factor(lf$metric,
+                        levels = like %>% dplyr::arrange(g_matched_man) %>%
+                          dplyr::pull(metric))
+    keep_fig(ggplot(lf, aes(g, metric, colour = method)) +
+               geom_vline(xintercept = 0, linetype = "dashed",
+                          colour = "grey50") +
+               geom_point(size = 1.8, alpha = 0.85) +
+               scale_colour_manual(values = method_colors, name = NULL) +
+               labs(x = "Hedges' g, NL-1 vs Vehicle, SHARED CELLS ONLY",
+                    y = NULL) +
+               theme_classic(base_size = 9) +
+               theme(axis.text.y = element_text(size = 5),
+                     legend.position = "top"),
+             name = "effect size on the cells both methods found")
+  }
+}
 
 # One page per metric: animal means by treatment, the two methods side by
 # side, the omnibus result over each panel and a bracket where NL-1
@@ -1566,6 +1676,28 @@ if (nrow(.worst) > 0) {
   }
 }
 say("")
+if (exists("like") && is.data.frame(like)) {
+  .ok <- like[!is.na(like$g_matched_man) & !is.na(like$g_matched_aut) &
+                !is.na(like$g_all_man) & !is.na(like$g_all_aut), ]
+  if (nrow(.ok) > 2) {
+    say("  WHICH CELLS, OR HOW THEY ARE MEASURED?")
+    say("    on all the cells each method found: r %.2f, %d sign flips",
+        cor(.ok$g_all_man, .ok$g_all_aut), sum(.ok$flip_all))
+    say("    on only the cells both found:       r %.2f, %d sign flips",
+        cor(.ok$g_matched_man, .ok$g_matched_aut), sum(.ok$flip_matched))
+    if (cor(.ok$g_matched_man, .ok$g_matched_aut) >
+        cor(.ok$g_all_man, .ok$g_all_aut) + 0.1) {
+      say("    The effects agree once the cell sets are the same, so the")
+      say("    measurements were not the problem -- the SELECTION is. The")
+      say("    automatic run adds cells, unevenly between the groups, and")
+      say("    that is what moves the effect.")
+    } else {
+      say("    Matching the cell sets does not reconcile them, so the")
+      say("    difference is in the measurement itself, not the selection.")
+    }
+    say("")
+  }
+}
 say("  method vs method INSIDE each treatment (the panel brackets):")
 for (.g in unique(simple_tbl$group)) {
   .sub <- simple_tbl[simple_tbl$group == .g, ]
