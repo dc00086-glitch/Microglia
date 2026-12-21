@@ -530,12 +530,14 @@ if (sum(!is.na(manual_d$.r)) > 0 && sum(!is.na(auto_d$.r)) > 0) {
 rule("C  METRIC BY TREATMENT")
 
 # --- the same cells on both sides -----------------------------------
-# The automatic run finds 2.6x the cells in Vehicle but only 2.1x in
-# NL-1, so its extra cells are not shared out evenly between the groups.
-# If those extras are smaller than the ones that were picked by hand,
-# every size-related effect swings in one direction -- which is exactly
-# what the forest plot shows, with the whole skeleton family flipping
-# sign together.
+# The two methods can find much the same NUMBER of cells and still not
+# find the same cells: here the totals are close, yet only about half of
+# either set has a counterpart in the other. The per-animal ratio swings
+# from 0.26 to 2.00, so the automatic run is both missing cells and
+# adding its own, and not evenly between the groups. If what it adds is
+# smaller than what was picked by hand, every size-related effect swings
+# in one direction -- which is what the forest plot shows, with the whole
+# skeleton family flipping sign together.
 #
 # Restricting BOTH methods to the cells they both found separates the two
 # explanations. If the effects then agree, the measurements were never
@@ -556,6 +558,61 @@ if (exists("PAIRS") && !is.null(PAIRS) && nrow(PAIRS) > 0) {
     }
   }
   say("like-for-like set: %d cells per method", nrow(PAIRS))
+}
+
+# --- what the cells each method found ALONE look like -----------------
+# Knowing the disagreement is about selection does not say WHICH way. Two
+# very different faults look the same in the totals: the automatic run
+# adding objects that are not whole microglia, and the automatic run
+# missing cells the eye picked. Both are happening here -- the per-animal
+# counts swing above and below 1.0 -- so compare, within each method and
+# group, the cells BOTH methods found against the ones that method found
+# on its own. If a method's own cells are much smaller and less branched
+# than the shared ones, that is what is moving its group mean.
+unmatched_tbl <- NULL
+if (exists("PAIRS") && !is.null(PAIRS) && nrow(PAIRS) > 0) {
+  key_metrics <- intersect(
+    c("mask_area_um2", "soma_area", "num_branches", "num_junctions",
+      "total_skeleton_length_um", "longest_shortest_path_um",
+      "hull_area_um2", "enclosing_radius", "mask_circularity"), metrics)
+  mside <- std(manual_d, matched$manual, metrics)
+  aside <- std(auto_d,   matched$auto,   metrics)
+  mside$.shared <- manual_d$.id %in% PAIRS$m_row
+  aside$.shared <- auto_d$.id   %in% PAIRS$a_row
+  both_sides <- dplyr::bind_rows(mside, aside)
+
+  unmatched_tbl <- dplyr::bind_rows(lapply(key_metrics, function(m) {
+    dplyr::bind_rows(lapply(c("Manual", "Automatic"), function(meth) {
+      dplyr::bind_rows(lapply(c("Vehicle", "NL-1"), function(g) {
+        d <- both_sides[both_sides$method == meth &
+                          as.character(both_sides$group) == g, , drop = FALSE]
+        v <- suppressWarnings(as.numeric(d[[m]]))
+        sh <- v[d$.shared & is.finite(v)]
+        al <- v[!d$.shared & is.finite(v)]
+        if (length(sh) < 3 || length(al) < 3) return(NULL)
+        data.frame(
+          metric = m, method = meth, group = g,
+          n_shared = length(sh), n_alone = length(al),
+          mean_shared = round(mean(sh), 3), mean_alone = round(mean(al), 3),
+          alone_over_shared = round(mean(al) / mean(sh), 3),
+          p = round(tryCatch(stats::t.test(sh, al)$p.value,
+                             error = function(e) NA_real_), 4),
+          stringsAsFactors = FALSE)
+      }))
+    }))
+  }))
+
+  if (!is.null(unmatched_tbl) && nrow(unmatched_tbl) > 0) {
+    unmatched_tbl <- unmatched_tbl %>%
+      dplyr::mutate(star = stars_of(p)) %>%
+      dplyr::arrange(metric, group, method)
+    keep_result("04b_cells_found_by_one_method_only", unmatched_tbl,
+                paste("Within each method and group: the cells BOTH methods",
+                      "found, against the ones that method found alone.",
+                      "alone_over_shared well under 1 means that method's",
+                      "own cells are smaller than the agreed ones -- the",
+                      "direction that drags a group mean down."))
+  }
 }
 
 treat_tbl <- dplyr::bind_rows(lapply(metrics, function(m) {
@@ -1708,6 +1765,23 @@ if (exists("like") && is.data.frame(like)) {
       say("    measurements were not the problem -- the SELECTION is. The")
       say("    automatic run adds cells, unevenly between the groups, and")
       say("    that is what moves the effect.")
+      # Which way, though. Saying "selection" leaves two opposite faults
+      # on the table: picking things that are not cells, and missing cells
+      # that are. mask_area on the cells each method found ALONE tells them
+      # apart, so print it here rather than leaving it in a table.
+      if (exists("unmatched_tbl") && !is.null(unmatched_tbl)) {
+        .u <- unmatched_tbl[unmatched_tbl$metric == "mask_area_um2", ]
+        if (nrow(.u) > 0) {
+          say("")
+          say("    Size of the cells each method found ALONE, against the")
+          say("    ones both agreed on (1.00 = no different):")
+          for (i in seq_len(nrow(.u))) {
+            say("      %-9s %-7s %3d alone  %.2fx the shared cells %s",
+                .u$group[i], .u$method[i], .u$n_alone[i],
+                .u$alone_over_shared[i], .u$star[i])
+          }
+        }
+      }
     } else {
       say("    Matching the cell sets does not reconcile them, so the")
       say("    difference is in the measurement itself, not the selection.")
