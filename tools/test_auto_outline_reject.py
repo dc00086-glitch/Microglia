@@ -278,6 +278,23 @@ check("it says how long is left", 'left' in note.text() or
 win.finish('One', '5 marked')
 check("a finished step is full", bar.value() == bar.maximum())
 check("and carries its summary", '5 marked' in note.text(), note.text())
+# A bar whose unit IS the percentage should say so: "45 / 100" reads as a
+# count of something and invites "45 of what".
+win.begin('Two', 100, percent=True)
+check("a percentage bar shows the percent sign",
+      win._rows['Two'][1].format() == "%p%", win._rows['Two'][1].format())
+win.begin('Two', 7)
+check("a counting bar still counts",
+      win._rows['Two'][1].format() == "%v / %m", win._rows['Two'][1].format())
+win.notice("something to do later", waiting=True)
+check("the notice is shown", "something to do later" in win._notice.text())
+check("and marked when it waits on a person",
+      "\u26a0" in win._notice.text(), win._notice.text())
+win.notice("nothing to do")
+check("a plain notice carries no mark",
+      "\u26a0" not in win._notice.text(), win._notice.text())
+win.notice("")
+check("an empty notice clears it", win._notice.text() == "")
 win.skip('Two', 'not needed')
 check("a skipped step says so", 'not needed' in win._rows['Two'][1].format())
 win._on_stop()

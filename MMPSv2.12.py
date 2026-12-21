@@ -2767,6 +2767,12 @@ class PipelineProgress(QDialog):
         line = QFrame()
         line.setFrameShape(QFrame.HLine)
         outer.addWidget(line)
+        # Says now what will be waiting at the end. A run left going
+        # overnight that turns out to need an hour of review is worth
+        # knowing about before it starts, not when it stops.
+        self._notice = QLabel("")
+        self._notice.setWordWrap(True)
+        outer.addWidget(self._notice)
         self._total_note = QLabel("0:00 elapsed")
         outer.addWidget(self._total_note)
 
@@ -2777,6 +2783,16 @@ class PipelineProgress(QDialog):
         outer.addWidget(buttons)
         self.setMinimumWidth(560)
 
+    def notice(self, text, waiting=False):
+        """What will still need a person when the run finishes."""
+        if not text:
+            self._notice.setText("")
+            return
+        self._notice.setText(("\u26a0 " if waiting else "") + text)
+        self._notice.setStyleSheet(
+            "color: #E07B54; font-weight: bold;" if waiting else "color: gray;")
+        self._tick()
+
     def _on_stop(self):
         self._canceled = True
         self._stop.setEnabled(False)
@@ -2785,8 +2801,13 @@ class PipelineProgress(QDialog):
     def was_canceled(self):
         return self._canceled
 
-    def begin(self, key, total):
-        """Start a step, with how many units it has to get through."""
+    def begin(self, key, total, percent=False):
+        """Start a step, with how many units it has to get through.
+
+        `percent` when the unit IS the percentage, so the bar reads 45%
+        rather than 45 / 100 -- which looks like a count of something and
+        invites the question "45 of what".
+        """
         if key not in self._rows:
             return
         self._started[key] = time.time()
@@ -2794,7 +2815,7 @@ class PipelineProgress(QDialog):
         name.setStyleSheet("font-weight: bold;")
         bar.setRange(0, max(int(total), 1))
         bar.setValue(0)
-        bar.setFormat("%v / %m")
+        bar.setFormat("%p%" if percent else "%v / %m")
         note.setText("starting…")
         self._tick()
 
@@ -22250,6 +22271,25 @@ if __name__ == '__main__':
             ['Finding cells', 'Outlining', 'Growing masks', 'Sizing cells',
              'Calculating results'], self)
         self._pipeline_window = win
+
+        # Said before the first stage, from the answers alone: a run left
+        # going overnight that turns out to need an hour of review at the
+        # end is worth knowing about now.
+        _coming = []
+        if thr is None:
+            _coming.append("every outline")
+        if gate == float('inf'):
+            _coming.append("every mask")
+        if not reject_leftovers and thr is not None and gate != float('inf'):
+            _coming.append("anything the models are unsure of")
+        if _coming:
+            win.notice("When this finishes you will need to review %s."
+                       % " and ".join(_coming), waiting=True)
+        elif want_calc:
+            win.notice("Nothing will need reviewing: the run ends with the "
+                       "results written.")
+        else:
+            win.notice("Nothing will need reviewing.")
         win.show()
         QApplication.processEvents()
         tally = dict(images=len(selected), marked=0, dropped_small=0,
@@ -22369,6 +22409,16 @@ if __name__ == '__main__':
         win.finish('Sizing cells',
                    "%d approved, %d for review"
                    % (stats['auto'], stats['review']))
+        _held = ((len(needs_review) if not reject_leftovers else 0)
+                 + (stats['review'] if not reject_leftovers else 0))
+        if reject_leftovers:
+            win.notice("Nothing is waiting: anything under a tolerance was "
+                       "rejected.")
+        elif _held:
+            win.notice("%d cell%s waiting for review when this finishes."
+                       % (_held, "" if _held == 1 else "s"), waiting=True)
+        else:
+            win.notice("Nothing ended up needing review.")
         path = self._write_mq_decisions(gate, apply_decisions)
         self.log("  sized %d cells, %d approved automatically, %d for review"
                  % (stats['scored'], stats['auto'], stats['review']))
@@ -22445,7 +22495,7 @@ if __name__ == '__main__':
             # in the report, and an OK button here would be the one click
             # the run was supposed to avoid.
             self.log("  calculating the results\u2026")
-            win.begin('Calculating results', 100)
+            win.begin('Calculating results', 100, percent=True)
             self.batch_calculate_morphology()
             # The calculation runs on its own thread; the row is driven from
             # _on_morph_progress and the report is offered when it ends.

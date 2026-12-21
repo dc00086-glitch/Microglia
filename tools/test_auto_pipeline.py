@@ -521,6 +521,19 @@ _s8 = open_setup(press='Start',
 check("a custom sizing threshold claims no measured share",
       _s8.mq_auto_frac == 0.2, str(_s8.mq_auto_frac))
 
+print("\n10d. the run says up front what review it will need")
+_src_run = src0.split("def run_auto_pipeline(self):")[1][:4000]
+check("it says so before the first stage",
+      "When this finishes you will need to review" in _src_run, '')
+check("and says so when nothing will be waiting",
+      "Nothing will need reviewing" in _src_run, '')
+check("rejecting the leftovers says nothing is waiting",
+      "Nothing is waiting: anything under a tolerance was" in src0, '')
+check("holding them names the count",
+      "waiting for review when this finishes" in src0, '')
+check("the calculation bar is a percentage",
+      "win.begin('Calculating results', 100, percent=True)" in src0, '')
+
 print("\n10b. the metadata is asked with the settings, not hours later")
 pm = Pipeline(somas_already=2, masks=[mask(200, True)])
 drive(pm, finish=(True, True))
