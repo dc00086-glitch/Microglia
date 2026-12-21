@@ -661,6 +661,58 @@ keep_result("06d_conclusion_changes",
 # differs from Vehicle.
 # Printed under each panel: whether the treatment effect differs between
 # the methods, which is the thing the two panels are there to compare.
+# Manual against Automatic WITHIN each treatment -- the brackets drawn on
+# every panel. This is a simple effect, not the interaction: it asks
+# whether the two methods give different numbers for the Vehicle animals,
+# and separately for the NL-1 animals. A metric can fail both of these
+# and still show no interaction, which is exactly the skeleton case.
+simple_tbl <- dplyr::bind_rows(lapply(metrics, function(m) {
+  d <- animal %>% dplyr::select(method, group, animal_id,
+                                value = dplyr::all_of(m)) %>%
+    dplyr::filter(!is.na(value))
+  if (nrow(d) < 4) return(NULL)
+  dplyr::bind_rows(lapply(levels(droplevels(factor(d$group))), function(g) {
+    dg <- d[d$group == g, ]
+    st <- aov1(dg %>% dplyr::select(method, value), by = "method")
+    mm <- mean(dg$value[dg$method == "Manual"], na.rm = TRUE)
+    ma <- mean(dg$value[dg$method == "Automatic"], na.rm = TRUE)
+    pr <- NA_real_
+    w <- tidyr::pivot_wider(dg[, c("animal_id", "method", "value")],
+                            names_from = method, values_from = value)
+    if (all(c("Manual", "Automatic") %in% names(w))) {
+      ok <- is.finite(w$Manual) & is.finite(w$Automatic)
+      if (sum(ok) >= 3) {
+        pr <- tryCatch(stats::t.test(w$Manual[ok], w$Automatic[ok],
+                                     paired = TRUE)$p.value,
+                       error = function(e) NA_real_)
+      }
+    }
+    data.frame(metric = m, group = g, mean_manual = mm, mean_auto = ma,
+               fold_change = ifelse(abs(mm) > .Machine$double.eps,
+                                    ma / mm, NA_real_),
+               F = st["F"], p = st["p"], p_paired = pr,
+               stringsAsFactors = FALSE)
+  }))
+})) %>% dplyr::mutate(star = stars_of(p), star_paired = stars_of(p_paired))
+
+keep_result("06f_method_within_treatment",
+            simple_tbl %>% dplyr::arrange(p) %>%
+              dplyr::mutate(dplyr::across(where(is.numeric), ~round(.x, 4))),
+            paste("Manual against Automatic inside each treatment group --",
+                  "the brackets on every metric panel. p is the one-way",
+                  "ANOVA those asterisks come from; p_paired is the same",
+                  "comparison blocked on the animal, which is the correct",
+                  "test since the same animals appear under both methods."))
+
+keep_result("06g_method_within_treatment_summary",
+            simple_tbl %>% dplyr::group_by(group) %>%
+              dplyr::summarise(
+                metrics = dplyr::n(),
+                differ_p_lt_0.05 = sum(p < 0.05, na.rm = TRUE),
+                differ_paired = sum(p_paired < 0.05, na.rm = TRUE),
+                .groups = "drop"),
+            "How many metrics the two methods disagree on, within each treatment.")
+
 cap_text <- function(m) {
   r <- two_way[two_way$metric == m, ]
   if (nrow(r) == 0) return("")
@@ -678,46 +730,104 @@ cap_text <- function(m) {
 }
 
 metric_panel <- function(m) {
-  d <- animal %>% dplyr::select(method, group, animal_id, value = dplyr::all_of(m)) %>%
+  d <- animal %>% dplyr::select(method, group, animal_id,
+                                value = dplyr::all_of(m)) %>%
     dplyr::filter(!is.na(value))
   if (nrow(d) < 4) return(NULL)
-  tt <- treat_tbl %>% dplyr::filter(metric == m)
+  d$group <- droplevels(factor(d$group))
+  d$method <- factor(d$method, levels = c("Manual", "Automatic"))
+  if (dplyr::n_distinct(d$group) < 2) return(NULL)
+
   rng <- diff(range(d$value, na.rm = TRUE))
   if (!is.finite(rng) || rng == 0) rng <- max(abs(d$value), 1) * 0.1
-  tops <- d %>% dplyr::group_by(method) %>%
-    dplyr::summarise(top = max(value, na.rm = TRUE), .groups = "drop")
-  lab <- tt %>% dplyr::left_join(tops, by = "method") %>%
-    dplyr::mutate(y = top + rng * 0.18, txt = ifelse(star == "", "ns", star))
-  br <- tt %>% dplyr::filter(star_nl1_veh != "") %>%
-    dplyr::left_join(tops, by = "method") %>%
-    dplyr::mutate(ybar = top + rng * 0.05, ytick = ybar - rng * 0.02,
-           ytxt = ybar + rng * 0.01)
-  brdf <- if (nrow(br) == 0) NULL else
-    dplyr::bind_rows(lapply(seq_len(nrow(br)), function(i)
-      data.frame(method = br$method[i], x = c(2, 2, 3, 3),
-                 y = c(br$ytick[i], br$ybar[i], br$ybar[i], br$ytick[i]),
-                 grp = i)))
-  p <- ggplot(d, aes(group, value, fill = group)) +
-    geom_boxplot(alpha = 0.55, width = 0.62, outlier.shape = NA) +
-    geom_point(size = 1.5, alpha = 0.75,
-               position = position_jitter(width = 0.09, height = 0)) +
-    facet_wrap(~method) +
-    scale_fill_manual(values = group_colors, guide = "none") +
-    scale_y_continuous(expand = expansion(mult = c(0.06, 0.26))) +
+  dodge <- 0.75
+  off <- dodge / 4            # where each box sits either side of its tick
+  lv <- levels(d$group)
+  xof <- stats::setNames(seq_along(lv), lv)
+
+  # --- method against method, inside each treatment -------------------
+  # The comparison the two boxes in a pair are there to invite. It was
+  # impossible to draw while the methods were in separate facets, so the
+  # facets are gone and all four boxes share one panel.
+  meth <- dplyr::bind_rows(lapply(lv, function(g) {
+    dg <- d[d$group == g, ]
+    st <- aov1(dg %>% dplyr::select(method, value), by = "method")
+    pr <- NA_real_
+    w <- tidyr::pivot_wider(dg[, c("animal_id", "method", "value")],
+                            names_from = method, values_from = value)
+    if (all(c("Manual", "Automatic") %in% names(w))) {
+      ok <- is.finite(w$Manual) & is.finite(w$Automatic)
+      if (sum(ok) >= 3) {
+        pr <- tryCatch(stats::t.test(w$Manual[ok], w$Automatic[ok],
+                                     paired = TRUE)$p.value,
+                       error = function(e) NA_real_)
+      }
+    }
+    data.frame(group = g, p = st["p"], p_paired = pr,
+               top = max(dg$value, na.rm = TRUE), stringsAsFactors = FALSE)
+  })) %>% dplyr::mutate(star = stars_of(p))
+
+  mb <- meth[meth$star != "", , drop = FALSE]
+  mb_path <- NULL
+  if (nrow(mb) > 0) {
+    mb$xc <- xof[mb$group]
+    mb$ybar <- mb$top + rng * 0.06
+    mb$ytick <- mb$ybar - rng * 0.025
+    mb$ytxt <- mb$ybar + rng * 0.01
+    mb_path <- dplyr::bind_rows(lapply(seq_len(nrow(mb)), function(i)
+      data.frame(x = c(mb$xc[i] - off, mb$xc[i] - off,
+                       mb$xc[i] + off, mb$xc[i] + off),
+                 y = c(mb$ytick[i], mb$ybar[i], mb$ybar[i], mb$ytick[i]),
+                 grp = paste0("m", i))))
+  }
+
+  # --- treatment against treatment, inside each method ----------------
+  tb <- treat_tbl %>% dplyr::filter(metric == m, star_nl1_veh != "")
+  tb_path <- NULL
+  if (nrow(tb) > 0 && all(c("Vehicle", "NL-1") %in% lv)) {
+    base_y <- max(d$value, na.rm = TRUE) + rng * 0.16
+    tb$k <- seq_len(nrow(tb))
+    tb$sgn <- ifelse(tb$method == "Manual", -off, off)
+    tb$ybar <- base_y + (tb$k - 1) * rng * 0.1
+    tb$ytick <- tb$ybar - rng * 0.025
+    tb$ytxt <- tb$ybar + rng * 0.01
+    tb$x1 <- xof[["Vehicle"]] + tb$sgn
+    tb$x2 <- xof[["NL-1"]] + tb$sgn
+    tb_path <- dplyr::bind_rows(lapply(seq_len(nrow(tb)), function(i)
+      data.frame(x = c(tb$x1[i], tb$x1[i], tb$x2[i], tb$x2[i]),
+                 y = c(tb$ytick[i], tb$ybar[i], tb$ybar[i], tb$ytick[i]),
+                 grp = paste0("t", i))))
+    tb$xmid <- (tb$x1 + tb$x2) / 2
+  }
+
+  p <- ggplot(d, aes(x = group, y = value, fill = method)) +
+    geom_boxplot(position = position_dodge(width = dodge), width = 0.6,
+                 alpha = 0.55, outlier.shape = NA) +
+    geom_point(position = position_jitterdodge(jitter.width = 0.12,
+                                               dodge.width = dodge),
+               size = 1.5, alpha = 0.8, colour = "grey20") +
+    scale_fill_manual(values = method_colors, name = NULL) +
+    scale_y_continuous(expand = expansion(mult = c(0.06, 0.3))) +
     labs(x = NULL, y = m, caption = cap_text(m)) +
     theme_classic(base_size = 12) +
-    theme(strip.background = element_rect(fill = "grey90"),
-          strip.text = element_text(face = "bold"),
+    theme(legend.position = "top",
           plot.caption = element_text(hjust = 0, size = 8, colour = "grey30"))
-  if (!is.null(brdf)) {
-    p <- p + geom_path(data = brdf, inherit.aes = FALSE, linewidth = 0.4,
+
+  if (!is.null(mb_path)) {
+    p <- p + geom_path(data = mb_path, inherit.aes = FALSE, linewidth = 0.4,
                        aes(x = x, y = y, group = grp)) +
-      geom_text(data = br, inherit.aes = FALSE, fontface = "bold", size = 4.5,
-                vjust = 0, aes(x = 2.5, y = ytxt, label = star_nl1_veh))
+      geom_text(data = mb, inherit.aes = FALSE, fontface = "bold",
+                size = 4.5, vjust = 0,
+                aes(x = xc, y = ytxt, label = star))
   }
-  p + geom_text(data = lab, inherit.aes = FALSE, size = 3.4, vjust = 1,
-                colour = "grey25",
-                aes(x = 2, y = y, label = sprintf("ANOVA %s", txt)))
+  if (!is.null(tb_path)) {
+    p <- p + geom_path(data = tb_path, inherit.aes = FALSE, linewidth = 0.4,
+                       colour = "grey35", aes(x = x, y = y, group = grp)) +
+      geom_text(data = tb, inherit.aes = FALSE, fontface = "bold",
+                size = 4, vjust = 0, colour = "grey25",
+                aes(x = xmid, y = ytxt, label = star_nl1_veh))
+  }
+  p
 }
 
 metric_figs <- Filter(Negate(is.null), lapply(metrics, metric_panel))
@@ -1136,6 +1246,14 @@ if (nrow(.worst) > 0) {
   for (i in seq_len(min(6, nrow(.worst)))) {
     say("    %-34s %.2fx", .worst$metric[i], .worst$fold_change[i])
   }
+}
+say("")
+say("  method vs method INSIDE each treatment (the panel brackets):")
+for (.g in unique(simple_tbl$group)) {
+  .sub <- simple_tbl[simple_tbl$group == .g, ]
+  say("    %-10s %d of %d metrics differ (p<0.05), %d blocked on animal",
+      .g, sum(.sub$p < 0.05, na.rm = TRUE), nrow(.sub),
+      sum(.sub$p_paired < 0.05, na.rm = TRUE))
 }
 say("  A metric this far apart is not the same measurement, whatever the")
 say("  treatment calls then agree about. The interaction cannot see it:")
