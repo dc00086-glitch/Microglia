@@ -110,6 +110,52 @@ aov1 <- function(d, value_col = "value", by = "group") {
   c(F = at["g", "F value"], p = at["g", "Pr(>F)"])
 }
 
+# value ~ treatment * method. The interaction is the question: does the
+# treatment effect depend on which method measured it. A treatment effect
+# that is real under one method and absent under the other shows up here
+# and nowhere else -- comparing two separate one-way ANOVAs cannot tell a
+# changed effect from two noisy estimates of the same one.
+#
+# The same animals appear under both methods, so method is a within-animal
+# factor. The plain two-way treats the two rows for one animal as
+# independent, which is the model that was asked for and is reported as
+# such; the repeated-measures interaction, which blocks on the animal, is
+# reported beside it. Where they disagree, trust the blocked one.
+aov2 <- function(d) {
+  na4 <- c(p_group = NA_real_, p_method = NA_real_,
+           p_interaction = NA_real_, p_interaction_rm = NA_real_)
+  d <- as.data.frame(d)
+  d <- d[!is.na(d$value), c("value", "group", "method", "animal_id")]
+  if (nrow(d) < 6) return(na4)
+  d$group <- droplevels(factor(d$group))
+  d$method <- droplevels(factor(d$method))
+  if (dplyr::n_distinct(d$group) < 2 || dplyr::n_distinct(d$method) < 2) {
+    return(na4)
+  }
+  if (any(table(d$group, d$method) < 2)) return(na4)
+  fit <- tryCatch(lm(value ~ group * method, data = d), error = function(e) NULL)
+  if (is.null(fit)) return(na4)
+  at <- tryCatch(anova(fit), error = function(e) NULL)
+  if (is.null(at)) return(na4)
+  g <- function(term) if (term %in% rownames(at)) at[term, "Pr(>F)"] else NA_real_
+  out <- c(p_group = g("group"), p_method = g("method"),
+           p_interaction = g("group:method"), p_interaction_rm = NA_real_)
+  rm_p <- tryCatch({
+    d$animal_id <- factor(d$animal_id)
+    fit2 <- aov(value ~ group * method + Error(animal_id), data = d)
+    sm <- summary(fit2)
+    w <- sm[["Error: Within"]]
+    if (is.null(w)) NA_real_ else {
+      tab <- w[[1]]
+      rn <- trimws(rownames(tab))
+      if ("group:method" %in% rn) tab[rn == "group:method", "Pr(>F)"][1]
+      else NA_real_
+    }
+  }, error = function(e) NA_real_, warning = function(w) NA_real_)
+  out["p_interaction_rm"] <- as.numeric(rm_p)
+  out
+}
+
 # Every table the run produces is kept here and printed together at the
 # end, rather than scattered through the log where sorting them means
 # scrolling back through three screens of working.
@@ -439,9 +485,96 @@ keep_result("06_treatment_effect_by_method",
             treat_tbl %>% dplyr::mutate(dplyr::across(where(is.numeric), ~round(.x, 4))),
             "One-way ANOVA on treatment, run separately within each method.")
 
+# --- two-way: treatment x method ---------------------------------------
+two_way <- dplyr::bind_rows(lapply(metrics, function(m) {
+  d <- animal %>% dplyr::select(animal_id, group, method,
+                                value = dplyr::all_of(m))
+  a <- aov2(d)
+  mean_of <- function(meth, grp) {
+    v <- d$value[d$method == meth & d$group == grp]
+    if (length(v) == 0) NA_real_ else mean(v, na.rm = TRUE)
+  }
+  man_d <- mean_of("Manual", "NL-1") - mean_of("Manual", "Vehicle")
+  aut_d <- mean_of("Automatic", "NL-1") - mean_of("Automatic", "Vehicle")
+  pm <- treat_tbl$p_nl1_vs_veh[treat_tbl$metric == m &
+                                 treat_tbl$method == "Manual"][1]
+  pa <- treat_tbl$p_nl1_vs_veh[treat_tbl$metric == m &
+                                 treat_tbl$method == "Automatic"][1]
+  sig_m <- !is.na(pm) && pm < 0.05
+  sig_a <- !is.na(pa) && pa < 0.05
+  data.frame(
+    metric = m,
+    p_group = a["p_group"], p_method = a["p_method"],
+    p_interaction = a["p_interaction"],
+    p_interaction_rm = a["p_interaction_rm"],
+    nl1_minus_veh_manual = man_d, nl1_minus_veh_auto = aut_d,
+    p_nl1_veh_manual = pm, p_nl1_veh_auto = pa,
+    verdict = dplyr::case_when(
+      is.na(pm) | is.na(pa) ~ "not testable",
+      sig_m & sig_a & (man_d * aut_d) < 0 ~ "DIRECTION REVERSED",
+      sig_m & !sig_a ~ "significant by hand only",
+      !sig_m & sig_a ~ "significant automatically only",
+      sig_m & sig_a ~ "agree, both significant",
+      TRUE ~ "agree, neither"),
+    stringsAsFactors = FALSE)
+})) %>%
+  dplyr::mutate(star_interaction = stars_of(p_interaction),
+                star_interaction_rm = stars_of(p_interaction_rm)) %>%
+  dplyr::arrange(p_interaction)
+
+keep_result("06b_two_way_treatment_by_method",
+            two_way %>% dplyr::mutate(dplyr::across(where(is.numeric),
+                                                    ~round(.x, 4))),
+            paste("Two-way ANOVA, value ~ treatment * method.",
+                  "p_interaction is the test that matters: a small value",
+                  "means the treatment effect is not the same under the two",
+                  "methods. p_interaction_rm blocks on the animal, which is",
+                  "the correct model since the same animals appear twice."))
+
+keep_result("06c_two_way_summary",
+            data.frame(
+              question = c("treatment effect, pooled over methods",
+                           "method shifts the value",
+                           "treatment effect DIFFERS between methods",
+                           "  (blocked on animal)",
+                           "direction of NL-1 vs Vehicle reversed"),
+              metrics_at_p_lt_0.05 = c(
+                sum(two_way$p_group < 0.05, na.rm = TRUE),
+                sum(two_way$p_method < 0.05, na.rm = TRUE),
+                sum(two_way$p_interaction < 0.05, na.rm = TRUE),
+                sum(two_way$p_interaction_rm < 0.05, na.rm = TRUE),
+                sum(two_way$verdict == "DIRECTION REVERSED")),
+              of_total = nrow(two_way)),
+            "The third row is the headline: how many metrics the method changes the answer for.")
+
+keep_result("06d_conclusion_changes",
+            two_way %>%
+              dplyr::filter(verdict %in% c("DIRECTION REVERSED",
+                                           "significant by hand only",
+                                           "significant automatically only")) %>%
+              dplyr::select(metric, verdict, p_nl1_veh_manual, p_nl1_veh_auto,
+                            nl1_minus_veh_manual, nl1_minus_veh_auto,
+                            p_interaction, p_interaction_rm) %>%
+              dplyr::mutate(dplyr::across(where(is.numeric), ~round(.x, 4))),
+            "Every metric whose NL-1 vs Vehicle conclusion is not the same under both methods.")
+
 # One page per metric: animal means by treatment, the two methods side by
 # side, the omnibus result over each panel and a bracket where NL-1
 # differs from Vehicle.
+# Printed under each panel: whether the treatment effect differs between
+# the methods, which is the thing the two panels are there to compare.
+cap_text <- function(m) {
+  r <- two_way[two_way$metric == m, ]
+  if (nrow(r) == 0) return("")
+  sprintf("treatment x method interaction p = %s%s   |   %s",
+          ifelse(is.na(r$p_interaction[1]), "NA",
+                 format(round(r$p_interaction[1], 4), nsmall = 4)),
+          ifelse(is.na(r$p_interaction_rm[1]), "",
+                 sprintf("  (blocked on animal: %s)",
+                         format(round(r$p_interaction_rm[1], 4), nsmall = 4))),
+          r$verdict[1])
+}
+
 metric_panel <- function(m) {
   d <- animal %>% dplyr::select(method, group, animal_id, value = dplyr::all_of(m)) %>%
     dplyr::filter(!is.na(value))
@@ -469,10 +602,11 @@ metric_panel <- function(m) {
     facet_wrap(~method) +
     scale_fill_manual(values = group_colors, guide = "none") +
     scale_y_continuous(expand = expansion(mult = c(0.06, 0.26))) +
-    labs(x = NULL, y = m) +
+    labs(x = NULL, y = m, caption = cap_text(m)) +
     theme_classic(base_size = 12) +
     theme(strip.background = element_rect(fill = "grey90"),
-          strip.text = element_text(face = "bold"))
+          strip.text = element_text(face = "bold"),
+          plot.caption = element_text(hjust = 0, size = 8, colour = "grey30"))
   if (!is.null(brdf)) {
     p <- p + geom_path(data = brdf, inherit.aes = FALSE, linewidth = 0.4,
                        aes(x = x, y = y, group = grp)) +
@@ -861,6 +995,26 @@ say("significant only by hand        %d",
 say("significant only automatically  %d",
     sum(agree$call == "GAINED by automatic"))
 say("effect changed sign             %d", sum(agree$sign_flip, na.rm = TRUE))
+say("")
+say("two-way, treatment x method:")
+say("  treatment effect differs between methods   %d of %d metrics",
+    sum(two_way$p_interaction < 0.05, na.rm = TRUE), nrow(two_way))
+say("  the same, blocked on animal                %d of %d metrics",
+    sum(two_way$p_interaction_rm < 0.05, na.rm = TRUE), nrow(two_way))
+say("  NL-1 vs Vehicle direction reversed         %d",
+    sum(two_way$verdict == "DIRECTION REVERSED"))
+.changed <- two_way$metric[two_way$verdict %in%
+                             c("DIRECTION REVERSED",
+                               "significant by hand only",
+                               "significant automatically only")]
+if (length(.changed) > 0) {
+  say("  metrics whose conclusion is not the same: %s",
+      paste(utils::head(.changed, 12), collapse = ", "))
+  if (length(.changed) > 12) say("  ... and %d more, in 06d",
+                                 length(.changed) - 12)
+} else {
+  say("  every testable metric reaches the same conclusion either way")
+}
 if (!is.null(paired)) {
   say("paired cells compared           %d", paired$n[1])
   say("median disagreement on those    %.1f%%",
