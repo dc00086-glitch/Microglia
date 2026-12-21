@@ -843,6 +843,24 @@ inj_animal <- NULL
 inj_cells <- NULL
 pca_note <- list()
 
+# The axis is anchored on two groups. Sham to Vehicle is the one the main
+# analysis uses, but a day-1 set that contains no Sham has no such anchor
+# and the whole section used to skip. Vehicle to NL-1 answers the same
+# question about the METHOD -- does the automatic run place a cell at the
+# same point along the axis -- so it is used when Sham is absent, and the
+# figures are labelled for whichever was used rather than both being
+# called an injury score.
+anchor_pair <- function(groups) {
+  g <- unique(as.character(groups))
+  if (all(c("Sham", "Vehicle") %in% g)) return(c("Sham", "Vehicle"))
+  if (all(c("Vehicle", "NL-1") %in% g)) return(c("Vehicle", "NL-1"))
+  NULL
+}
+ANCHORS <- anchor_pair(cells$group)
+AXIS_LABEL <- if (is.null(ANCHORS)) "Axis score" else
+  if (identical(ANCHORS, c("Sham", "Vehicle"))) "Injury score" else
+    "Vehicle-to-NL-1 axis score"
+
 injury_for <- function(meth) {
   sub <- as.data.frame(cells %>% dplyr::filter(method == meth))
   fm <- sub[, metrics, drop = FALSE]
@@ -873,7 +891,7 @@ injury_for <- function(meth) {
     Zh <- sweep(sweep(M[ih, , drop = FALSE], 2, ctr, "-"), 2, sdv, "/")
     Za <- sweep(sweep(M[ia, , drop = FALSE], 2, ctr, "-"), 2, sdv, "/")
     gh <- as.character(sub$group[ih]); idh <- sub$animal_id[ih]
-    s_rows <- which(gh == "Sham"); v_rows <- which(gh == "Vehicle")
+    s_rows <- which(gh == ANCHORS[1]); v_rows <- which(gh == ANCHORS[2])
     if (dplyr::n_distinct(idh[s_rows]) < min_anchor_n ||
         dplyr::n_distinct(idh[v_rows]) < min_anchor_n) next
     cen <- function(rows) {
@@ -894,7 +912,7 @@ injury_for <- function(meth) {
   out$PC1 <- pca$x[, 1]; out$PC2 <- pca$x[, 2]
   out <- out[!is.na(out$mis), ]
   if (nrow(out) == 0) return(NULL)
-  sham_mis <- out$mis[out$group == "Sham"]
+  sham_mis <- out$mis[out$group == ANCHORS[1]]
   if (length(sham_mis) < 5) return(NULL)
   tau <- as.numeric(quantile(sham_mis, inj_quantile, na.rm = TRUE))
   if (!is.finite(tau)) return(NULL)
@@ -905,11 +923,20 @@ injury_for <- function(meth) {
   out
 }
 
-inj_list <- Filter(Negate(is.null),
-                   lapply(c("Manual", "Automatic"), injury_for))
+inj_list <- if (is.null(ANCHORS)) list() else
+  Filter(Negate(is.null), lapply(c("Manual", "Automatic"), injury_for))
+if (!is.null(ANCHORS)) {
+  say("axis anchored %s -> %s, so the score is \"%s\"",
+      ANCHORS[1], ANCHORS[2], AXIS_LABEL)
+  if (!identical(ANCHORS, c("Sham", "Vehicle"))) {
+    say("  (no Sham animals in this set, so Vehicle stands in as the low")
+    say("   anchor; the question here is whether the two METHODS place a")
+    say("   cell at the same point, which does not need Sham)")
+  }
+}
 
 if (length(inj_list) < 2) {
-  say("The injury axis needs Sham AND Vehicle animals under both methods.")
+  say("The axis needs two anchor groups under both methods.")
   say("It could not be built for at least one of them, so it is skipped.")
   say("Groups present: manual {%s}, automatic {%s}",
       paste(sort(unique(as.character(cells$group[cells$method == "Manual"]))),
@@ -933,7 +960,8 @@ if (length(inj_list) < 2) {
               "Projection onto the Sham->Vehicle axis, holding out one animal at a time.")
 
   readouts <- c("mis_mean", "pct_injured", "res_mean")
-  labels_rd <- c("Injury score", "% injured cells", "Off-axis component")
+  labels_rd <- c(AXIS_LABEL, "% past the anchor threshold",
+                 "Off-axis component")
   inj_tests <- dplyr::bind_rows(lapply(seq_along(readouts), function(i) {
     dplyr::bind_rows(lapply(c("Manual", "Automatic"), function(meth) {
       d <- inj_animal %>% dplyr::filter(method == meth) %>%
@@ -991,7 +1019,7 @@ if (length(inj_list) < 2) {
              scale_color_manual(values = group_colors, name = NULL) +
              coord_cartesian(xlim = as.numeric(
                quantile(inj_cells$mis, c(.005, .995), na.rm = TRUE))) +
-             labs(x = "Injury score", y = "Density") +
+             labs(x = AXIS_LABEL, y = "Density") +
              theme_classic(base_size = 12) +
              theme(legend.position = "top",
                    strip.background = element_rect(fill = "grey90"),
@@ -1032,6 +1060,296 @@ if (length(inj_list) < 2) {
                   vjust = 0, aes(x = 2.5, y = ytxt, label = star_nl1_veh))
     }
     keep_fig(p, name = sprintf("injury readout: %s", labels_rd[i]))
+  }
+}
+
+# =====================================================================
+# D2  EVERYTHING ELSE THE MAIN ANALYSIS DRAWS, SPLIT BY METHOD
+# =====================================================================
+
+rule("D2  THE MAIN ANALYSIS'S OWN FIGURES, BY METHOD")
+
+# --- the heatmap, both ways and the difference -----------------------
+# Hedges' g per metric per comparison, as the main analysis draws it,
+# but faceted by method so the two can be read against each other, plus
+# a third panel of what moved.
+comp_levels <- c("Vehicle vs Sham", "NL-1 vs Sham", "NL-1 vs Vehicle")
+hm <- treat_tbl %>%
+  dplyr::select(metric, method, g_veh_sham, g_nl1_sham, g_nl1_veh, p) %>%
+  tidyr::pivot_longer(dplyr::starts_with("g_"), names_to = "comparison",
+                      values_to = "fill") %>%
+  dplyr::mutate(comparison = dplyr::recode(comparison,
+                                           g_veh_sham = "Vehicle vs Sham",
+                                           g_nl1_sham = "NL-1 vs Sham",
+                                           g_nl1_veh = "NL-1 vs Vehicle"),
+                comparison = factor(comparison, levels = comp_levels),
+                star = stars_of(p),
+                fill_clamp = pmax(pmin(fill, 1.5), -1.5)) %>%
+  dplyr::filter(!is.na(fill))
+
+if (nrow(hm) > 0) {
+  ord <- hm %>% dplyr::filter(method == "Manual",
+                              comparison == "NL-1 vs Vehicle") %>%
+    dplyr::arrange(fill) %>% dplyr::pull(metric)
+  hm$metric <- factor(hm$metric,
+                      levels = unique(c(ord, sort(unique(hm$metric)))))
+  keep_fig(ggplot(hm, aes(comparison, metric, fill = fill_clamp)) +
+             geom_tile(colour = "grey85", linewidth = 0.3) +
+             geom_text(aes(label = star), fontface = "bold", size = 3) +
+             facet_wrap(~method) +
+             scale_fill_gradient2(low = "#2166AC", mid = "grey90",
+                                  high = "#B2182B", midpoint = 0,
+                                  limits = c(-1.5, 1.5),
+                                  oob = scales::squish, name = "Hedges' g") +
+             labs(x = NULL, y = NULL) +
+             theme_classic(base_size = 10) +
+             theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7),
+                   axis.text.y = element_text(size = 5),
+                   panel.grid = element_blank()),
+           name = "heatmap: Hedges' g by method")
+
+  dh <- hm %>% dplyr::select(metric, comparison, method, fill) %>%
+    tidyr::pivot_wider(names_from = method, values_from = fill) %>%
+    dplyr::mutate(delta = Automatic - Manual,
+                  dc = pmax(pmin(delta, 1), -1)) %>%
+    dplyr::filter(!is.na(delta))
+  if (nrow(dh) > 0) {
+    keep_fig(ggplot(dh, aes(comparison, metric, fill = dc)) +
+               geom_tile(colour = "grey85", linewidth = 0.3) +
+               scale_fill_gradient2(low = "#2166AC", mid = "grey95",
+                                    high = "#B2182B", midpoint = 0,
+                                    limits = c(-1, 1), oob = scales::squish,
+                                    name = "g automatic\nminus manual") +
+               labs(x = NULL, y = NULL) +
+               theme_classic(base_size = 10) +
+               theme(axis.text.x = element_text(angle = 45, hjust = 1,
+                                                size = 7),
+                     axis.text.y = element_text(size = 5),
+                     panel.grid = element_blank()),
+             name = "heatmap: what the method moved")
+  }
+}
+
+# --- the effect sizes as a forest, the way the main analysis shows them
+fo <- treat_tbl %>% dplyr::filter(!is.na(g_nl1_veh)) %>%
+  dplyr::select(metric, method, g_nl1_veh)
+if (nrow(fo) > 0) {
+  fo$metric <- factor(fo$metric,
+                      levels = fo %>% dplyr::filter(method == "Manual") %>%
+                        dplyr::arrange(g_nl1_veh) %>% dplyr::pull(metric) %>%
+                        unique())
+  keep_fig(ggplot(fo %>% dplyr::filter(!is.na(metric)),
+                  aes(g_nl1_veh, metric, colour = method)) +
+             geom_vline(xintercept = 0, linetype = "dashed",
+                        colour = "grey50") +
+             geom_point(size = 1.8, alpha = 0.85) +
+             scale_colour_manual(values = method_colors, name = NULL) +
+             labs(x = "Hedges' g, NL-1 vs Vehicle", y = NULL) +
+             theme_classic(base_size = 9) +
+             theme(axis.text.y = element_text(size = 5),
+                   legend.position = "top"),
+           name = "effect size per metric, both methods")
+}
+
+# --- PCA: scree and loadings, per method -----------------------------
+# Fitted separately within each method, which is the only way to ask
+# whether the automatic run finds the same structure rather than whether
+# it sits somewhere else inside one shared fit.
+pca_fits <- list()
+for (meth in c("Manual", "Automatic")) {
+  sub <- as.data.frame(cells %>% dplyr::filter(method == meth))
+  fm <- sub[, metrics, drop = FALSE]
+  kp <- names(fm)[vapply(fm, function(x) {
+    sdv <- sd(x, na.rm = TRUE)
+    is.finite(sdv) && sdv > 0 && mean(is.na(x)) < 0.30
+  }, logical(1))]
+  cc <- complete.cases(sub[, kp])
+  if (sum(cc) < 30) next
+  pca_fits[[meth]] <- list(
+    pca = prcomp(scale(sub[cc, kp]), center = FALSE, scale. = FALSE),
+    meta = sub[cc, c("animal_id", "group", "method")], keep = kp)
+}
+
+if (length(pca_fits) > 0) {
+  scree <- dplyr::bind_rows(lapply(names(pca_fits), function(meth) {
+    v <- pca_fits[[meth]]$pca$sdev^2
+    v <- 100 * v / sum(v)
+    n <- min(15, length(v))
+    data.frame(method = meth, PC = seq_len(n), variance = v[seq_len(n)])
+  }))
+  keep_fig(ggplot(scree, aes(factor(PC), variance, fill = method)) +
+             geom_col(position = position_dodge(width = 0.8), width = 0.7,
+                      alpha = 0.85) +
+             scale_fill_manual(values = method_colors, name = NULL) +
+             labs(x = "Principal component", y = "Variance explained (%)") +
+             theme_classic(base_size = 11) +
+             theme(legend.position = "top"),
+           name = "PCA scree, both methods")
+
+  load_df <- dplyr::bind_rows(lapply(names(pca_fits), function(meth) {
+    r <- pca_fits[[meth]]$pca$rotation
+    dplyr::bind_rows(lapply(1:min(3, ncol(r)), function(i)
+      data.frame(method = meth, PC = paste0("PC", i),
+                 feature = rownames(r), loading = r[, i],
+                 stringsAsFactors = FALSE)))
+  })) %>% dplyr::group_by(method, PC) %>%
+    dplyr::slice_max(abs(loading), n = 8, with_ties = FALSE) %>%
+    dplyr::ungroup()
+  keep_fig(ggplot(load_df, aes(loading, reorder(feature, loading),
+                               fill = loading > 0)) +
+             geom_col(alpha = 0.85, width = 0.7) +
+             geom_vline(xintercept = 0, colour = "grey30", linewidth = 0.4) +
+             ggplot2::facet_wrap(~method + PC, scales = "free_y", ncol = 3) +
+             scale_fill_manual(values = c(`TRUE` = "#B2182B",
+                                          `FALSE` = "#2166AC"),
+                               guide = "none") +
+             labs(x = "Loading", y = NULL) +
+             theme_classic(base_size = 9) +
+             theme(axis.text.y = element_text(size = 6),
+                   strip.background = element_rect(fill = "grey90"),
+                   strip.text = element_text(face = "bold", size = 8)),
+           name = "PCA loadings, top 8 per PC")
+
+  # Do the two methods find the same axes at all?
+  if (all(c("Manual", "Automatic") %in% names(pca_fits))) {
+    kp <- intersect(pca_fits$Manual$keep, pca_fits$Automatic$keep)
+    rows <- lapply(1:3, function(i) {
+      a <- pca_fits$Manual$pca$rotation[kp, i]
+      b <- pca_fits$Automatic$pca$rotation[kp, i]
+      data.frame(PC = paste0("PC", i), abs_r = abs(cor(a, b)),
+                 reads_as = ifelse(abs(cor(a, b)) > 0.9, "same axis",
+                            ifelse(abs(cor(a, b)) > 0.7, "similar",
+                                   "different")))
+    })
+    keep_result("15_pca_loading_agreement",
+                dplyr::bind_rows(rows) %>%
+                  dplyr::mutate(abs_r = round(abs_r, 3)),
+                paste("Each method's PCA fitted on its own cells, then the",
+                      "axes compared. A low correlation means the two are",
+                      "not describing the same structure, whatever their",
+                      "scores then show."))
+  }
+
+  # Scores, coloured three ways, as the main analysis draws them.
+  sc <- dplyr::bind_rows(lapply(names(pca_fits), function(meth) {
+    x <- pca_fits[[meth]]$pca$x
+    cbind(pca_fits[[meth]]$meta,
+          data.frame(PC1 = x[, 1], PC2 = x[, 2],
+                     PC3 = if (ncol(x) >= 3) x[, 3] else NA_real_))
+  })) %>% dplyr::mutate(method = factor(method,
+                                        levels = c("Manual", "Automatic")))
+  for (pr in list(c("PC1", "PC2"), c("PC1", "PC3"))) {
+    if (all(!is.na(sc[[pr[2]]]))) {
+      keep_fig(ggplot(sc, aes_string(pr[1], pr[2], colour = "group")) +
+                 geom_point(alpha = 0.45, size = 1.1) +
+                 stat_ellipse(level = 0.95, linewidth = 0.6) +
+                 facet_wrap(~method) +
+                 scale_colour_manual(values = group_colors, name = NULL) +
+                 theme_classic(base_size = 12) +
+                 theme(legend.position = "top",
+                       strip.background = element_rect(fill = "grey90"),
+                       strip.text = element_text(face = "bold")),
+               name = sprintf("PCA %s vs %s by treatment", pr[1], pr[2]))
+    }
+  }
+}
+
+# --- sensitivity: does the axis result hold across settings? ---------
+if (!is.null(inj_animal) && !is.null(ANCHORS)) {
+  grid <- expand.grid(var_target = c(70, 80, 90),
+                      quant = c(0.90, 0.95, 0.99))
+  sens <- dplyr::bind_rows(lapply(seq_len(nrow(grid)), function(i) {
+    vt <- grid$var_target[i]; q <- grid$quant[i]
+    old_vt <- var_target; old_q <- inj_quantile
+    var_target <<- vt; inj_quantile <<- q
+    out <- tryCatch(Filter(Negate(is.null),
+                           lapply(c("Manual", "Automatic"), injury_for)),
+                    error = function(e) list())
+    var_target <<- old_vt; inj_quantile <<- old_q
+    if (length(out) < 2) return(NULL)
+    dplyr::bind_rows(out) %>%
+      dplyr::group_by(method, animal_id, group) %>%
+      dplyr::summarise(mis_mean = mean(mis, na.rm = TRUE),
+                       pct = 100 * mean(injured, na.rm = TRUE),
+                       .groups = "drop") %>%
+      dplyr::group_by(method) %>%
+      dplyr::summarise(
+        g = hedges_g(mis_mean[group == levels(droplevels(factor(group)))[2]],
+                     mis_mean[group == levels(droplevels(factor(group)))[1]]),
+        mean_score = mean(mis_mean, na.rm = TRUE),
+        mean_pct = mean(pct, na.rm = TRUE), .groups = "drop") %>%
+      dplyr::mutate(var_target = vt, quant = q)
+  }))
+  if (!is.null(sens) && nrow(sens) > 0) {
+    keep_result("16_axis_sensitivity",
+                sens %>% dplyr::mutate(dplyr::across(where(is.numeric),
+                                                     ~round(.x, 3))),
+                paste("The axis rebuilt at every combination of variance",
+                      "target and threshold quantile. What matters is",
+                      "whether the two methods move together as the",
+                      "settings change, not the value at any one of them."))
+    keep_fig(ggplot(sens, aes(factor(var_target), factor(quant),
+                              fill = mean_score)) +
+               geom_tile(colour = "white", linewidth = 0.4) +
+               geom_text(aes(label = round(mean_score, 2)), size = 3) +
+               facet_wrap(~method) +
+               scale_fill_gradient2(low = "#2166AC", mid = "grey92",
+                                    high = "#B2182B", midpoint = 0,
+                                    name = "mean score") +
+               labs(x = "Cumulative variance target (%)",
+                    y = "Threshold quantile") +
+               theme_classic(base_size = 10) +
+               theme(strip.background = element_rect(fill = "grey90"),
+                     strip.text = element_text(face = "bold")),
+             name = "axis sensitivity grid")
+  }
+}
+
+# --- permutation null on the treatment label, within each method -----
+# The main analysis asks whether its treatment difference could have come
+# from chance. Asked here inside each method, so the two nulls can be
+# compared rather than one borrowed for both.
+if (!is.null(inj_animal)) {
+  set.seed(42)
+  n_perm <- 500
+  perm <- dplyr::bind_rows(lapply(c("Manual", "Automatic"), function(meth) {
+    d <- inj_animal %>% dplyr::filter(method == meth)
+    d$group <- droplevels(factor(d$group))
+    if (dplyr::n_distinct(d$group) < 2) return(NULL)
+    lv <- levels(d$group)
+    obs <- mean(d$mis_mean[d$group == lv[2]], na.rm = TRUE) -
+      mean(d$mis_mean[d$group == lv[1]], na.rm = TRUE)
+    null <- vapply(seq_len(n_perm), function(b) {
+      g <- sample(d$group)
+      mean(d$mis_mean[g == lv[2]], na.rm = TRUE) -
+        mean(d$mis_mean[g == lv[1]], na.rm = TRUE)
+    }, numeric(1))
+    data.frame(method = meth, stat = null, obs = obs,
+               stringsAsFactors = FALSE)
+  }))
+  if (!is.null(perm) && nrow(perm) > 0) {
+    pp <- perm %>% dplyr::group_by(method) %>%
+      dplyr::summarise(obs = dplyr::first(obs),
+                       p_perm = (1 + sum(abs(stat) >=
+                                           abs(dplyr::first(obs)))) /
+                         (1 + dplyr::n()), .groups = "drop")
+    keep_result("17_axis_permutation",
+                pp %>% dplyr::mutate(dplyr::across(where(is.numeric),
+                                                   ~round(.x, 4))),
+                paste("The treatment labels shuffled", n_perm, "times",
+                      "inside each method. A method that reaches",
+                      "significance only on the raw test and not here is",
+                      "reporting noise."))
+    keep_fig(ggplot(perm, aes(stat)) +
+               geom_histogram(bins = 40, fill = "grey80", colour = "white") +
+               geom_vline(data = pp, inherit.aes = FALSE, colour = "#B2182B",
+                          linewidth = 0.8, aes(xintercept = obs)) +
+               facet_wrap(~method, scales = "free") +
+               labs(x = "NL-1 minus Vehicle on the axis", y = "Count") +
+               theme_classic(base_size = 11) +
+               theme(strip.background = element_rect(fill = "grey90"),
+                     strip.text = element_text(face = "bold")),
+             name = "permutation null, by method")
   }
 }
 
