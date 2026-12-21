@@ -892,21 +892,54 @@ if (!is.null(agree) && nrow(agree) > 0) {
   }
   r_semi <- agree$pearson_r[agree$method == "Semi"]
   r_auto <- agree$pearson_r[agree$method == "Automatic"]
-  if (length(r_semi) == 1 && length(r_auto) == 1) {
-    say("")
+
+  # A method can disagree about the treatment effect for two unrelated
+  # reasons, and the correlation alone cannot tell them apart: it can
+  # MEASURE the cells it keeps differently, or it can KEEP a different
+  # set. Ask the first question separately before blaming either, or a
+  # run that measures perfectly and throws half the cells away reads as
+  # a broken ruler.
+  surv <- if (!is.null(PAIRS[["Manual vs Semi"]]))
+    nrow(PAIRS[["Manual vs Semi"]]) / max(nrow(D$Manual), 1) else NA_real_
+  n_diff <- if (exists("within") && nrow(within) > 0)
+    sum(within$comparison == "Manual vs Semi" & within$p < 0.05,
+        na.rm = TRUE) else NA_integer_
+  n_tot <- if (exists("within") && nrow(within) > 0)
+    sum(within$comparison == "Manual vs Semi") else NA_integer_
+
+  say("")
+  if (is.finite(n_diff) && is.finite(n_tot) && n_tot > 0) {
+    say("  on the cells it kept, Semi differs from the manual run on")
+    say("  %d of %d metric-by-group tests", n_diff, n_tot)
+  }
+  if (is.finite(surv)) {
+    say("  but it kept only %.0f%% of the hand-picked cells", 100 * surv)
+  }
+  say("")
+
+  measures_alike <- is.finite(n_diff) && is.finite(n_tot) && n_tot > 0 &&
+    n_diff / n_tot < 0.1
+  drops_a_lot <- is.finite(surv) && surv < 0.8
+
+  if (measures_alike && drops_a_lot) {
+    say("  So the automatic stages MEASURE almost exactly as the manual")
+    say("  run does -- they just do not keep the same cells. The damage")
+    say("  is a GATE discarding cells, not a ruler reading wrong, and")
+    say("  table 04 says which cells it discards.")
+    if (length(r_semi) == 1 && length(r_auto) == 1 && r_auto < r_semi) {
+      say("  The picker then adds to it: Automatic is further from the")
+      say("  manual run than Semi (r %.2f against %.2f). Both contribute,")
+      say("  but the drop-out is the larger of the two.", r_auto, r_semi)
+    }
+  } else if (length(r_semi) == 1 && length(r_auto) == 1) {
     if (r_semi > 0.9 && r_semi - r_auto > 0.15) {
       say("  Semi tracks the manual run closely and Automatic does not, so")
       say("  the stages after picking are sound and the CELL PICKER owns")
       say("  the disagreement. Fix the picker and the rest follows.")
     } else if (r_semi - r_auto > 0.15) {
-      say("  Hand-picking the cells recovers most of the agreement, so the")
-      say("  picker owns most of the disagreement -- but Semi is still")
-      say("  short of the manual run, so the later stages own some of it.")
-    } else if (r_semi < 0.7) {
-      say("  Hand-picking the cells does NOT recover the agreement, so the")
-      say("  picker is not the main problem. The automatic outlining,")
-      say("  growth or sizing is changing the answer on cells that were")
-      say("  chosen by hand.")
+      say("  Hand-picking the cells recovers some of the agreement, so the")
+      say("  picker owns part of the disagreement -- but Semi is still")
+      say("  short of the manual run, so the later stages own some too.")
     } else {
       say("  Semi and Automatic track the manual run about equally well, so")
       say("  the picker is not what separates them. Look at the stages")
