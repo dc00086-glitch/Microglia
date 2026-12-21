@@ -37,6 +37,7 @@ auto_anatomy <- "Cortex"
 pixel_size   <- 0.104
 match_um     <- 5.0
 out_dir      <- "~/Desktop/AutoVsManual"
+show_plots   <- interactive()   # also draw every figure in the Plots pane
 
 var_target   <- 90      # cumulative variance the injury axis is built in
 inj_quantile <- 0.95    # a cell above this percentile of Sham is "injured"
@@ -183,7 +184,12 @@ keep_result <- function(name, df, note = NULL) {
   invisible(df)
 }
 FIGS <- list()
-keep_fig <- function(p) { FIGS[[length(FIGS) + 1]] <<- p; invisible(p) }
+FIG_NAMES <- character(0)
+keep_fig <- function(p, name = NULL) {
+  FIGS[[length(FIGS) + 1]] <<- p
+  FIG_NAMES <<- c(FIG_NAMES, if (is.null(name)) "" else name)
+  invisible(p)
+}
 
 # =====================================================================
 # LOAD AND HARMONISE
@@ -383,7 +389,8 @@ keep_fig(ggplot(cnt_long, aes(method, cells, fill = method)) +
            labs(x = NULL, y = "Cells per animal") +
            theme_classic(base_size = 12) +
            theme(strip.background = element_rect(fill = "grey90"),
-                 strip.text = element_text(face = "bold")))
+                 strip.text = element_text(face = "bold")),
+           name = "cells per animal, by method")
 
 # =====================================================================
 # B  THE SAME CELL, BOTH WAYS
@@ -766,7 +773,8 @@ if (length(inj_list) < 2) {
                    aes(x = PC1_Sham, y = PC2_Sham,
                        xend = PC1_Vehicle, yend = PC2_Vehicle))
   }
-  keep_fig(p_pca)
+  keep_fig(p_pca,
+           name = "PCA with the injury axis and injured cells")
 
   keep_fig(ggplot(inj_cells, aes(mis, fill = group, color = group)) +
              geom_density(alpha = 0.22, linewidth = 0.7) +
@@ -782,7 +790,8 @@ if (length(inj_list) < 2) {
              theme_classic(base_size = 12) +
              theme(legend.position = "top",
                    strip.background = element_rect(fill = "grey90"),
-                   strip.text = element_text(face = "bold")))
+                   strip.text = element_text(face = "bold")),
+           name = "injury score distribution")
 
   for (i in seq_along(readouts)) {
     d <- inj_animal %>% dplyr::select(method, group, value = dplyr::all_of(readouts[i]))
@@ -817,7 +826,7 @@ if (length(inj_list) < 2) {
         geom_text(data = br, inherit.aes = FALSE, fontface = "bold", size = 5,
                   vjust = 0, aes(x = 2.5, y = ytxt, label = star_nl1_veh))
     }
-    keep_fig(p)
+    keep_fig(p, name = sprintf("injury readout: %s", labels_rd[i]))
   }
 }
 
@@ -888,7 +897,8 @@ if (!all(req %in% names(cells))) {
              theme_classic(base_size = 12) +
              theme(legend.position = "top",
                    strip.background = element_rect(fill = "grey90"),
-                   strip.text = element_text(face = "bold")))
+                   strip.text = element_text(face = "bold")),
+           name = "morphotype shares, stacked")
 
   for (ph in ph_levels) {
     keep_fig(ggplot(ap %>% dplyr::filter(phenotype == ph),
@@ -902,7 +912,8 @@ if (!all(req %in% names(cells))) {
                labs(x = NULL, y = sprintf("%% %s", ph)) +
                theme_classic(base_size = 12) +
                theme(strip.background = element_rect(fill = "grey90"),
-                     strip.text = element_text(face = "bold")))
+                     strip.text = element_text(face = "bold")),
+             name = sprintf("morphotype: %% %s", ph))
   }
 }
 
@@ -952,19 +963,38 @@ if (nrow(ok_g) >= 3) {
              geom_vline(xintercept = 0, linewidth = 0.3, colour = "grey75") +
              geom_point(size = 2, alpha = 0.75, colour = "#2C3E50") +
              labs(x = "Hedges' g, manual", y = "Hedges' g, automatic") +
-             theme_classic(base_size = 12))
+             theme_classic(base_size = 12),
+           name = "effect size, manual against automatic")
 }
 
 # =====================================================================
 # FIGURES
 # =====================================================================
 
+all_figs <- c(FIGS, metric_figs)
+all_names <- c(ifelse(FIG_NAMES == "", "(figure)", FIG_NAMES),
+               sprintf("metric: %s", metrics[seq_along(metric_figs)]))
+
 pdf(fig_path, width = 8, height = 5.2, onefile = TRUE)
-for (p in FIGS) print(p)
-for (p in metric_figs) print(p)
+for (p in all_figs) print(p)
 invisible(dev.off())
-say("\nfigures written to %s (%d pages)", fig_path,
-    length(FIGS) + length(metric_figs))
+say("\nfigures written to %s (%d pages)", fig_path, length(all_figs))
+
+keep_result("14_figure_index",
+            data.frame(figure = seq_along(all_figs), shows = all_names),
+            "Page number in the PDF, and position in the Plots pane.")
+
+# Drawn in the Plots pane as well as the file. Under Rscript there is no
+# screen device, so this would only fill Rplots.pdf in the working
+# directory with a second copy of what is already in out_dir.
+if (isTRUE(show_plots)) {
+  say("drawing %d figures in the Plots pane; use its arrows to page back",
+      length(all_figs))
+  for (p in all_figs) print(p)
+} else {
+  say("not an interactive session, so the figures are only in the PDF")
+  say("(set show_plots <- TRUE at the top to draw them as well)")
+}
 
 # =====================================================================
 # RESULTS
