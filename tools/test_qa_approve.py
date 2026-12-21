@@ -234,6 +234,43 @@ def main():
                          f"cell {gui._qa_grid_soma_idx + 1} — a view change "
                          f"must only redraw")
 
+    # --- a mask that is not a full-frame image must not crash the grid ------
+    # The grid crops every mask as [r1:r2, c1:c2]. One mask that came back off
+    # disk as a 1-D array took the whole pass down with an IndexError mid-click.
+    # The crop-extent loop only looks at the FIRST mask of the ladder, so pin
+    # both positions: a bad first mask and a bad later one fail differently.
+    for pos in (0, 1):
+        gui = build(app, n_somas=2)
+        gui._qa_use_grid = True
+        gui._qa_grid_soma_idx = 0
+        soma_key = gui._qa_soma_order[0]
+        flat_idx = gui._qa_soma_mask_index[soma_key][pos]
+        gui.all_masks_flat[flat_idx]['mask_data']['mask'] = \
+            np.zeros(400, dtype=np.uint8)
+        try:
+            gui._show_qa_grid()
+        except Exception as e:
+            fails.append(f"a 1-D mask at ladder position {pos} crashed the QA "
+                         f"grid: {type(e).__name__}: {e}")
+
+    # --- masks read off disk are checked before they are stored -------------
+    # Catching it at load names the file; catching it later only names a crash.
+    gui = build(app, n_somas=1)
+    h, w = gui.images['a.tif']['processed'].shape[:2]
+    for label, arr, want_ok in (
+            ('1-D', np.zeros(h * w, dtype=np.uint8), False),
+            ('wrong-sized', np.zeros((h // 2, w), dtype=np.uint8), False),
+            ('one-page stack', np.ones((1, h, w), dtype=np.uint8), True),
+            ('one-sample plane', np.ones((h, w, 1), dtype=np.uint8), True),
+            ('plain 2-D', np.ones((h, w), dtype=np.uint8), True)):
+        got = gui._mask_array_from_tiff(arr, 'a.tif', f'{label}.tif')
+        if want_ok and (got is None or got.shape != (h, w)):
+            fails.append(f"a {label} mask came back as "
+                         f"{None if got is None else got.shape}, wanted {(h, w)}")
+        elif not want_ok and got is not None:
+            fails.append(f"a {label} mask was accepted as {got.shape} — it "
+                         f"cannot be cropped or measured")
+
     # --- the space bar must not approve anything ---------------------------
     from PyQt5.QtCore import Qt
     from PyQt5.QtGui import QKeyEvent

@@ -22983,6 +22983,45 @@ if __name__ == '__main__':
             except Exception as e:
                 self.log(f"   ⚠️ Could not delete {mask_filename}: {e}")
 
+    def _mask_array_from_tiff(self, mask_arr, img_name, mask_filename):
+        """Turn a TIFF that was read off disk into a usable 2-D mask.
+
+        A mask is a full-frame binary image, so it has to be 2-D and the same
+        height and width as the image it belongs to. A file that reads back as
+        anything else is unusable, and every later step indexes it as [r, c]:
+        the QA grid crashed outright on a 1-D array, and morphology would have
+        measured whatever the bad array happened to contain. So check it here,
+        once, where the file name is still known, and say which file is wrong
+        instead of failing somewhere that cannot name it.
+
+        Returns a uint8 array, or None if the file cannot be used as a mask.
+        """
+        if mask_arr is None:
+            self.log(f"   ⚠️ {mask_filename} is empty — ignoring")
+            return None
+        arr = np.asarray(mask_arr)
+        # Writers sometimes add length-1 axes (a one-page stack, a single
+        # sample plane). Those are harmless; drop them before judging.
+        if arr.ndim > 2:
+            arr = np.squeeze(arr)
+        if arr.ndim == 3 and arr.shape[2] <= 4:
+            arr = arr[:, :, 0]
+        if arr.ndim != 2:
+            self.log(f"   ⚠️ {mask_filename} is not a 2-D image "
+                     f"(shape {tuple(np.asarray(mask_arr).shape)}) — ignoring it")
+            return None
+
+        # Compare against the image only when it is already in memory: this is
+        # called while paging through QA and must not drag a processed image
+        # back off disk just to check a shape.
+        proc = (self.images.get(img_name) or {}).get('processed')
+        if proc is not None and tuple(arr.shape) != tuple(np.asarray(proc).shape[:2]):
+            self.log(f"   ⚠️ {mask_filename} is {arr.shape[0]}x{arr.shape[1]} but "
+                     f"{img_name} is {proc.shape[0]}x{proc.shape[1]} — ignoring it")
+            return None
+
+        return (arr > 0).astype(np.uint8)
+
     def _reload_mask_from_disk(self, mask_data, img_name):
         """Reload a mask array from its TIFF file on disk.
 
@@ -23004,9 +23043,11 @@ if __name__ == '__main__':
 
         if os.path.exists(mask_path):
             try:
-                mask_arr = safe_tiff_read(mask_path)
-                mask_data['mask'] = (mask_arr > 0).astype(np.uint8)
-                return True
+                arr = self._mask_array_from_tiff(
+                    safe_tiff_read(mask_path), img_name, mask_filename)
+                if arr is not None:
+                    mask_data['mask'] = arr
+                    return True
             except Exception as e:
                 self.log(f"   ⚠️ Could not reload mask {mask_filename}: {e}")
 
@@ -23017,9 +23058,11 @@ if __name__ == '__main__':
             alt_path = os.path.join(self.masks_dir, alt_filename)
             if os.path.exists(alt_path):
                 try:
-                    mask_arr = safe_tiff_read(alt_path)
-                    mask_data['mask'] = (mask_arr > 0).astype(np.uint8)
-                    return True
+                    arr = self._mask_array_from_tiff(
+                        safe_tiff_read(alt_path), img_name, alt_filename)
+                    if arr is not None:
+                        mask_data['mask'] = arr
+                        return True
                 except Exception:
                     pass
 
@@ -23033,8 +23076,11 @@ if __name__ == '__main__':
                         file_area = int(f[len(prefix):-len('_mask.tif')])
                         if abs(file_area - int(round(float(area_um2)))) <= 1:
                             mask_path = os.path.join(self.masks_dir, f)
-                            mask_arr = safe_tiff_read(mask_path)
-                            mask_data['mask'] = (mask_arr > 0).astype(np.uint8)
+                            arr = self._mask_array_from_tiff(
+                                safe_tiff_read(mask_path), img_name, f)
+                            if arr is None:
+                                continue
+                            mask_data['mask'] = arr
                             return True
                     except (ValueError, Exception):
                         continue
@@ -24156,7 +24202,7 @@ if __name__ == '__main__':
         crop_radius = 100
         for fi, md in mask_items:
             mask = md.get('mask')
-            if mask is not None:
+            if mask is not None and np.ndim(mask) == 2:
                 mask_coords = np.argwhere(mask > 0)
                 if len(mask_coords) > 0:
                     # Max distance from soma centroid to any mask pixel
@@ -24266,7 +24312,16 @@ if __name__ == '__main__':
                 self._reload_mask_from_disk(md, img_name)
                 mask = md.get('mask')
 
-            if mask is not None:
+            # A mask that is not a full-frame 2-D image cannot be cropped, and
+            # indexing it as [r, c] is what crashed the grid. Say so on the
+            # thumbnail rather than bringing the whole pass down: the rest of
+            # the ladder is still reviewable.
+            if mask is not None and np.ndim(mask) != 2:
+                cv2.putText(bg_rgb, "BAD MASK", (5, 20),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 1)
+                self.log(f"   ⚠️ {soma_id} @ {int(md.get(size_key, 0))} µm²: mask "
+                         f"is {np.ndim(mask)}-D, not a full-frame image")
+            elif mask is not None:
                 mask_crop = mask[crop_r1:crop_r2, crop_c1:crop_c2]
                 if np.any(mask_crop):
                     mask_u8 = (mask_crop > 0).astype(np.uint8) * 255
