@@ -427,6 +427,431 @@ if (!is.null(within) && nrow(within) > 0) {
 }
 
 # =====================================================================
+# FIGURES
+# =====================================================================
+
+rule("FIGURES")
+
+suppressPackageStartupMessages(library(ggplot2))
+
+FIGS <- list(); FIG_NAMES <- character(0)
+keep_fig <- function(p, name = NULL) {
+  FIGS[[length(FIGS) + 1]] <<- p
+  FIG_NAMES <<- c(FIG_NAMES, if (is.null(name)) "(figure)" else name)
+  invisible(p)
+}
+method_colors <- c(Manual = "#2C3E50", Semi = "#4E9A6A",
+                   Automatic = "#E07B54")
+group_colors  <- c(Sham = "#A6A6A6", Vehicle = "#C4714A", "NL-1" = "#3D7FA6")
+ph_colors <- c(Ramified = "#64B5F6", Reactive = "#FFB74D",
+               Amoeboid = "#AB47BC", Rod = "#81C784")
+
+animal$method <- factor(animal$method, levels = METHODS)
+
+# --- 1  how many cells each method kept ------------------------------
+cnt_long <- as.data.frame(cells %>%
+  dplyr::count(method, group, animal_id, name = "n_cells"))
+keep_fig(ggplot(cnt_long, aes(method, n_cells, fill = method)) +
+           geom_boxplot(width = 0.6, alpha = 0.5, outlier.shape = NA) +
+           geom_point(size = 1.8, alpha = 0.8, colour = "grey20",
+                      position = position_jitter(width = 0.12, height = 0)) +
+           scale_fill_manual(values = method_colors, guide = "none") +
+           labs(x = NULL, y = "cells per animal") +
+           theme_classic(base_size = 12),
+         "cells per animal, by method")
+
+keep_fig(ggplot(cnt_long, aes(method, n_cells, group = animal_id,
+                              colour = group)) +
+           geom_line(alpha = 0.7) + geom_point(size = 2) +
+           scale_colour_manual(values = group_colors, name = NULL) +
+           labs(x = NULL, y = "cells per animal",
+                subtitle = "one line per animal") +
+           theme_classic(base_size = 12) + theme(legend.position = "top"),
+         "cells per animal, followed animal by animal")
+
+# --- 2  what the automatic stages threw away -------------------------
+if (!is.null(lost) && nrow(lost) > 0) {
+  ld <- tidyr::pivot_longer(lost[, c("metric", "mean_kept", "mean_dropped")],
+                            c("mean_kept", "mean_dropped"),
+                            names_to = "which", values_to = "value")
+  ld$which <- factor(ld$which, levels = c("mean_kept", "mean_dropped"),
+                     labels = c("survived", "dropped"))
+  keep_fig(ggplot(ld, aes(which, value, fill = which)) +
+             geom_col(width = 0.65, alpha = 0.85) +
+             facet_wrap(~metric, scales = "free_y") +
+             scale_fill_manual(values = c(survived = "#2C3E50",
+                                          dropped = "#C0392B"),
+                               guide = "none") +
+             labs(x = NULL, y = NULL,
+                  subtitle = paste("Hand-picked cells: what survived the",
+                                   "automatic stages, and what did not")) +
+             theme_classic(base_size = 11),
+           "hand-picked cells the automatic stages dropped")
+}
+
+# --- 3  does each method track the manual effect sizes? --------------
+gl <- tidyr::pivot_longer(g_wide, dplyr::all_of(setdiff(METHODS, "Manual")),
+                          names_to = "method", values_to = "g")
+gl <- gl[is.finite(gl$Manual) & is.finite(gl$g), ]
+if (nrow(gl) > 0) {
+  gl$method <- factor(gl$method, levels = setdiff(METHODS, "Manual"))
+  lab <- as.data.frame(gl %>% dplyr::group_by(method) %>%
+    dplyr::summarise(txt = sprintf("r = %.2f, %d sign flips",
+                                   cor(Manual, g), sum(sign(Manual) != sign(g))),
+                     .groups = "drop"))
+  keep_fig(ggplot(gl, aes(Manual, g, colour = method)) +
+             geom_hline(yintercept = 0, colour = "grey80") +
+             geom_vline(xintercept = 0, colour = "grey80") +
+             geom_abline(slope = 1, intercept = 0, linetype = 2,
+                         colour = "grey50") +
+             geom_point(size = 2, alpha = 0.8) +
+             facet_wrap(~method) +
+             geom_text(data = lab, inherit.aes = FALSE, hjust = 0, size = 3.4,
+                       aes(x = -Inf, y = Inf, label = paste0("  ", txt)),
+                       vjust = 1.6) +
+             scale_colour_manual(values = method_colors, guide = "none") +
+             labs(x = "Hedges' g, manual run",
+                  y = "Hedges' g, this method",
+                  subtitle = paste("On the dashed line = the same answer as",
+                                   "by hand. Off-diagonal quadrants = a",
+                                   "reversed effect.")) +
+             theme_classic(base_size = 12),
+           "effect size against the manual run")
+}
+
+# --- 4  the forest, all three methods --------------------------------
+fo <- eff[is.finite(eff$g_nl1_veh), ]
+if (nrow(fo) > 0) {
+  ord <- fo[fo$method == "Manual", ]
+  ord <- ord$metric[order(ord$g_nl1_veh)]
+  fo$metric <- factor(fo$metric, levels = unique(c(ord, fo$metric)))
+  fo$method <- factor(fo$method, levels = METHODS)
+  keep_fig(ggplot(fo, aes(g_nl1_veh, metric, colour = method)) +
+             geom_vline(xintercept = 0, linetype = 2, colour = "grey50") +
+             geom_point(size = 1.6, alpha = 0.85,
+                        position = position_dodge(width = 0.6)) +
+             scale_colour_manual(values = method_colors, name = NULL) +
+             labs(x = "Hedges' g, NL-1 vs Vehicle", y = NULL) +
+             theme_classic(base_size = 7) +
+             theme(legend.position = "top",
+                   legend.text = element_text(size = 9)),
+           "effect size per metric, all three methods")
+
+  keep_fig(ggplot(fo, aes(method, metric, fill = g_nl1_veh)) +
+             geom_tile() +
+             scale_fill_gradient2(low = "#3D7FA6", mid = "white",
+                                  high = "#C4714A", midpoint = 0,
+                                  name = "g") +
+             labs(x = NULL, y = NULL) +
+             theme_classic(base_size = 7) +
+             theme(legend.position = "right",
+                   legend.text = element_text(size = 8)),
+           "heatmap: Hedges' g by method")
+}
+
+# --- 5  PCA, fitted inside each method -------------------------------
+pca_fits <- list()
+for (meth in METHODS) {
+  sub <- as.data.frame(cells[cells$method == meth, ])
+  fm <- sub[, metrics, drop = FALSE]
+  keep <- vapply(fm, function(v) {
+    v <- suppressWarnings(as.numeric(v))
+    sum(is.finite(v)) > 5 && is.finite(stats::sd(v, na.rm = TRUE)) &&
+      stats::sd(v, na.rm = TRUE) > 0
+  }, logical(1))
+  fm <- fm[, keep, drop = FALSE]
+  cc <- stats::complete.cases(fm)
+  if (sum(cc) < 10 || ncol(fm) < 3) next
+  pca_fits[[meth]] <- list(
+    pca = stats::prcomp(fm[cc, , drop = FALSE], center = TRUE, scale. = TRUE),
+    sub = sub[cc, , drop = FALSE], cols = names(fm))
+}
+
+if (length(pca_fits) >= 2) {
+  scree <- dplyr::bind_rows(lapply(names(pca_fits), function(meth) {
+    v <- pca_fits[[meth]]$pca$sdev^2
+    v <- 100 * v / sum(v)
+    k <- min(10, length(v))
+    data.frame(method = meth, PC = seq_len(k), pct = v[seq_len(k)],
+               stringsAsFactors = FALSE)
+  }))
+  scree$method <- factor(scree$method, levels = METHODS)
+  keep_fig(ggplot(scree, aes(PC, pct, colour = method)) +
+             geom_line() + geom_point(size = 2) +
+             scale_x_continuous(breaks = 1:10) +
+             scale_colour_manual(values = method_colors, name = NULL) +
+             labs(x = "principal component", y = "% of variance") +
+             theme_classic(base_size = 12) + theme(legend.position = "top"),
+           "PCA scree, all three methods")
+
+  # Do the methods describe the same structure? Compare the loadings of
+  # each method's own fit against the manual fit, on the columns they
+  # share. A low correlation means the axes are not the same axes, and
+  # any score drawn on them is not comparable.
+  if ("Manual" %in% names(pca_fits)) {
+    lw <- dplyr::bind_rows(lapply(setdiff(names(pca_fits), "Manual"),
+                                  function(meth) {
+      a <- pca_fits$Manual; b <- pca_fits[[meth]]
+      sh <- intersect(a$cols, b$cols)
+      if (length(sh) < 3) return(NULL)
+      dplyr::bind_rows(lapply(1:3, function(i) {
+        if (i > ncol(a$pca$rotation) || i > ncol(b$pca$rotation)) return(NULL)
+        data.frame(method = meth, PC = paste0("PC", i),
+                   abs_r = round(abs(stats::cor(a$pca$rotation[sh, i],
+                                                b$pca$rotation[sh, i])), 3),
+                   stringsAsFactors = FALSE)
+      }))
+    }))
+    if (!is.null(lw) && nrow(lw) > 0) {
+      lw$reads_as <- ifelse(lw$abs_r > 0.9, "same axis",
+                            ifelse(lw$abs_r > 0.7, "similar",
+                                   "NOT the same axis"))
+      keep_result("09_pca_loading_agreement", lw,
+                  "Each method's PCA against the manual run's, on the metrics they share.")
+      keep_fig(ggplot(lw, aes(PC, abs_r, fill = method)) +
+                 geom_col(position = position_dodge(0.7), width = 0.65,
+                          alpha = 0.85) +
+                 geom_hline(yintercept = 0.9, linetype = 2,
+                            colour = "grey40") +
+                 scale_fill_manual(values = method_colors, name = NULL) +
+                 ylim(0, 1) +
+                 labs(x = NULL, y = "|r| with the manual loadings",
+                      subtitle = "above the dashed line = the same axis") +
+                 theme_classic(base_size = 12) +
+                 theme(legend.position = "top"),
+               "PCA loadings against the manual run")
+    }
+  }
+
+  sc_all <- dplyr::bind_rows(lapply(names(pca_fits), function(meth) {
+    f <- pca_fits[[meth]]
+    k <- min(2, ncol(f$pca$x))
+    data.frame(method = meth, group = f$sub$group,
+               PC1 = f$pca$x[, 1],
+               PC2 = if (k > 1) f$pca$x[, 2] else NA_real_,
+               stringsAsFactors = FALSE)
+  }))
+  sc_all$method <- factor(sc_all$method, levels = METHODS)
+  keep_fig(ggplot(sc_all, aes(PC1, PC2, colour = group)) +
+             geom_point(size = 1.4, alpha = 0.6) +
+             stat_ellipse(level = 0.68, linewidth = 0.7) +
+             facet_wrap(~method) +
+             scale_colour_manual(values = group_colors, name = NULL) +
+             labs(subtitle = "one point per cell, 68% ellipse per group") +
+             theme_classic(base_size = 12) + theme(legend.position = "top"),
+           "PCA PC1 vs PC2 by treatment")
+}
+
+# --- 6  the Vehicle-to-NL-1 axis, under each method ------------------
+axis_tbl <- NULL
+if (length(pca_fits) >= 2) {
+  axis_tbl <- dplyr::bind_rows(lapply(names(pca_fits), function(meth) {
+    f <- pca_fits[[meth]]
+    k <- min(10, ncol(f$pca$x))
+    scm <- f$pca$x[, seq_len(k), drop = FALSE]
+    g <- f$sub$group
+    if (!all(c("Vehicle", "NL-1") %in% g)) return(NULL)
+    cv <- colMeans(scm[g == "Vehicle", , drop = FALSE])
+    cn <- colMeans(scm[g == "NL-1", , drop = FALSE])
+    ax <- cn - cv
+    nrm <- sqrt(sum(ax^2)); if (!is.finite(nrm) || nrm == 0) return(NULL)
+    ax <- ax / nrm
+    centred <- sweep(scm, 2, cv, "-")
+    data.frame(method = meth, animal_id = f$sub$animal_id, group = g,
+               score = as.numeric(centred %*% ax), stringsAsFactors = FALSE)
+  }))
+}
+if (!is.null(axis_tbl) && nrow(axis_tbl) > 0) {
+  axis_tbl$method <- factor(axis_tbl$method, levels = METHODS)
+  ax_animal <- as.data.frame(axis_tbl %>%
+    dplyr::group_by(method, animal_id, group) %>%
+    dplyr::summarise(score = mean(score, na.rm = TRUE), .groups = "drop"))
+  keep_result("10_axis_score_per_animal",
+              ax_animal %>% dplyr::mutate(score = round(score, 3)),
+              paste("Each cell projected onto that method's own",
+                    "Vehicle-to-NL-1 axis, averaged per animal."))
+  keep_fig(ggplot(axis_tbl, aes(score, fill = group)) +
+             geom_density(alpha = 0.45, colour = NA) +
+             facet_wrap(~method, ncol = 1, scales = "free_y") +
+             scale_fill_manual(values = group_colors, name = NULL) +
+             labs(x = "Vehicle-to-NL-1 axis score", y = NULL) +
+             theme_classic(base_size = 12) + theme(legend.position = "top"),
+           "axis score, every cell")
+  keep_fig(ggplot(ax_animal, aes(group, score, fill = group)) +
+             geom_boxplot(width = 0.6, alpha = 0.5, outlier.shape = NA) +
+             geom_point(size = 2, alpha = 0.85, colour = "grey20",
+                        position = position_jitter(width = 0.1, height = 0)) +
+             facet_wrap(~method) +
+             scale_fill_manual(values = group_colors, guide = "none") +
+             labs(x = NULL, y = "axis score (animal mean)") +
+             theme_classic(base_size = 12),
+           "axis score by treatment, per animal")
+}
+
+# --- 7  morphotypes --------------------------------------------------
+req <- c("soma_area", "mask_area", "roundness", "eccentricity")
+if (all(req %in% names(cells))) {
+  ph_levels <- names(ph_colors)
+  pcells <- as.data.frame(cells %>% dplyr::mutate(
+    scr = ifelse(mask_area > 0, soma_area / mask_area, NA_real_),
+    phenotype = dplyr::case_when(
+      scr > 0.50 & roundness > 0.45 ~ "Amoeboid",
+      roundness < 0.15 & eccentricity > 0.85 ~ "Rod",
+      scr > 0.35 ~ "Reactive", TRUE ~ "Ramified"),
+    phenotype = factor(phenotype, levels = ph_levels)))
+  shares <- as.data.frame(pcells %>%
+    dplyr::count(method, group, phenotype, name = "n") %>%
+    dplyr::group_by(method, group) %>%
+    dplyr::mutate(pct = round(100 * n / sum(n), 1)) %>% dplyr::ungroup())
+  keep_result("11_morphotype_shares",
+              as.data.frame(shares %>% dplyr::select(-n) %>%
+                tidyr::pivot_wider(names_from = method, values_from = pct)),
+              "% of cells in each class, pooled within a treatment.")
+  keep_fig(ggplot(shares, aes(group, pct, fill = phenotype)) +
+             geom_col(width = 0.7, alpha = 0.85) +
+             facet_wrap(~method) +
+             scale_fill_manual(values = ph_colors, name = NULL) +
+             labs(x = NULL, y = "% of cells") +
+             theme_classic(base_size = 12) + theme(legend.position = "top"),
+           "morphotype shares, stacked")
+  for (ph in ph_levels) {
+    d <- shares[shares$phenotype == ph, ]
+    if (nrow(d) == 0) next
+    keep_fig(ggplot(d, aes(method, pct, fill = group)) +
+               geom_col(position = position_dodge(0.7), width = 0.65,
+                        alpha = 0.85) +
+               scale_fill_manual(values = group_colors, name = NULL) +
+               labs(x = NULL, y = sprintf("%% %s", ph)) +
+               theme_classic(base_size = 12) + theme(legend.position = "top"),
+             sprintf("morphotype: %% %s", ph))
+  }
+}
+
+# --- 8  one page per metric, with the brackets -----------------------
+# The brackets are the same tests as tables 06 and 08, so what is drawn
+# and what is printed cannot drift apart.
+cap3 <- function(m) {
+  v <- tapply(suppressWarnings(as.numeric(animal[[m]])), animal$method,
+              function(x) mean(x[is.finite(x)]))
+  if (!("Manual" %in% names(v)) || !is.finite(v[["Manual"]]) ||
+      v[["Manual"]] == 0) return("")
+  others <- setdiff(METHODS, "Manual")
+  sprintf("mean relative to manual:   %s",
+          paste(sprintf("%s %.2fx", others,
+                        as.numeric(v[others]) / v[["Manual"]]),
+                collapse = "    "))
+}
+
+metric_panel <- function(m) {
+  d <- animal[, c("method", "group", "animal_id")]
+  d$value <- suppressWarnings(as.numeric(animal[[m]]))
+  d <- d[is.finite(d$value), ]
+  if (nrow(d) < 6) return(NULL)
+  d$group <- droplevels(factor(d$group))
+  if (nlevels(d$group) < 2) return(NULL)
+  d$method <- factor(d$method, levels = METHODS)
+
+  rng <- diff(range(d$value))
+  if (!is.finite(rng) || rng == 0) rng <- max(abs(d$value), 1) * 0.1
+  dodge <- 0.8
+  off <- stats::setNames(c(-dodge / 3, 0, dodge / 3), METHODS)
+  lv <- levels(d$group)
+  xof <- stats::setNames(seq_along(lv), lv)
+  top <- max(d$value)
+
+  p <- ggplot(d, aes(x = group, y = value, fill = method)) +
+    geom_boxplot(position = position_dodge(width = dodge), width = 0.68,
+                 alpha = 0.55, outlier.shape = NA) +
+    geom_point(position = position_jitterdodge(jitter.width = 0.1,
+                                               dodge.width = dodge),
+               size = 1.4, alpha = 0.8, colour = "grey20") +
+    scale_fill_manual(values = method_colors, name = NULL) +
+    scale_y_continuous(expand = expansion(mult = c(0.06, 0.34))) +
+    labs(x = NULL, y = m, caption = cap3(m)) +
+    theme_classic(base_size = 12) +
+    theme(legend.position = "top",
+          plot.caption = element_text(hjust = 0, size = 8, colour = "grey30"))
+
+  # method against method, inside each treatment
+  mb <- within[within$metric == m & !is.na(within$p) & within$p < 0.05, ,
+               drop = FALSE]
+  level_y <- 0
+  if (nrow(mb) > 0) {
+    seg <- list(); txt <- list()
+    for (i in seq_len(nrow(mb))) {
+      cb <- strsplit(mb$comparison[i], " vs ")[[1]]
+      if (!(mb$group[i] %in% lv)) next
+      xc <- xof[[mb$group[i]]]
+      x1 <- xc + off[[cb[1]]]; x2 <- xc + off[[cb[2]]]
+      yb <- top + rng * (0.05 + 0.075 * level_y)
+      level_y <- level_y + 1
+      seg[[length(seg) + 1]] <- data.frame(
+        x = c(x1, x1, x2, x2),
+        y = c(yb - rng * 0.02, yb, yb, yb - rng * 0.02),
+        grp = paste0("m", i))
+      txt[[length(txt) + 1]] <- data.frame(
+        x = (x1 + x2) / 2, y = yb + rng * 0.005, label = mb$star[i])
+    }
+    if (length(seg) > 0) {
+      p <- p + geom_path(data = dplyr::bind_rows(seg), inherit.aes = FALSE,
+                         linewidth = 0.4, aes(x = x, y = y, group = grp)) +
+        geom_text(data = dplyr::bind_rows(txt), inherit.aes = FALSE,
+                  fontface = "bold", size = 4, vjust = 0,
+                  aes(x = x, y = y, label = label))
+    }
+  }
+
+  # treatment against treatment, inside each method
+  tb <- eff[eff$metric == m & !is.na(eff$p) & eff$p < 0.05, , drop = FALSE]
+  if (nrow(tb) > 0 && all(c("Vehicle", "NL-1") %in% lv)) {
+    seg <- list(); txt <- list()
+    for (i in seq_len(nrow(tb))) {
+      sgn <- off[[as.character(tb$method[i])]]
+      yb <- top + rng * (0.05 + 0.075 * level_y)
+      level_y <- level_y + 1
+      x1 <- xof[["Vehicle"]] + sgn; x2 <- xof[["NL-1"]] + sgn
+      seg[[length(seg) + 1]] <- data.frame(
+        x = c(x1, x1, x2, x2),
+        y = c(yb - rng * 0.02, yb, yb, yb - rng * 0.02),
+        grp = paste0("t", i))
+      txt[[length(txt) + 1]] <- data.frame(
+        x = (x1 + x2) / 2, y = yb + rng * 0.005, label = tb$star[i])
+    }
+    p <- p + geom_path(data = dplyr::bind_rows(seg), inherit.aes = FALSE,
+                       linewidth = 0.4, colour = "grey35",
+                       aes(x = x, y = y, group = grp)) +
+      geom_text(data = dplyr::bind_rows(txt), inherit.aes = FALSE,
+                fontface = "bold", size = 3.6, vjust = 0, colour = "grey25",
+                aes(x = x, y = y, label = label))
+  }
+  p
+}
+
+metric_figs <- Filter(Negate(is.null), lapply(metrics, metric_panel))
+say("metric panels drawn: %d", length(metric_figs))
+
+all_figs <- c(FIGS, metric_figs)
+all_names <- c(FIG_NAMES, sprintf("metric: %s", metrics[seq_along(metric_figs)]))
+
+fig_path <- file.path(path.expand(out_dir), "ThreeWay_figures.pdf")
+grDevices::pdf(fig_path, width = 8, height = 5.2, onefile = TRUE)
+for (p in all_figs) print(p)
+invisible(grDevices::dev.off())
+say("figures written to %s (%d pages)", fig_path, length(all_figs))
+
+keep_result("12_figure_index",
+            data.frame(figure = seq_along(all_figs), shows = all_names),
+            "Page in the PDF, and position in the Plots pane.")
+
+# Also in the Plots pane, when there is one. Under Rscript there is no
+# screen device and this would only refill the PDF, so it is skipped.
+if (interactive()) {
+  say("drawing %d figures in the Plots pane; use its arrows to page back",
+      length(all_figs))
+  for (p in all_figs) print(p)
+}
+
+# =====================================================================
 # RESULTS
 # =====================================================================
 
