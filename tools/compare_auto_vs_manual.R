@@ -53,6 +53,20 @@ fig_path <- file.path(path.expand(out_dir), "AutoVsManual_figures.pdf")
 # =====================================================================
 
 say <- function(...) cat(sprintf(...), "\n", sep = "")
+
+# Every dplyr and tidyr verb below is written with its package in front.
+# Run in a fresh session this changes nothing; run in a session that has
+# already loaded the main analysis script, it is the difference between
+# working and "Argument 'x' is not a vector: list" from every count(),
+# which is what a masked count() reports -- the message names the type and
+# not the function, so it reads like bad data.
+for (.fn in c("count", "complete", "filter", "select", "mutate")) {
+  .where <- tryCatch(environmentName(environment(get(.fn))),
+                     error = function(e) "")
+  if (.fn == "count" && !.where %in% c("dplyr", "")) {
+    cat(sprintf("note: count() currently comes from %s, not dplyr\n", .where))
+  }
+}
 rule <- function(t) cat("\n", strrep("=", 70), "\n", t, "\n",
                         strrep("=", 70), "\n", sep = "")
 
@@ -233,8 +247,8 @@ if (nrow(manual_d) == 0 || nrow(auto_d) == 0) {
 
 largest_mask <- function(d) {
   if (!all(c("image_name", "soma_id", "target_area_um2") %in% names(d))) return(d)
-  d %>% group_by(image_name, soma_id) %>%
-    slice_max(target_area_um2, n = 1, with_ties = FALSE) %>% ungroup()
+  d %>% dplyr::group_by(image_name, soma_id) %>%
+    dplyr::slice_max(target_area_um2, n = 1, with_ties = FALSE) %>% dplyr::ungroup()
 }
 manual_d <- as.data.frame(largest_mask(manual_d))
 auto_d <- as.data.frame(largest_mask(auto_d))
@@ -249,9 +263,9 @@ std <- function(d, cols_from, cols_to) {
   if (length(bad) > 0) stop("not plain vectors: ", paste(bad, collapse = ", "))
   out
 }
-cells <- bind_rows(std(manual_d, matched$manual, metrics),
+cells <- dplyr::bind_rows(std(manual_d, matched$manual, metrics),
                    std(auto_d, matched$auto, metrics)) %>%
-  mutate(method = factor(method, levels = c("Manual", "Automatic")),
+  dplyr::mutate(method = factor(method, levels = c("Manual", "Automatic")),
          group = factor(group, levels = c("Sham", "Vehicle", "NL-1")))
 cells <- audit(cells, "cells")
 
@@ -274,8 +288,8 @@ if (length(non_num) > 0) {
   }
 }
 
-animal <- audit(cells %>% group_by(method, animal_id, group) %>%
-                  summarise(across(all_of(metrics), ~mean(.x, na.rm = TRUE)),
+animal <- audit(cells %>% dplyr::group_by(method, animal_id, group) %>%
+                  dplyr::summarise(dplyr::across(dplyr::all_of(metrics), ~mean(.x, na.rm = TRUE)),
                             .groups = "drop"), "animal means")
 
 # =====================================================================
@@ -285,28 +299,28 @@ animal <- audit(cells %>% group_by(method, animal_id, group) %>%
 rule("A  CELLS COMPARED")
 
 per_image <- cells %>%
-  count(image_name, method, name = "cells") %>%
-  pivot_wider(names_from = method, values_from = cells, values_fill = 0) %>%
-  left_join(cells %>% distinct(image_name, animal_id, group),
+  dplyr::count(image_name, method, name = "cells") %>%
+  tidyr::pivot_wider(names_from = method, values_from = cells, values_fill = 0) %>%
+  dplyr::left_join(cells %>% dplyr::distinct(image_name, animal_id, group),
             by = "image_name") %>%
-  mutate(difference = Automatic - Manual,
+  dplyr::mutate(difference = Automatic - Manual,
          ratio = round(ifelse(Manual > 0, Automatic / Manual, NA), 2)) %>%
   dplyr::select(image_name, animal_id, group, Manual, Automatic,
                 difference, ratio) %>%
-  arrange(group, animal_id, image_name)
+  dplyr::arrange(group, animal_id, image_name)
 keep_result("01_cells_per_image", per_image,
             "Cells reaching the results file, per image, under each method.")
 
-per_animal <- cells %>% count(method, group, animal_id, name = "cells") %>%
-  pivot_wider(names_from = method, values_from = cells, values_fill = 0) %>%
-  mutate(difference = Automatic - Manual,
+per_animal <- cells %>% dplyr::count(method, group, animal_id, name = "cells") %>%
+  tidyr::pivot_wider(names_from = method, values_from = cells, values_fill = 0) %>%
+  dplyr::mutate(difference = Automatic - Manual,
          ratio = round(ifelse(Manual > 0, Automatic / Manual, NA), 2)) %>%
-  arrange(group, animal_id)
+  dplyr::arrange(group, animal_id)
 keep_result("02_cells_per_animal", per_animal, NULL)
 
 cnt_long <- per_animal %>%
-  pivot_longer(c(Manual, Automatic), names_to = "method", values_to = "cells") %>%
-  mutate(method = factor(method, levels = c("Manual", "Automatic")))
+  tidyr::pivot_longer(c(Manual, Automatic), names_to = "method", values_to = "cells") %>%
+  dplyr::mutate(method = factor(method, levels = c("Manual", "Automatic")))
 cnt <- aov1(cnt_long %>% dplyr::select(method, value = cells), by = "method")
 keep_result("03_cell_count_test",
             data.frame(comparison = "cells per animal, Manual vs Automatic",
@@ -360,12 +374,12 @@ if (sum(!is.na(manual_d$.r)) > 0 && sum(!is.na(auto_d$.r)) > 0) {
     }
   }
   if (length(pair_rows) > 0) {
-    pr <- bind_rows(pair_rows)
+    pr <- dplyr::bind_rows(pair_rows)
     say("cells matched within %.1f um: %d", match_um, nrow(pr))
     keep_result("04_cells_matched_per_image",
-                pr %>% count(image_name, name = "matched") %>%
-                  right_join(per_image, by = "image_name") %>%
-                  mutate(matched = ifelse(is.na(matched), 0L, matched),
+                pr %>% dplyr::count(image_name, name = "matched") %>%
+                  dplyr::right_join(per_image, by = "image_name") %>%
+                  dplyr::mutate(matched = ifelse(is.na(matched), 0L, matched),
                          pct_of_manual = round(100 * matched /
                                                  pmax(Manual, 1), 1),
                          pct_of_auto = round(100 * matched /
@@ -373,13 +387,13 @@ if (sum(!is.na(manual_d$.r)) > 0 && sum(!is.na(auto_d$.r)) > 0) {
                   dplyr::select(image_name, animal_id, group, Manual,
                                 Automatic, matched, pct_of_manual,
                                 pct_of_auto) %>%
-                  arrange(group, animal_id, image_name),
+                  dplyr::arrange(group, animal_id, image_name),
                 "Cells both methods agree are the same cell, within 5 um.")
 
     Mv <- manual_d[pr$m_row, matched$manual, drop = FALSE]
     Av <- auto_d[pr$a_row, matched$auto, drop = FALSE]
     names(Mv) <- metrics; names(Av) <- metrics
-    paired <- bind_rows(lapply(metrics, function(m) {
+    paired <- dplyr::bind_rows(lapply(metrics, function(m) {
       x <- suppressWarnings(as.numeric(Mv[[m]]))
       y <- suppressWarnings(as.numeric(Av[[m]]))
       ok <- is.finite(x) & is.finite(y)
@@ -391,8 +405,8 @@ if (sum(!is.na(manual_d$.r)) > 0 && sum(!is.na(auto_d$.r)) > 0) {
                  bias = mean(y - x),
                  median_abs_pct = 100 * median(rel, na.rm = TRUE),
                  stringsAsFactors = FALSE)
-    })) %>% arrange(desc(median_abs_pct)) %>%
-      mutate(across(where(is.numeric), ~round(.x, 4)))
+    })) %>% dplyr::arrange(desc(median_abs_pct)) %>%
+      dplyr::mutate(dplyr::across(where(is.numeric), ~round(.x, 4)))
     keep_result("05_paired_metric_agreement", paired,
                 "The same cell measured both ways; r near 1 with a small percentage is the same measurement.")
   }
@@ -404,10 +418,10 @@ if (sum(!is.na(manual_d$.r)) > 0 && sum(!is.na(auto_d$.r)) > 0) {
 
 rule("C  METRIC BY TREATMENT")
 
-treat_tbl <- bind_rows(lapply(metrics, function(m) {
-  bind_rows(lapply(c("Manual", "Automatic"), function(meth) {
+treat_tbl <- dplyr::bind_rows(lapply(metrics, function(m) {
+  dplyr::bind_rows(lapply(c("Manual", "Automatic"), function(meth) {
     d <- animal %>% dplyr::filter(method == meth) %>%
-      dplyr::select(group, value = all_of(m))
+      dplyr::select(group, value = dplyr::all_of(m))
     s <- aov1(d, by = "group")
     pw <- aov1(d %>% dplyr::filter(group %in% c("Vehicle", "NL-1")),
                by = "group")
@@ -419,32 +433,32 @@ treat_tbl <- bind_rows(lapply(metrics, function(m) {
                g_veh_sham = hedges_g(ve, sh), g_nl1_sham = hedges_g(nl, sh),
                g_nl1_veh = hedges_g(nl, ve), stringsAsFactors = FALSE)
   }))
-})) %>% mutate(star = stars_of(p), star_nl1_veh = stars_of(p_nl1_vs_veh),
+})) %>% dplyr::mutate(star = stars_of(p), star_nl1_veh = stars_of(p_nl1_vs_veh),
                method = factor(method, levels = c("Manual", "Automatic")))
 keep_result("06_treatment_effect_by_method",
-            treat_tbl %>% mutate(across(where(is.numeric), ~round(.x, 4))),
+            treat_tbl %>% dplyr::mutate(dplyr::across(where(is.numeric), ~round(.x, 4))),
             "One-way ANOVA on treatment, run separately within each method.")
 
 # One page per metric: animal means by treatment, the two methods side by
 # side, the omnibus result over each panel and a bracket where NL-1
 # differs from Vehicle.
 metric_panel <- function(m) {
-  d <- animal %>% dplyr::select(method, group, animal_id, value = all_of(m)) %>%
+  d <- animal %>% dplyr::select(method, group, animal_id, value = dplyr::all_of(m)) %>%
     dplyr::filter(!is.na(value))
   if (nrow(d) < 4) return(NULL)
   tt <- treat_tbl %>% dplyr::filter(metric == m)
   rng <- diff(range(d$value, na.rm = TRUE))
   if (!is.finite(rng) || rng == 0) rng <- max(abs(d$value), 1) * 0.1
-  tops <- d %>% group_by(method) %>%
-    summarise(top = max(value, na.rm = TRUE), .groups = "drop")
-  lab <- tt %>% left_join(tops, by = "method") %>%
-    mutate(y = top + rng * 0.18, txt = ifelse(star == "", "ns", star))
+  tops <- d %>% dplyr::group_by(method) %>%
+    dplyr::summarise(top = max(value, na.rm = TRUE), .groups = "drop")
+  lab <- tt %>% dplyr::left_join(tops, by = "method") %>%
+    dplyr::mutate(y = top + rng * 0.18, txt = ifelse(star == "", "ns", star))
   br <- tt %>% dplyr::filter(star_nl1_veh != "") %>%
-    left_join(tops, by = "method") %>%
-    mutate(ybar = top + rng * 0.05, ytick = ybar - rng * 0.02,
+    dplyr::left_join(tops, by = "method") %>%
+    dplyr::mutate(ybar = top + rng * 0.05, ytick = ybar - rng * 0.02,
            ytxt = ybar + rng * 0.01)
   brdf <- if (nrow(br) == 0) NULL else
-    bind_rows(lapply(seq_len(nrow(br)), function(i)
+    dplyr::bind_rows(lapply(seq_len(nrow(br)), function(i)
       data.frame(method = br$method[i], x = c(2, 2, 3, 3),
                  y = c(br$ytick[i], br$ybar[i], br$ybar[i], br$ytick[i]),
                  grp = i)))
@@ -557,27 +571,27 @@ if (length(inj_list) < 2) {
       paste(sort(unique(as.character(cells$group[cells$method == "Automatic"]))),
             collapse = ", "))
 } else {
-  inj_cells <- bind_rows(inj_list) %>%
-    mutate(method = factor(method, levels = c("Manual", "Automatic")),
+  inj_cells <- dplyr::bind_rows(inj_list) %>%
+    dplyr::mutate(method = factor(method, levels = c("Manual", "Automatic")),
            group = factor(group, levels = c("Sham", "Vehicle", "NL-1")))
   for (nm in names(pca_note)) say("%s", pca_note[[nm]])
 
   inj_animal <- inj_cells %>%
-    group_by(method, animal_id, group) %>%
-    summarise(n_cells = n(), mis_mean = mean(mis, na.rm = TRUE),
+    dplyr::group_by(method, animal_id, group) %>%
+    dplyr::summarise(n_cells = n(), mis_mean = mean(mis, na.rm = TRUE),
               res_mean = mean(res, na.rm = TRUE),
               pct_injured = 100 * mean(injured, na.rm = TRUE),
               .groups = "drop")
   keep_result("07_injury_score_per_animal",
-              inj_animal %>% mutate(across(where(is.numeric), ~round(.x, 3))),
+              inj_animal %>% dplyr::mutate(dplyr::across(where(is.numeric), ~round(.x, 3))),
               "Projection onto the Sham->Vehicle axis, holding out one animal at a time.")
 
   readouts <- c("mis_mean", "pct_injured", "res_mean")
   labels_rd <- c("Injury score", "% injured cells", "Off-axis component")
-  inj_tests <- bind_rows(lapply(seq_along(readouts), function(i) {
-    bind_rows(lapply(c("Manual", "Automatic"), function(meth) {
+  inj_tests <- dplyr::bind_rows(lapply(seq_along(readouts), function(i) {
+    dplyr::bind_rows(lapply(c("Manual", "Automatic"), function(meth) {
       d <- inj_animal %>% dplyr::filter(method == meth) %>%
-        dplyr::select(group, value = all_of(readouts[i]))
+        dplyr::select(group, value = dplyr::all_of(readouts[i]))
       s_all <- aov1(d, by = "group")
       s_vn <- aov1(d %>% dplyr::filter(group %in% c("Vehicle", "NL-1")),
                    by = "group")
@@ -588,16 +602,16 @@ if (length(inj_list) < 2) {
                                       d$value[d$group == "Vehicle"]),
                  stringsAsFactors = FALSE)
     }))
-  })) %>% mutate(star_all = stars_of(p_all),
+  })) %>% dplyr::mutate(star_all = stars_of(p_all),
                  star_nl1_veh = stars_of(p_nl1_veh))
   keep_result("08_injury_score_tests",
-              inj_tests %>% mutate(across(where(is.numeric), ~round(.x, 4))),
+              inj_tests %>% dplyr::mutate(dplyr::across(where(is.numeric), ~round(.x, 4))),
               "Vehicle vs NL-1 on each injury readout, within each method.")
 
-  cen2 <- inj_cells %>% group_by(method, group) %>%
-    summarise(PC1 = mean(PC1), PC2 = mean(PC2), .groups = "drop")
+  cen2 <- inj_cells %>% dplyr::group_by(method, group) %>%
+    dplyr::summarise(PC1 = mean(PC1), PC2 = mean(PC2), .groups = "drop")
   arrow_df <- cen2 %>% dplyr::filter(group %in% c("Sham", "Vehicle")) %>%
-    pivot_wider(names_from = group, values_from = c(PC1, PC2))
+    tidyr::pivot_wider(names_from = group, values_from = c(PC1, PC2))
 
   p_pca <- ggplot(inj_cells, aes(PC1, PC2)) +
     geom_point(aes(color = group, shape = injured), alpha = 0.5, size = 1.2) +
@@ -622,7 +636,7 @@ if (length(inj_list) < 2) {
 
   keep_fig(ggplot(inj_cells, aes(mis, fill = group, color = group)) +
              geom_density(alpha = 0.22, linewidth = 0.7) +
-             geom_vline(data = inj_cells %>% distinct(method, tau),
+             geom_vline(data = inj_cells %>% dplyr::distinct(method, tau),
                         inherit.aes = FALSE, linetype = "dashed",
                         colour = "grey35", aes(xintercept = tau)) +
              facet_wrap(~method, scales = "free_y") +
@@ -637,18 +651,18 @@ if (length(inj_list) < 2) {
                    strip.text = element_text(face = "bold")))
 
   for (i in seq_along(readouts)) {
-    d <- inj_animal %>% dplyr::select(method, group, value = all_of(readouts[i]))
+    d <- inj_animal %>% dplyr::select(method, group, value = dplyr::all_of(readouts[i]))
     tt <- inj_tests %>% dplyr::filter(readout == labels_rd[i])
     rng <- diff(range(d$value, na.rm = TRUE))
     if (!is.finite(rng) || rng == 0) rng <- 1
-    tops <- d %>% group_by(method) %>%
-      summarise(top = max(value, na.rm = TRUE), .groups = "drop")
+    tops <- d %>% dplyr::group_by(method) %>%
+      dplyr::summarise(top = max(value, na.rm = TRUE), .groups = "drop")
     br <- tt %>% dplyr::filter(star_nl1_veh != "") %>%
-      left_join(tops, by = "method") %>%
-      mutate(ybar = top + rng * 0.07, ytick = ybar - rng * 0.025,
+      dplyr::left_join(tops, by = "method") %>%
+      dplyr::mutate(ybar = top + rng * 0.07, ytick = ybar - rng * 0.025,
              ytxt = ybar + rng * 0.015)
     brdf <- if (nrow(br) == 0) NULL else
-      bind_rows(lapply(seq_len(nrow(br)), function(j)
+      dplyr::bind_rows(lapply(seq_len(nrow(br)), function(j)
         data.frame(method = br$method[j], x = c(2, 2, 3, 3),
                    y = c(br$ytick[j], br$ybar[j], br$ybar[j], br$ytick[j]),
                    grp = j)))
@@ -685,25 +699,25 @@ if (!all(req %in% names(cells))) {
 } else {
   ph_levels <- c("Ramified", "Reactive", "Amoeboid", "Rod")
   pcells <- cells %>%
-    mutate(scr = ifelse(mask_area > 0, soma_area / mask_area, NA),
+    dplyr::mutate(scr = ifelse(mask_area > 0, soma_area / mask_area, NA),
            phenotype = dplyr::case_when(
              scr > 0.50 & roundness > 0.45 ~ "Amoeboid",
              roundness < 0.15 & eccentricity > 0.85 ~ "Rod",
              scr > 0.35 ~ "Reactive", TRUE ~ "Ramified"),
            phenotype = factor(phenotype, levels = ph_levels))
   pcells <- audit(pcells, "phenotype table")
-  ap <- pcells %>% count(method, animal_id, group, phenotype, name = "n") %>%
-    group_by(method, animal_id, group) %>%
-    mutate(pct = 100 * n / sum(n)) %>% ungroup() %>%
-    complete(nesting(method, animal_id, group), phenotype,
+  ap <- pcells %>% dplyr::count(method, animal_id, group, phenotype, name = "n") %>%
+    dplyr::group_by(method, animal_id, group) %>%
+    dplyr::mutate(pct = 100 * n / sum(n)) %>% dplyr::ungroup() %>%
+    tidyr::complete(tidyr::nesting(method, animal_id, group), phenotype,
              fill = list(n = 0, pct = 0))
-  # nesting() leaves a packed column in some tidyr versions; flatten and
+  # tidyr::nesting() leaves a packed column in some tidyr versions; flatten and
   # check before anything groups by it.
   ap <- audit(ap, "phenotype shares")
 
   keep_result("09_morphotype_tests",
-              bind_rows(lapply(ph_levels, function(ph) {
-                bind_rows(lapply(c("Manual", "Automatic"), function(meth) {
+              dplyr::bind_rows(lapply(ph_levels, function(ph) {
+                dplyr::bind_rows(lapply(c("Manual", "Automatic"), function(meth) {
                   d <- ap %>% dplyr::filter(phenotype == ph,
                                             method == meth) %>%
                     dplyr::select(group, value = pct)
@@ -720,15 +734,15 @@ if (!all(req %in% names(cells))) {
                 }))
               })), NULL)
   keep_result("10_morphotype_shares",
-              ap %>% group_by(method, group, phenotype) %>%
-                summarise(pct = round(mean(pct, na.rm = TRUE), 1),
+              ap %>% dplyr::group_by(method, group, phenotype) %>%
+                dplyr::summarise(pct = round(mean(pct, na.rm = TRUE), 1),
                           .groups = "drop") %>%
-                pivot_wider(names_from = method, values_from = pct),
+                tidyr::pivot_wider(names_from = method, values_from = pct),
               "Mean % of an animal's cells in each class.")
 
-  keep_fig(ggplot(pcells %>% count(method, group, phenotype) %>%
-                    group_by(method, group) %>%
-                    mutate(pct = 100 * n / sum(n)) %>% ungroup(),
+  keep_fig(ggplot(pcells %>% dplyr::count(method, group, phenotype) %>%
+                    dplyr::group_by(method, group) %>%
+                    dplyr::mutate(pct = 100 * n / sum(n)) %>% dplyr::ungroup(),
                   aes(group, pct, fill = phenotype)) +
              geom_col(width = 0.7, alpha = 0.85) +
              facet_wrap(~method) +
@@ -766,8 +780,8 @@ rule("F  AGREEMENT")
 
 agree <- treat_tbl %>%
   dplyr::select(metric, method, p, g_nl1_veh) %>%
-  pivot_wider(names_from = method, values_from = c(p, g_nl1_veh)) %>%
-  mutate(call = dplyr::case_when(
+  tidyr::pivot_wider(names_from = method, values_from = c(p, g_nl1_veh)) %>%
+  dplyr::mutate(call = dplyr::case_when(
     is.na(p_Manual) | is.na(p_Automatic) ~ "not testable",
     p_Manual < 0.05 & p_Automatic < 0.05 ~ "both significant",
     p_Manual >= 0.05 & p_Automatic >= 0.05 ~ "neither",
@@ -776,13 +790,13 @@ agree <- treat_tbl %>%
     delta_g = g_nl1_veh_Automatic - g_nl1_veh_Manual,
     sign_flip = !is.na(g_nl1_veh_Manual) & !is.na(g_nl1_veh_Automatic) &
       (g_nl1_veh_Manual * g_nl1_veh_Automatic) < 0) %>%
-  arrange(factor(call, levels = c("LOST by automatic", "GAINED by automatic",
+  dplyr::arrange(factor(call, levels = c("LOST by automatic", "GAINED by automatic",
                                   "both significant", "neither",
                                   "not testable")), metric)
 keep_result("11_agreement_by_metric",
-            agree %>% mutate(across(where(is.numeric), ~round(.x, 4))),
+            agree %>% dplyr::mutate(dplyr::across(where(is.numeric), ~round(.x, 4))),
             "The treatment call under each method, metric by metric.")
-keep_result("12_agreement_summary", agree %>% count(call, name = "metrics"),
+keep_result("12_agreement_summary", agree %>% dplyr::count(call, name = "metrics"),
             NULL)
 
 ok_g <- agree %>% dplyr::filter(!is.na(g_nl1_veh_Manual),
