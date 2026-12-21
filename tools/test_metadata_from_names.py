@@ -141,6 +141,12 @@ check("there is a button to do it again",
       'QPushButton("Fill from file names")' in src)
 check("there is a row for a phrase the word list cannot know",
       'phrase_btn = QPushButton("Apply to those")' in src)
+# The phrases are read out of the user's own file names, but a prefilled
+# box reads as a suggestion -- and the first group offered is not every
+# study's first group.
+check("the phrase box starts blank",
+      'phrase_box.addItem("", "")' in src and
+      "phrase_box.setCurrentIndex(0)" in src)
 check("and one to set every image at once",
       'apply_btn = QPushButton("Apply to all")' in src)
 check("what is typed beats a stale selection",

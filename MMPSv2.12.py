@@ -15591,7 +15591,8 @@ if __name__ == '__main__':
         self.log(f"Preview {self.current_image_name}: {', '.join(steps)}")
 
 
-    def _preview_intensity_threshold(self, intensity_percent, img_name=None):
+    def _preview_intensity_threshold(self, intensity_percent, img_name=None,
+                                     parent=None):
         """Show a popup previewing which pixels fall below the intensity threshold.
 
         Pixels below threshold are shown in red on top of the grayscale image,
@@ -15646,7 +15647,14 @@ if __name__ == '__main__':
         excluded_px = int(below.sum())
         excluded_pct = excluded_px / total_px * 100.0
 
-        preview_dlg = QDialog(self)
+        # Parented to the dialog that opened it, not to the main window.
+        # A modal dialog blocks input to every window except its own
+        # children, so a preview owned by the main window appears, cannot
+        # be closed and cannot be dismissed until the settings dialog
+        # behind it is -- which reads as the preview having hung.
+        _owner = parent or QApplication.activeModalWidget() or self
+        preview_dlg = QDialog(_owner)
+        preview_dlg.setWindowFlags(Qt.Window)
         preview_dlg.setWindowTitle(
             f"Intensity Threshold Preview — {intensity_percent}%")
         preview_dlg.setModal(False)  # Non-modal so user can adjust slider
@@ -19798,7 +19806,8 @@ if __name__ == '__main__':
         preview_thresh_btn.setToolTip(
             "Opens a window showing which pixels would be excluded (red) at the current threshold")
         preview_thresh_btn.clicked.connect(
-            lambda: self._preview_intensity_threshold(min_intensity_slider.value()))
+            lambda: self._preview_intensity_threshold(
+                min_intensity_slider.value(), parent=dialog))
         layout.addWidget(preview_thresh_btn)
 
         layout.addSpacing(10)
@@ -21856,6 +21865,28 @@ if __name__ == '__main__':
             row3.addWidget(QLabel(lbl))
             row3.addWidget(w)
         f3.addLayout(row3)
+        ladder_note = QLabel("")
+        ladder_note.setWordWrap(True)
+        ladder_note.setStyleSheet("color: gray;")
+        f3.addWidget(ladder_note)
+
+        def _ladder():
+            lo, hi, st = (min_spin.value(), max_spin.value(),
+                          max(step_spin.value(), 1))
+            sizes = list(range(lo, hi + 1, st))
+            if not sizes:
+                sizes = [lo]
+            if sizes[-1] != hi:
+                sizes.append(hi)
+            shown = ", ".join(str(v) for v in sizes[:8])
+            if len(sizes) > 8:
+                shown += ", \u2026, %d" % sizes[-1]
+            ladder_note.setText("%s \u00b5m\u00b2  (%d masks per cell)"
+                                % (shown, len(sizes)))
+        for _sp in (min_spin, max_spin, step_spin):
+            _sp.valueChanged.connect(lambda _v: _ladder())
+        _ladder()
+
         more_btn = QPushButton("Other mask settings\u2026")
         more_btn.setToolTip(
             "Intensity floor, smoothing, segmentation and the circular "
@@ -21869,10 +21900,20 @@ if __name__ == '__main__':
             # The rest are image-processing settings that rarely change per
             # run, and reproducing all ten here would mean two sets of
             # widgets writing the same attributes.
+            #
+            # Both directions, or the two screens disagree. The sizes typed
+            # HERE go in first, so the other dialog opens showing them
+            # rather than whatever was last saved; and what comes back out
+            # is written here, so pressing Use These Settings is visible on
+            # this screen instead of being silently overwritten on Start.
+            self.mask_min_area = min_spin.value()
+            self.mask_max_area = max_spin.value()
+            self.mask_step_size = step_spin.value()
             if self._generate_masks(configure_only=True) is True:
                 min_spin.setValue(self.mask_min_area)
                 max_spin.setValue(self.mask_max_area)
                 step_spin.setValue(self.mask_step_size)
+                _ladder()
         more_btn.clicked.connect(_more)
 
         # --- 4. sizing ----------------------------------------------------
@@ -25296,10 +25337,14 @@ if __name__ == '__main__':
         phrase_box.setEditable(True)
         phrase_box.setMinimumWidth(170)
         phrase_box.setAccessibleName("Text in the file name")
+        # Blank to start with. The phrases below are read out of THESE
+        # file names, but a filled-in box reads as a suggestion, and the
+        # first one offered is not every study's first group.
+        phrase_box.addItem("", "")
         for ph, c in phrases:
             phrase_box.addItem("%s  (%d files)" % (ph, c), ph)
-        if not phrases:
-            phrase_box.setEditText("")
+        phrase_box.setCurrentIndex(0)
+        phrase_box.setEditText("")
         byname.addWidget(phrase_box)
         byname.addWidget(QLabel("means treatment:"))
         phrase_treat = QLineEdit()

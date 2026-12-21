@@ -412,6 +412,20 @@ check("every slider has a number box beside it",
       "sliders %s / spins %s" % (cap.get('sliders'), cap.get('spins')))
 check("and there are four sliders to pair",
       len(cap.get('sliders') or []) == 4, str(cap.get('sliders')))
+# Both screens must show the same sizes: the setup screen's values go in
+# before the other dialog opens, and what comes back is written here. Push
+# one way only and pressing "Use These Settings" is silently undone on
+# Start, which is the fault this pins.
+_ms_sync = src0.split("def _more():")[1][:900]
+check("the sizes typed on this screen go to the other dialog",
+      "self.mask_min_area = min_spin.value()" in _ms_sync, '')
+check("and what comes back is shown here",
+      "min_spin.setValue(self.mask_min_area)" in _ms_sync, '')
+check("the mask ladder is spelled out", "masks per cell" in src0, '')
+check("the threshold preview belongs to the dialog that opened it",
+      "parent=dialog)" in src0 and
+      "_owner = parent or QApplication.activeModalWidget() or self" in src0,
+      '')
 check("the other mask settings are one click away",
       any('Other mask settings' in b for b in cap.get('buttons') or []),
       str(cap.get('buttons')))
