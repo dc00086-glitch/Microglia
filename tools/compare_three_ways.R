@@ -140,13 +140,14 @@ for (p in paths) if (!file.exists(p)) stop("Not found: ", p)
 load_one <- function(path, label) {
   d <- utils::read.csv(path, check.names = FALSE, stringsAsFactors = FALSE)
   d <- d[, !duplicated(names(d)), drop = FALSE]   # duplicate headers -> lists
-  # Same number, two names: MMPS called it avg_centroid_distance, the
-  # cluster spread job called it cell_spread, and the app now uses the
-  # second for both. Line them up or a comparison that mixes a file from
-  # either side of the rename silently drops the metric.
-  if ("avg_centroid_distance" %in% names(d) &&
-      !"cell_spread" %in% names(d)) {
-    names(d)[names(d) == "avg_centroid_distance"] <- "cell_spread"
+  # The cluster spread job used to call avg_centroid_distance "cell_spread",
+  # which is a different measurement entirely -- cell spread is about masks
+  # that touch, not about one cell's own extremities. Map the mislabelled
+  # column back onto the metric it actually holds, so an older export lines
+  # up instead of looking like a column the other files lack.
+  if ("cell_spread" %in% names(d) &&
+      !"avg_centroid_distance" %in% names(d)) {
+    names(d)[names(d) == "cell_spread"] <- "avg_centroid_distance"
   }
   d$animal_id <- fix_animal(d$animal_id)
   gcol <- if ("group" %in% names(d)) d$group else d$treatment
