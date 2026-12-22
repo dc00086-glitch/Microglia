@@ -16736,7 +16736,8 @@ if __name__ == '__main__':
         self.measure_mode = False
 
         self.auto_outlined_points = {}  # {queue_idx: points}
-        self.failed_auto_outlines = []  # List of queue_idx that failed
+        self.failed_auto_outlines = []  # queue_idx that failed
+        self.ml_outline_failed = set()  # (image, soma_idx) that failed
         self.review_mode = False
         self.current_review_idx = 0
         self.current_outline_idx = 0
@@ -16828,13 +16829,13 @@ if __name__ == '__main__':
                     self.log(f"   ⚠ Automatic mode: this model needs channels "
                              f"{ml.extra_channels} and they are not available "
                              f"in {img_name} — those somas are skipped.")
-                self.failed_auto_outlines.append(qi)
+                self._mark_outline_failed(qi)
                 continue
             soma = img_data['somas'][soma_idx]
             px_here = self._get_pixel_size(img_name) or px
             points, conf = ml.outline(outline_img, soma, px_here, ml_extra)
             if points is None or len(points) < 3:
-                self.failed_auto_outlines.append(qi)
+                self._mark_outline_failed(qi)
                 continue
             try:
                 points = _remove_branch_juts(points, soma)
@@ -16850,7 +16851,7 @@ if __name__ == '__main__':
             if ml_threshold is not None and c >= ml_threshold:
                 # Accepted without review, so commit it now.
                 if self._store_outline(img_name, soma_idx, list(points)) is None:
-                    self.failed_auto_outlines.append(qi)
+                    self._mark_outline_failed(qi)
                     done -= 1
                     continue
                 auto_ok += 1
@@ -17394,6 +17395,7 @@ if __name__ == '__main__':
 
         self.auto_outlined_points = {}
         self.failed_auto_outlines = []
+        self.ml_outline_failed = set()
         done, auto_ok, needs_review = self._ml_outline_pass(
             ml, todo, ml_threshold, px, progress)
         progress.close()
@@ -17424,9 +17426,16 @@ if __name__ == '__main__':
         QMessageBox.information(self, "Automatic Outlining",
                                 "\n".join(msg))
 
-        if needs_review:
-            if getattr(self, '_ml_confidence_order', False):
-                self._ml_review_order = [qi for qi, _ in needs_review]
+        # A soma the model could not outline needs the most work of all, so
+        # it is reviewed like any other -- first, and before the ones it did
+        # manage. Without this a run where everything failed went straight
+        # past review with nothing drawn.
+        failed_first = [qi for qi in self.failed_auto_outlines
+                        if qi not in {q for q, _ in needs_review}]
+        if needs_review or failed_first:
+            if getattr(self, '_ml_confidence_order', False) or failed_first:
+                self._ml_review_order = failed_first + [qi for qi, _ in
+                                                        needs_review]
                 self._ml_order_pos = 0
             else:
                 # Queue order: image by image, soma by soma, the way every
@@ -17457,6 +17466,7 @@ if __name__ == '__main__':
         fail_count = 0
         self.auto_outlined_points = {}
         self.failed_auto_outlines = []
+        self.ml_outline_failed = set()
 
         for i, (img_name, soma_idx) in enumerate(self.outlining_queue):
             # Skip already-outlined somas
@@ -17469,7 +17479,7 @@ if __name__ == '__main__':
             outline_img = self._get_image_for_outlining(img_data)
             if outline_img is None:
                 fail_count += 1
-                self.failed_auto_outlines.append(i)
+                self._mark_outline_failed(i)
                 continue
 
             try:
@@ -17480,7 +17490,7 @@ if __name__ == '__main__':
 
             if points is None or len(points) < 3:
                 fail_count += 1
-                self.failed_auto_outlines.append(i)
+                self._mark_outline_failed(i)
             else:
                 points = _remove_branch_juts(points, soma)
                 self.auto_outlined_points[i] = list(points)
@@ -19155,6 +19165,36 @@ if __name__ == '__main__':
         else:
             self.ml_confidence[(img_name, soma_idx)] = float(conf)
 
+    def _mark_outline_failed(self, queue_idx):
+        """Remember that nothing could be drawn for this soma.
+
+        A cell the model cannot outline is the same case as one it outlines
+        badly: the user has to draw it. It used to leave the run with no
+        outline and no trace, so it either vanished or opened on an empty
+        canvas with nothing to say why. Recorded here, it stays in review,
+        wearing a badge that says the model could not do it.
+        """
+        if not hasattr(self, 'failed_auto_outlines'):
+            self.failed_auto_outlines = []
+        if queue_idx not in self.failed_auto_outlines:
+            self.failed_auto_outlines.append(queue_idx)
+        if not hasattr(self, 'ml_outline_failed'):
+            self.ml_outline_failed = set()
+        q = getattr(self, 'outlining_queue', None) or []
+        if 0 <= queue_idx < len(q):
+            self.ml_outline_failed.add(tuple(q[queue_idx]))
+
+    def _outline_failed_at(self, img_name, soma_idx):
+        """True when the model tried this soma and came back with nothing."""
+        return (img_name, soma_idx) in (
+            getattr(self, 'ml_outline_failed', None) or set())
+
+    def _clear_outline_failed(self, img_name, soma_idx):
+        """Drop the mark once there IS an outline, however it was drawn."""
+        s = getattr(self, 'ml_outline_failed', None)
+        if s:
+            s.discard((img_name, soma_idx))
+
     def _ml_confidence_label(self, img_name, soma_idx):
         """(text, colour) for the bottom-left badge, or (None, None).
 
@@ -19162,6 +19202,12 @@ if __name__ == '__main__':
         score says how stable the boundary is, which predicts accuracy well but
         is not a promise about any individual cell.
         """
+        # No outline to score, because none could be produced. Say that
+        # rather than leave an empty canvas unexplained; the user draws it.
+        if (self._outline_failed_at(img_name, soma_idx)
+                and not self._soma_has_outline(img_name, soma_idx)):
+            return ("Unable to outline \u2014 draw this one by hand",
+                    QColor(245, 130, 120))
         conf = getattr(self, 'ml_confidence', {}).get((img_name, soma_idx))
         if conf is None:
             return None, None
@@ -19185,7 +19231,11 @@ if __name__ == '__main__':
         """
         # force covers the case where an outline was just produced and is on
         # screen but not yet stored or queued as a candidate.
-        has = force or self._soma_has_outline(img_name, soma_idx)
+        # A soma the model could not outline has no outline and no candidate
+        # by definition. Its badge is the whole point: without it the canvas
+        # is empty and silent about why.
+        has = (force or self._soma_has_outline(img_name, soma_idx)
+               or self._outline_failed_at(img_name, soma_idx))
         if not has:
             cands = getattr(self, 'auto_outlined_points', None) or {}
             if queue_idx is not None:
@@ -19220,6 +19270,9 @@ if __name__ == '__main__':
         img_data = self.images.get(img_name)
         if img_data is None or len(points) < 3:
             return None
+        # There is an outline now, whoever drew it, so the "could not outline"
+        # badge no longer describes this soma.
+        self._clear_outline_failed(img_name, soma_idx)
         if mask_shape is None:
             outline_img = self._get_image_for_outlining(img_data)
             if outline_img is not None:
@@ -22512,6 +22565,7 @@ if __name__ == '__main__':
         win.begin('Outlining', max(len(todo), 1))
         self.auto_outlined_points = {}
         self.failed_auto_outlines = []
+        self.ml_outline_failed = set()
         px = self._get_pixel_size()
         done, auto_ok, needs_review = self._ml_outline_pass(
             ml, todo, thr, px, win.shim('Outlining'))
@@ -22568,8 +22622,13 @@ if __name__ == '__main__':
         win.finish('Sizing cells',
                    "%d approved, %d for review"
                    % (stats['auto'], stats['review']))
+        # A soma the model could not outline is waiting too, and waiting for
+        # the most work. Left out of this count the run would call itself
+        # finished and go straight to the calculation without them.
+        _failed_n = len(getattr(self, 'failed_auto_outlines', None) or [])
         _held = ((len(needs_review) if not reject_leftovers else 0)
-                 + (stats['review'] if not reject_leftovers else 0))
+                 + (stats['review'] if not reject_leftovers else 0)
+                 + _failed_n)
         if reject_leftovers:
             win.notice("Nothing is waiting: anything under a tolerance was "
                        "rejected.")
