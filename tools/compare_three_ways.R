@@ -435,6 +435,34 @@ if (!is.null(PAIRS[["Manual vs Semi"]]) && "mask_area_um2" %in% metrics) {
       })
       size_bias <- dplyr::bind_rows(Filter(Negate(is.null), rows))
     }
+    # Split by the flag the run itself wrote. A cell the model was sure
+    # about and one it only guessed at are different evidence: if the
+    # compression lives in the guesses, reviewing them fixes it and the
+    # model is sound; if it is in the confident ones too, the model is
+    # picking middling sizes whatever it is looking at.
+    if ("size_unreviewed" %in% names(B)) {
+      fl <- trimws(tolower(as.character(B[["size_unreviewed"]])))[ok]
+      fl <- ifelse(fl %in% c("yes", "true", "1"), "guessed", "confident")
+      by_f <- dplyr::bind_rows(lapply(unique(fl), function(ff) {
+        k <- fl == ff
+        if (sum(k) < 5) return(NULL)
+        big <- x[k] > stats::median(x)
+        data.frame(sized = ff, n = sum(k),
+                   ratio_small_cells = round(
+                     mean(y[k][!big]) / mean(x[k][!big]), 3),
+                   ratio_big_cells = round(
+                     mean(y[k][big]) / mean(x[k][big]), 3),
+                   stringsAsFactors = FALSE)
+      }))
+      if (!is.null(by_f) && nrow(by_f) > 0) {
+        keep_result("05d_shortfall_by_how_the_size_was_chosen", by_f,
+                    paste("Split by the size_unreviewed flag the run wrote.",
+                          "If the big-cell shortfall is only in the guessed",
+                          "rows, reviewing them removes it. If the confident",
+                          "rows are just as short, the sizing model itself",
+                          "is choosing middling masks."))
+      }
+    }
     r_fit <- suppressWarnings(stats::cor(x, y / x, method = "spearman"))
     by_g <- dplyr::bind_rows(lapply(unique(g), function(gg) {
       k <- g == gg
