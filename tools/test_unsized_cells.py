@@ -137,11 +137,22 @@ def main():
     # --- the flag reaches the results, and only when it is set ------------
     gui = build()
     gui._keep_unsized_cells(leftovers(gui))
-    rows = [{'image_name': 'a', 'soma_id': 's0', 'target_area_um2': 300},
-            {'image_name': 'a', 'soma_id': 's1', 'target_area_um2': 300}]
+    rows = [{'image_name': 'a', 'soma_id': 's0', 'target_area_um2': 300}]
     gui._flag_unreviewed_sizes(rows)
-    if not all(r.get('size_unreviewed') == 'yes' for r in rows):
-        fails.append(f"rows kept by the fallback are not flagged: {rows}")
+    if rows[0].get('size_unreviewed') != 'no size proposed':
+        fails.append(f"a cell the model proposed nothing for is flagged "
+                     f"{rows[0].get('size_unreviewed')!r}")
+
+    # The model's own size, held back by the threshold, is different
+    # evidence from a rule of thumb, and the two must not read the same.
+    gui = build()
+    gui._mq_proposals[('a.tif', 's1')] = {'chosen': 200, 'confidence': 0.3}
+    gui._keep_unsized_cells(leftovers(gui))
+    rows = [{'image_name': 'a', 'soma_id': 's1', 'target_area_um2': 200}]
+    gui._flag_unreviewed_sizes(rows)
+    if rows[0].get('size_unreviewed') != 'low confidence':
+        fails.append(f"a cell the model did size is flagged "
+                     f"{rows[0].get('size_unreviewed')!r}")
 
     gui = build()
     for m in gui.images['a.tif']['masks']:

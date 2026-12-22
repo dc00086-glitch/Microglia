@@ -21564,16 +21564,25 @@ if __name__ == '__main__':
                 continue        # already has a size: the leftovers are extra
             prop = (getattr(self, '_mq_proposals', None) or {}).get(key) or {}
             chosen = prop.get('chosen')
+            # The two reasons a cell lands here are not the same evidence.
+            # A size the model proposed but was unsure of is its own answer,
+            # held back by a threshold. A cell it proposed NOTHING for gets
+            # the largest size that grew, which is a rule of thumb and the
+            # one most likely to be wrong -- on a small cell it is simply
+            # too big. Naming which is which lets the two be judged apart
+            # instead of both being called unreviewed.
+            why = 'low confidence'
             if chosen is None:
                 sizes = [md.get('target_area_um2') for md in rungs
                          if md.get('target_area_um2') is not None]
                 if not sizes:
                     continue    # nothing was grown
                 chosen = max(sizes)
+                why = 'no size proposed'
             self._mq_apply_choice(key[0], rungs, chosen)
             for md in rungs:
                 if md.get('approved') is True:
-                    md['size_unreviewed'] = True
+                    md['size_unreviewed'] = why
             kept += 1
         return kept
 
@@ -25799,8 +25808,13 @@ if __name__ == '__main__':
                 area = int(float(area)) if area is not None else None
             except (ValueError, TypeError):
                 area = None
+            # The reason, not just a yes: 'low confidence' is the model's own
+            # size held back by a threshold, 'no size proposed' is a rule of
+            # thumb standing in for one. They are worth separating in the
+            # results rather than after them.
             flagged[(os.path.splitext(f['image_name'])[0],
-                     md.get('soma_id'), area)] = bool(md.get('size_unreviewed'))
+                     md.get('soma_id'), area)] = str(
+                         md.get('size_unreviewed') or '')
         if not any(flagged.values()):
             return
         for r in results:
@@ -25809,8 +25823,8 @@ if __name__ == '__main__':
                 area = int(float(area)) if area is not None else None
             except (ValueError, TypeError):
                 area = None
-            r['size_unreviewed'] = 'yes' if flagged.get(
-                (r.get('image_name'), r.get('soma_id'), area)) else ''
+            r['size_unreviewed'] = flagged.get(
+                (r.get('image_name'), r.get('soma_id'), area), '')
 
     def _why_not_measured(self, img_name, soma_id):
         """How far this cell got, in words, for the audit file."""

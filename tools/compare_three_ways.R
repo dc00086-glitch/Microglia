@@ -442,7 +442,9 @@ if (!is.null(PAIRS[["Manual vs Semi"]]) && "mask_area_um2" %in% metrics) {
     # picking middling sizes whatever it is looking at.
     if ("size_unreviewed" %in% names(B)) {
       fl <- trimws(tolower(as.character(B[["size_unreviewed"]])))[ok]
-      fl <- ifelse(fl %in% c("yes", "true", "1"), "guessed", "confident")
+      fl[is.na(fl) | fl %in% c("", "na", "false", "0")] <- "confident"
+      # Older runs wrote a bare yes; newer ones say which rule stood in.
+      fl[fl %in% c("yes", "true", "1")] <- "guessed"
       by_f <- dplyr::bind_rows(lapply(unique(fl), function(ff) {
         k <- fl == ff
         if (sum(k) < 5) return(NULL)
