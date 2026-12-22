@@ -21573,12 +21573,26 @@ if __name__ == '__main__':
             # instead of both being called unreviewed.
             why = 'low confidence'
             if chosen is None:
-                sizes = [md.get('target_area_um2') for md in rungs
-                         if md.get('target_area_um2') is not None]
-                if not sizes:
-                    continue    # nothing was grown
-                chosen = max(sizes)
-                why = 'no size proposed'
+                # The model scores every rung even when no single one clears
+                # its bar, so its best-scoring size is a real answer and the
+                # largest grown size is only a guess. Taking the largest
+                # oversized the small cells badly -- 1.4x against the hand
+                # measurement -- while the model's own picks came in at 1.05.
+                # Use what it scored; fall back to the largest only when
+                # there are no scores at all.
+                probs = prop.get('probs') or []
+                probs = [(float(a), float(p)) for a, p in probs
+                         if a is not None and p is not None]
+                if probs:
+                    chosen = max(probs, key=lambda ap: ap[1])[0]
+                    why = 'best scoring size'
+                else:
+                    sizes = [md.get('target_area_um2') for md in rungs
+                             if md.get('target_area_um2') is not None]
+                    if not sizes:
+                        continue    # nothing was grown
+                    chosen = max(sizes)
+                    why = 'largest grown size'
             self._mq_apply_choice(key[0], rungs, chosen)
             for md in rungs:
                 if md.get('approved') is True:

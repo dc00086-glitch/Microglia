@@ -103,11 +103,25 @@ def main():
                if m['soma_id'] == 's1' and m.get('approved') is True):
         fails.append("a kept row was not flagged size_unreviewed")
 
-    # --- no proposal: the largest grown size, rather than nothing ---------
+    # --- no single size cleared the bar: use the one it scored highest ----
+    # Taking the largest grown size instead oversized small cells by 1.4x
+    # against the hand measurement, while the model's own picks came in at
+    # 1.05 -- its scores are a real answer even when none of them wins.
     gui = build()
-    kept = gui._keep_unsized_cells(leftovers(gui))
+    gui._mq_proposals[('a.tif', 's0')] = {
+        'chosen': None, 'confidence': 0.2,
+        'probs': [(300, 0.11), (200, 0.44), (100, 0.20)]}
+    gui._keep_unsized_cells(leftovers(gui))
+    if sizes_of(gui, 's0') != [100, 200]:
+        fails.append(f"with scores but no winner s0 kept "
+                     f"{sizes_of(gui, 's0')}, expected the best-scoring 200 "
+                     f"and below")
+
+    # --- no scores at all: then, and only then, the largest grown size ----
+    gui = build()
+    gui._keep_unsized_cells(leftovers(gui))
     if sizes_of(gui, 's0') != sorted(SIZES):
-        fails.append(f"with no proposal s0 kept {sizes_of(gui, 's0')}, "
+        fails.append(f"with nothing scored s0 kept {sizes_of(gui, 's0')}, "
                      f"expected every size up to the largest")
 
     # --- a cell that already has a size is left where it is ---------------
