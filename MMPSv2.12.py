@@ -2674,6 +2674,28 @@ def _merge_near_candidates(cands, img, pixel_size_um, nms_um):
 AUTO_OUTLINE_MIN_AREA_UM2 = 20.0
 
 
+def _mq_stop_text(step):
+    """One calibrated sizing stop, in words.
+
+    "top 40%" on its own says how MANY cells the model will size without
+    asking, and nothing at all about whether those sizes are right -- which
+    is the only thing the choice turns on. The share it gets exactly right,
+    and the share it gets within one rung, were measured on held-out images
+    when the model was fitted and travel inside it, so say them here. Not
+    how they were measured; just what they are.
+    """
+    frac = round(100 * float(step.get('frac', 0) or 0))
+    exact = step.get('exact')
+    within = step.get('within')
+    if exact is None:
+        return "top %d%%" % frac
+    out = "top %d%% \u2014 %d%% sized exactly right" % (frac,
+                                                        round(100 * exact))
+    if within is not None and within > exact:
+        out += ", %d%% within one size" % round(100 * within)
+    return out
+
+
 def _outline_area_um2(points, pixel_size_um):
     """Area enclosed by an outline, in calibrated units.
 
@@ -21712,8 +21734,7 @@ if __name__ == '__main__':
             outer.addWidget(g)
 
             def _note():
-                note.setText("top %d%%"
-                             % round(100 * steps[slider.value()].get('frac', 0)))
+                note.setText(_mq_stop_text(steps[slider.value()]))
             slider.valueChanged.connect(lambda _: _note())
             _note()
         else:
@@ -22065,9 +22086,8 @@ if __name__ == '__main__':
                 v = mq_spin.value() / 100.0
                 near = [r for r in mq_steps
                         if abs(float(r.get('threshold')) - v) < 0.005]
-                mq_note.setText(
-                    "approve the top %d%%" % round(100 * near[0].get('frac', 0))
-                    if near else "custom")
+                mq_note.setText("approve the " + _mq_stop_text(near[0])
+                                if near else "custom")
             _pair(mq_slider, mq_spin,
                   lambda i: int(round(
                       100 * float(mq_steps[i].get('threshold')))),
