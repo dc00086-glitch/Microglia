@@ -2677,24 +2677,28 @@ AUTO_OUTLINE_MIN_AREA_UM2 = 20.0
 def _mq_stop_text(step):
     """One calibrated sizing stop, in words.
 
-    "top 40%" is top 40% of nothing until it says of WHAT -- it is the 40%
-    of cells the model is surest about, ranked by its own confidence. And
-    the share on its own says how many cells get sized without being shown,
-    not whether those sizes are right, which is the only thing the choice
-    turns on. Both numbers were measured on held-out images when the model
-    was fitted and travel inside it, so say them. Not how they were
-    measured; just what they are.
+    Said as a confidence and what that confidence buys, the way the soma
+    slider is said. "top 40%" was top 40% of nothing: it never named what
+    it was a share of, and a share on its own says how many cells get
+    sized without being shown, never whether those sizes are right, which
+    is the only thing the choice turns on.
+
+    All three numbers were measured on held-out images when the model was
+    fitted and travel inside it. Say what they are; not how they were got.
     """
+    conf = step.get('threshold')
     frac = round(100 * float(step.get('frac', 0) or 0))
     exact = step.get('exact')
     within = step.get('within')
-    if exact is None:
-        return "the %d%% of cells it is most sure about" % frac
-    out = ("the %d%% of cells it is most sure about \u2014 about %d%% "
-           "accurate" % (frac, round(100 * exact)))
-    if within is not None and within > exact:
-        out += ", %d%% within one mask" % round(100 * within)
-    return out
+    parts = ["sizes %d%% of cells" % frac]
+    if exact is not None:
+        parts.append("%d%% a perfect pick" % round(100 * exact))
+    if within is not None and exact is not None and within > exact:
+        parts.append("%d%% within one mask size" % round(100 * within))
+    tail = ", ".join(parts)
+    if conf is None:
+        return tail
+    return "%d%% and above \u2014 %s" % (round(100 * float(conf)), tail)
 
 
 def _outline_area_um2(points, pixel_size_um):
@@ -21679,14 +21683,15 @@ if __name__ == '__main__':
         """Ask how much the mask model may decide alone.
 
         A slider over the sizes the model was calibrated at, shaped like
-        the one behind automatic outlining so the two read the same. The
-        figures the model scored are not on it: what they are and how they
-        were measured belongs in the documentation.
+        the one behind automatic outlining so the two read the same: a
+        confidence, a box to type it in, and underneath what that
+        confidence actually buys.
 
         Returns (gate, apply_decisions) or None if cancelled.
         """
         from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout,
-                                     QSlider, QGroupBox, QDialogButtonBox)
+                                     QSlider, QGroupBox, QDialogButtonBox,
+                                     QSpinBox)
 
         # The calibrated points, smallest share first. Anything at or above
         # the whole batch is not a choice, it is the other button.
@@ -21721,7 +21726,21 @@ if __name__ == '__main__':
             slider.setValue(min(range(len(steps)),
                                 key=lambda i: abs(steps[i].get('frac', 0.0)
                                                   - _want)))
-            f.addWidget(slider)
+            # A box beside it, as the soma slider has, so the confidence can
+            # be typed rather than guessed at from a slider position. Only
+            # the calibrated stops have numbers behind them, so typing one
+            # snaps to the nearest and the note says what that one buys.
+            spin = QSpinBox()
+            spin.setRange(0, 100)
+            spin.setSuffix(" %")
+            spin.setAccessibleName("Approve without review")
+            spin.setToolTip(
+                "Cells this certain are sized and approved without being "
+                "shown to you.")
+            row = QHBoxLayout()
+            row.addWidget(slider, 1)
+            row.addWidget(spin)
+            f.addLayout(row)
             ends = QHBoxLayout()
             _lo = QLabel("Fewer")
             _hi = QLabel("More")
@@ -21734,10 +21753,36 @@ if __name__ == '__main__':
             f.addLayout(ends)
             outer.addWidget(g)
 
+            # One guard for both directions, or setting either one would
+            # fire the other's handler and set this one straight back.
+            _busy = {'on': False}
+
             def _note():
                 note.setText(_mq_stop_text(steps[slider.value()]))
-            slider.valueChanged.connect(lambda _: _note())
-            _note()
+
+            def _from_slider(_=None):
+                if _busy['on']:
+                    return
+                _busy['on'] = True
+                spin.setValue(int(round(100 * float(
+                    steps[slider.value()].get('threshold', 0) or 0))))
+                _busy['on'] = False
+                _note()
+
+            def _from_spin(_=None):
+                if _busy['on']:
+                    return
+                _busy['on'] = True
+                slider.setValue(min(
+                    range(len(steps)),
+                    key=lambda i: abs(100 * float(
+                        steps[i].get('threshold', 0) or 0) - spin.value())))
+                _busy['on'] = False
+                _note()
+
+            slider.valueChanged.connect(_from_slider)
+            spin.valueChanged.connect(_from_spin)
+            _from_slider()
         else:
             outer.addWidget(QLabel(
                 "<i>This model has no sizes saved with it, so it can only "
@@ -22087,8 +22132,7 @@ if __name__ == '__main__':
                 v = mq_spin.value() / 100.0
                 near = [r for r in mq_steps
                         if abs(float(r.get('threshold')) - v) < 0.005]
-                mq_note.setText("approve the " + _mq_stop_text(near[0])
-                                if near else "custom")
+                mq_note.setText(_mq_stop_text(near[0]) if near else "custom")
             _pair(mq_slider, mq_spin,
                   lambda i: int(round(
                       100 * float(mq_steps[i].get('threshold')))),
