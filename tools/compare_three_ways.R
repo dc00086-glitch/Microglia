@@ -441,13 +441,31 @@ if (!is.null(PAIRS[["Manual vs Semi"]]) && "mask_area_um2" %in% metrics) {
     # model is sound; if it is in the confident ones too, the model is
     # picking middling sizes whatever it is looking at.
     if ("size_unreviewed" %in% names(B)) {
-      fl <- trimws(tolower(as.character(B[["size_unreviewed"]])))[ok]
-      fl[is.na(fl) | fl %in% c("", "na", "false", "0")] <- "confident"
+      # Say what the column actually holds before bucketing it. This table
+      # reported 117 confident and nothing else from a file carrying 46
+      # flagged cells, and with only the buckets printed there was no way
+      # to see that the counts did not add up.
+      .raw <- trimws(as.character(B[["size_unreviewed"]]))[ok]
+      .raw[is.na(.raw) | .raw == ""] <- "(blank)"
+      say("")
+      say("size_unreviewed as read, over the %d matched cells:", length(.raw))
+      for (v in sort(unique(.raw))) {
+        say("  %-22s %d", v, sum(.raw == v))
+      }
+      fl <- tolower(.raw)
+      fl[fl %in% c("(blank)", "na", "false", "0")] <- "confident"
       # Older runs wrote a bare yes; newer ones say which rule stood in.
       fl[fl %in% c("yes", "true", "1")] <- "guessed"
       by_f <- dplyr::bind_rows(lapply(unique(fl), function(ff) {
         k <- fl == ff
-        if (sum(k) < 5) return(NULL)
+        # A group too small to mean anything is still worth naming, or the
+        # table silently covers fewer cells than it appears to.
+        if (sum(k) < 5) {
+          return(data.frame(sized = ff, n = sum(k),
+                            ratio_small_cells = NA_real_,
+                            ratio_big_cells = NA_real_,
+                            stringsAsFactors = FALSE))
+        }
         big <- x[k] > stats::median(x)
         data.frame(sized = ff, n = sum(k),
                    ratio_small_cells = round(
