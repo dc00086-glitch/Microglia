@@ -252,6 +252,49 @@ print(as.data.frame(master %>% distinct(animal_id, day, group) %>%
                       count(day, group, name = "n_animals") %>%
                       arrange(day, group)))
 
+# --- can anything downstream actually run? ---------------------------
+# Two separate parts need at least two animals in a group, and both of
+# them fail several hundred lines later with an error that says nothing
+# about the cause. Check it here, where the counts are in front of you.
+#
+# The usual reason for a group collapsing to one animal is the animal id
+# not parsing out of the file name, which leaves every cell in a folder
+# sharing one id. That looks like "1 animal, 300 cells" below.
+
+.per_group <- master %>% distinct(animal_id, group) %>%
+  count(group, name = "n_animals")
+.cells_per <- master %>% count(group, name = "n_cells")
+.anchor_tbl <- .per_group %>% left_join(.cells_per, by = "group") %>%
+  mutate(cells_per_animal = round(n_cells / n_animals, 1))
+cat("\nAnimals and cells per group, pooled over days:\n")
+print(as.data.frame(.anchor_tbl))
+
+.n_sham <- sum(.per_group$n_animals[.per_group$group == "Sham"])
+.n_veh  <- sum(.per_group$n_animals[.per_group$group == "Vehicle"])
+.n_nl1  <- sum(.per_group$n_animals[.per_group$group == "NL-1"])
+
+if (.n_sham < 3 || .n_veh < 3) {
+  cat("\n------------------------------------------------------------\n")
+  cat("STOP: the injury score cannot run.\n\n")
+  cat(sprintf("Sham animals: %d.  Vehicle animals: %d.  NL-1: %d.\n",
+              .n_sham, .n_veh, .n_nl1))
+  cat("\nPART 4 holds one animal out at a time and needs at least 2\n")
+  cat("Sham and 2 Vehicle animals REMAINING, so it needs 3 of each to\n")
+  cat("start. PART 1's tests need 2 per group and will also be empty.\n")
+  cat("\nIf a group above shows 1 animal and hundreds of cells, the\n")
+  cat("animal id did not parse out of the file names and every cell in\n")
+  cat("that folder is sharing one id. Check with:\n\n")
+  cat("  ls <that folder>/masks | head -5\n\n")
+  cat("then fix parse_animal() in tools/batch_from_masks.py and re-run\n")
+  cat("it. Guessing the ids here would invent animals that do not\n")
+  cat("exist and every p-value after it would be fiction.\n")
+  cat("\nThe ids that did parse, per group:\n")
+  print(as.data.frame(master %>% distinct(group, animal_id) %>%
+                        arrange(group, animal_id)))
+  cat("------------------------------------------------------------\n")
+  stop("Not enough animals per group. See the table above.")
+}
+
 coverage <- master %>%
   dplyr::count(animal_id, anatomy) %>%
   tidyr::pivot_wider(names_from = anatomy, values_from = n, values_fill = 0)
