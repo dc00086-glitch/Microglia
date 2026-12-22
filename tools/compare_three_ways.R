@@ -45,15 +45,21 @@ newest_results <- function(root, pattern, fallback) {
   hits[order(file.mtime(hits), decreasing = TRUE)][1]
 }
 
+# MMPS now writes the sheets an analysis reads into a RESULTS folder inside
+# the output folder. Older runs have them loose in the output folder, so
+# look in both and take whichever is there.
+results_in <- function(folder) {
+  inside <- file.path(folder, "RESULTS", "MicrogliaMorphologyResults.csv")
+  if (file.exists(inside)) return(inside)
+  file.path(folder, "MicrogliaMorphologyResults.csv")
+}
+
 paths <- c(
-  Manual    = file.path(MMPS_ROOT, "Output Manual",
-                        "MicrogliaMorphologyResults.csv"),
+  Manual    = results_in(file.path(MMPS_ROOT, "Output Manual")),
   Semi      = newest_results(
     MMPS_ROOT, "manual soma",
-    file.path(MMPS_ROOT, "Output Manual Soma Auto Rest",
-              "MicrogliaMorphologyResults.csv")),
-  Automatic = file.path(MMPS_ROOT, "Output Auto",
-                        "MicrogliaMorphologyResults.csv"))
+    results_in(file.path(MMPS_ROOT, "Output Manual Soma Auto Rest"))),
+  Automatic = results_in(file.path(MMPS_ROOT, "Output Auto")))
 
 METHODS    <- names(paths)
 pixel_size <- 0.104
@@ -134,6 +140,14 @@ for (p in paths) if (!file.exists(p)) stop("Not found: ", p)
 load_one <- function(path, label) {
   d <- utils::read.csv(path, check.names = FALSE, stringsAsFactors = FALSE)
   d <- d[, !duplicated(names(d)), drop = FALSE]   # duplicate headers -> lists
+  # Same number, two names: MMPS called it avg_centroid_distance, the
+  # cluster spread job called it cell_spread, and the app now uses the
+  # second for both. Line them up or a comparison that mixes a file from
+  # either side of the rename silently drops the metric.
+  if ("avg_centroid_distance" %in% names(d) &&
+      !"cell_spread" %in% names(d)) {
+    names(d)[names(d) == "avg_centroid_distance"] <- "cell_spread"
+  }
   d$animal_id <- fix_animal(d$animal_id)
   gcol <- if ("group" %in% names(d)) d$group else d$treatment
   d$group <- recode_group(gcol)

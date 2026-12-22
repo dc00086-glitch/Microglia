@@ -1676,17 +1676,54 @@ RESULTS_CSV = "MicrogliaMorphologyResults.csv"
 LEGACY_RESULTS_CSV = "combined_morphology_results.csv"
 
 
+#: Everything an analysis reads lives together, so the output folder can be
+#: handed to R or to a collaborator without picking the sheets out of the
+#: working files beside them.
+RESULTS_DIR = "RESULTS"
+
+
+def results_dir(out_dir, create=False):
+    """The RESULTS folder inside `out_dir`."""
+    if not out_dir:
+        return None
+    d = os.path.join(out_dir, RESULTS_DIR)
+    if create:
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError:
+            return out_dir
+    return d
+
+
+def analysis_path(out_dir, name, create=True):
+    """Where one analysis file belongs, newest location first.
+
+    A folder written by an earlier version has these sheets loose in
+    `out_dir`. Reading has to keep finding them there, or every run before
+    this one stops opening.
+    """
+    if not out_dir:
+        return None
+    d = results_dir(out_dir, create=create)
+    new = os.path.join(d, name)
+    if os.path.exists(new):
+        return new
+    old = os.path.join(out_dir, name)
+    if os.path.exists(old):
+        return old
+    return new
+
+
 def results_csv_path(out_dir):
     """The results sheet in `out_dir`, under whichever name it has."""
     if not out_dir:
         return None
-    new = os.path.join(out_dir, RESULTS_CSV)
-    if os.path.exists(new):
-        return new
-    old = os.path.join(out_dir, LEGACY_RESULTS_CSV)
-    if os.path.exists(old):
-        return old
-    return new
+    for d in (results_dir(out_dir), out_dir):
+        for nm in (RESULTS_CSV, LEGACY_RESULTS_CSV):
+            p = os.path.join(d, nm)
+            if os.path.exists(p):
+                return p
+    return os.path.join(results_dir(out_dir), RESULTS_CSV)
 
 
 def results_csv_for_writing(out_dir):
@@ -1694,16 +1731,24 @@ def results_csv_for_writing(out_dir):
 
     Writing the new name while an old one sits beside it would leave two
     sheets, one of them quietly stale, and nothing to say which is which.
+    The same applies to the loose sheets of an earlier version: they move
+    into RESULTS rather than being left behind to go stale.
     """
     if not out_dir:
         return None
-    new = os.path.join(out_dir, RESULTS_CSV)
-    old = os.path.join(out_dir, LEGACY_RESULTS_CSV)
-    if os.path.exists(old) and not os.path.exists(new):
-        try:
-            os.replace(old, new)
-        except OSError:
-            return old
+    d = results_dir(out_dir, create=True)
+    new = os.path.join(d, RESULTS_CSV)
+    if os.path.exists(new):
+        return new
+    for older in (os.path.join(d, LEGACY_RESULTS_CSV),
+                  os.path.join(out_dir, RESULTS_CSV),
+                  os.path.join(out_dir, LEGACY_RESULTS_CSV)):
+        if os.path.exists(older):
+            try:
+                os.replace(older, new)
+                return new
+            except OSError:
+                return older
     return new
 
 
@@ -3953,7 +3998,7 @@ class MorphologyCalculator:
 
             extremities = np.array([top_point, bottom_point, left_point, right_point])
             distances = np.sqrt(np.sum((extremities - centroid) ** 2, axis=1))
-            params['avg_centroid_distance'] = np.mean(distances) * self.pixel_size
+            params['cell_spread'] = np.mean(distances) * self.pixel_size
 
             # No soma outline for this cell means no soma area. This used to
             # fall back to 10% of the mask area, which put a fabricated number
@@ -3968,7 +4013,7 @@ class MorphologyCalculator:
             params.update(self._calculate_polarity(coords, centroid))
         else:
             params = {k: 0 for k in ['perimeter', 'mask_area', 'eccentricity',
-                                     'roundness', 'avg_centroid_distance', 'soma_area',
+                                     'roundness', 'cell_spread', 'soma_area',
                                      'polarity_index', 'principal_angle',
                                      'major_axis_um', 'minor_axis_um']}
         return params
@@ -21705,7 +21750,7 @@ if __name__ == '__main__':
             for o in img_data.get('soma_outlines') or []:
                 soma_info[(img_name, o.get('soma_id'))] = (
                     o.get('source', ''), o.get('ml_confidence'))
-        path = self._temp_path('ml_qa_decisions.csv')
+        path = analysis_path(self.output_dir, 'ml_qa_decisions.csv')
         try:
             with open(path, 'w', newline='') as fh:
                 w = csv.writer(fh)
@@ -22900,6 +22945,8 @@ if __name__ == '__main__':
         # When this run began, so the progress bar can estimate from the pace
         # actually being worked at rather than a guess.
         self._qa_run_started = time.time()
+        # Last run's pace says nothing about this one.
+        self._qa_marks = [(self._qa_run_started, 0)]
         self._flatten_masks()
 
         if not self.all_masks_flat:
@@ -24202,12 +24249,20 @@ if __name__ == '__main__':
             stem = stem[:-cut].rstrip(' _-.')
         return stem or img_name
 
+    #: How far back the pace is measured. Long enough to smooth out one
+    #: slow cell, short enough that a break ten minutes ago is not still
+    #: being charged against the estimate.
+    QA_RATE_WINDOW_S = 60.0
+
     def _qa_progress_format(self, done, total, noun="somas"):
         """The progress text, with an estimate once there is one to make.
 
         "3 / 125" says where you are but not whether this is a five minute
         job or an hour. The rate is measured from this run rather than
-        assumed, because it depends on the cells and on who is reviewing.
+        assumed, because it depends on the cells and on who is reviewing,
+        and from the last minute of it rather than all of it: the pace an
+        hour in is what the next hour looks like, and an average over the
+        whole run never recovers from the first slow stretch.
         """
         base = "%v / %m " + noun + " reviewed"
         start = getattr(self, '_qa_run_started', None)
@@ -24217,7 +24272,29 @@ if __name__ == '__main__':
         # oriented, and an estimate from two cells is noise.
         if done < 3:
             return base
-        per = (time.time() - start) / float(done)
+        now = time.time()
+        # One sample per step forward, so the pace can be read off a window
+        # rather than off the whole run.
+        marks = getattr(self, '_qa_marks', None)
+        if marks is None:
+            marks = self._qa_marks = [(start, 0)]
+        if done != marks[-1][1]:
+            marks.append((now, done))
+            del marks[:-600]
+        per = None
+        # The pace over the last minute, which is what the next minute will
+        # most likely look like. An average over the whole run carries every
+        # interruption since it started and reads as slower than you are.
+        recent = [m for m in marks if now - m[0] <= self.QA_RATE_WINDOW_S]
+        if len(recent) >= 2:
+            span = now - recent[0][0]
+            did = done - recent[0][1]
+            if did > 0 and span > 0:
+                per = span / float(did)
+        if per is None:
+            # Too few in the window to measure -- paused, or just started.
+            # The run average still beats saying nothing.
+            per = (now - start) / float(done)
         left = per * (total - done)
         if left < 90:
             est = "under a minute left"
@@ -26030,7 +26107,7 @@ if __name__ == '__main__':
         if not rows:
             return
         try:
-            path = os.path.join(self.output_dir, 'soma_counts.csv')
+            path = analysis_path(self.output_dir, 'soma_counts.csv')
             with open(path, 'w', newline='') as fh:
                 w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
                 w.writeheader()
@@ -26041,7 +26118,7 @@ if __name__ == '__main__':
 
         if missing:
             try:
-                path = os.path.join(self.output_dir, 'cells_not_measured.csv')
+                path = analysis_path(self.output_dir, 'cells_not_measured.csv')
                 with open(path, 'w', newline='') as fh:
                     w = csv.DictWriter(fh, fieldnames=list(missing[0].keys()))
                     w.writeheader()
@@ -26147,7 +26224,7 @@ if __name__ == '__main__':
             writer.writerow(['mask_filename', 'soma_filename', 'image_name', 'soma_id', 'soma_idx',
                              'soma_x', 'soma_y', 'soma_area_um2', 'target_area_um2',
                              'perimeter', 'eccentricity', 'roundness',
-                             'avg_centroid_distance', 'polarity_index', 'principal_angle',
+                             'cell_spread', 'polarity_index', 'principal_angle',
                              'major_axis_um', 'minor_axis_um', 'animal_id', 'treatment'])
 
             for result in results:
@@ -26177,7 +26254,7 @@ if __name__ == '__main__':
                     result.get('perimeter', 0),
                     result.get('eccentricity', 0),
                     result.get('roundness', 0),
-                    result.get('avg_centroid_distance', 0),
+                    result.get('cell_spread', 0),
                     result.get('polarity_index', 0),
                     result.get('principal_angle', 0),
                     result.get('major_axis_um', 0),
