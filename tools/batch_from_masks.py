@@ -92,11 +92,19 @@ def parse_group(img_name):
 
 
 def parse_animal(img_name):
-    """YR 13-1 out of YR_13-1_V_1d__Slice_1."""
-    m = re.search(r'([Yy][Rr])[\s_-]*(\d+\s*-\s*\d+)', str(img_name))
+    """YR 13-1 from YR_13-1_V_1d__Slice_1, YR 41-0 from 41-0_Sham_CCI__.
+
+    The YR is OPTIONAL. The Sham folder comes from a different study and
+    its names start straight in on the number. Requiring the prefix put
+    every Sham cell under one blank id: one animal, hundreds of cells,
+    which left the heatmap with no testable comparison and the injury
+    score with no anchor to hold an animal out against.
+    """
+    m = re.search(r'(?:[Yy][Rr][\s_-]*)?(\d{1,3})\s*-\s*(\d{1,2})(?!\d)',
+                  str(img_name))
     if not m:
         return ''
-    return 'YR %s' % re.sub(r'\s+', '', m.group(2))
+    return 'YR %s-%s' % (m.group(1), m.group(2))
 
 
 # =====================================================================
@@ -261,34 +269,58 @@ def main():
     a = ap.parse_args()
 
     jobs, missing = [], []
-    print("\n%-58s %7s %7s" % ("folder", "masks", "cells"))
-    print("-" * 76)
+    # Animals per folder, because a group that collapses to one animal
+    # takes the heatmap's tests and the injury score down with it, and
+    # that is invisible until the analysis fails hundreds of lines in.
+    print("\n%-34s %7s %7s %8s  %s"
+          % ("folder", "masks", "cells", "animals", "groups"))
+    print("-" * 86)
     for fl in FOLDERS:
         masks_dir = os.path.join(fl['path'], 'masks')
         somas_dir = os.path.join(fl['path'], 'somas')
         label = "%s  %s" % (fl['anatomy'], fl['day'])
         if not os.path.isdir(masks_dir):
             missing.append(masks_dir)
-            print("%-58s %7s %7s  NOT FOUND" % (label, '-', '-'))
+            print("%-34s %7s %7s %8s  NOT FOUND" % (label, '-', '-', '-'))
             continue
         n_all = sum(1 for f in os.listdir(masks_dir)
                     if f.endswith('_mask.tif'))
         keep = largest_per_cell(masks_dir)
         if a.limit:
             keep = keep[:a.limit]
-        print("%-58s %7d %7d" % (label, n_all, len(keep)))
+        imgs = {runner.parse_mask_info(f)[0] for f in keep}
+        animals = sorted({parse_animal(i) for i in imgs})
+        groups = sorted({fl['group'] or parse_group(i) for i in imgs})
+        n_named = len([x for x in animals if x])
+        print("%-34s %7d %7d %8s  %s"
+              % (label, n_all, len(keep),
+                 n_named if n_named else "NONE",
+                 ", ".join(g if g else "(none)" for g in groups)))
+        if n_named <= 1 and len(keep) > 5:
+            print("%-34s %s" % ("", "  ^ %d cells under %d animal id(s). The"
+                               % (len(keep), n_named)))
+            print("%-34s %s" % ("", "    id is not parsing; a sample name:"))
+            print("%-34s      %s" % ("", sorted(imgs)[0]))
         for f in keep:
             jobs.append((os.path.join(masks_dir, f),
                          runner.find_soma_file(somas_dir, f),
                          a.pixel_size, fl))
 
-    print("-" * 76)
-    print("%-58s %7s %7d" % ("TOTAL", '', len(jobs)))
+    print("-" * 86)
+    all_animals = sorted({parse_animal(runner.parse_mask_info(
+        os.path.basename(j[0]))[0]) for j in jobs})
+    print("%-34s %7s %7d %8d" % ("TOTAL", '', len(jobs),
+                                 len([x for x in all_animals if x])))
     if missing:
         print("\n%d folder(s) not found:" % len(missing))
         for m in missing:
             print("   %s" % m)
     if a.list:
+        print("\nanimals found: %s"
+              % ", ".join(x for x in all_animals if x))
+        blank = [x for x in all_animals if not x]
+        if blank:
+            print("and cells whose animal id did not parse at all.")
         return
     if not jobs:
         sys.exit("\nNothing to measure. Check the paths in FOLDERS.")
