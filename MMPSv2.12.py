@@ -25410,6 +25410,9 @@ if __name__ == '__main__':
         # Calculate nearest neighbor distance for each cell
         self.log("Calculating nearest neighbor distances...")
         self._compute_nearest_neighbor_distances(all_results)
+        # Needs every cell in an image at once, so it runs here rather than
+        # inside the per-mask measurement.
+        self._compute_cell_spread(all_results)
 
         self.log("=" * 50)
         self.log("Checking metadata... (any missing info will be requested)")
@@ -26402,6 +26405,218 @@ if __name__ == '__main__':
     # ----------------------------------------------------------------
     # NEAREST NEIGHBOR DISTANCE
     # ----------------------------------------------------------------
+
+    #: Two masks count as touching when they overlap, or come within this
+    #: many pixels. Masks grown from neighbouring somas routinely stop one
+    #: pixel short of each other where they meet, and calling that "apart"
+    #: would miss exactly the contacts this measures.
+    SPREAD_TOUCH_SLACK_PX = 1
+
+    #: What every spread column is when the masks could not be read, so a
+    #: failure reads as "not measured" rather than as "touches nobody".
+    SPREAD_BLANK = {
+        'spread_touching_cells': '', 'spread_shared_area_um2': '',
+        'spread_shared_fraction': '', 'spread_reach_um': '',
+        'spread_group_id': '', 'spread_group_cells': '',
+        'spread_group_span_um': '',
+    }
+
+    def _spread_masks_for_image(self, rows, img_name=None):
+        """The largest mask per cell in one image, as bounding-box slices.
+
+        Full frames would be a few megabytes each and most of every one is
+        empty. The box plus its offset is the same information, and lets a
+        pair be skipped on arithmetic before either array is touched.
+        """
+        largest = {}
+        for r in rows:
+            sid = r.get('soma_id')
+            area = r.get('target_area_um2') or r.get('area_um2') or 0
+            try:
+                area = float(area)
+            except (TypeError, ValueError):
+                area = 0.0
+            if sid and (sid not in largest or area > largest[sid][0]):
+                largest[sid] = (area, r)
+        out = {}
+        for sid, (area, r) in largest.items():
+            base = os.path.splitext(r.get('image_name', ''))[0]
+            path = os.path.join(self.masks_dir or '',
+                                _mask_tif_name(base, sid, area))
+            if not os.path.exists(path):
+                continue
+            try:
+                # The full name, not the basename: the shape check inside
+                # looks the image up by it, and a basename finds nothing
+                # and quietly validates nothing.
+                arr = self._mask_array_from_tiff(
+                    safe_tiff_read(path), img_name or base,
+                    os.path.basename(path))
+            except Exception:
+                arr = None
+            if arr is None:
+                continue
+            m = arr > 0
+            if not m.any():
+                continue
+            rr, cc = np.nonzero(m)
+            r0, r1 = int(rr.min()), int(rr.max()) + 1
+            c0, c1 = int(cc.min()), int(cc.max()) + 1
+            out[sid] = {
+                'box': m[r0:r1, c0:c1], 'r0': r0, 'c0': c0,
+                'r1': r1, 'c1': c1, 'area_px': int(m.sum()),
+            }
+        return out
+
+    def _spread_pair(self, a, b, slack):
+        """(shared pixels, contact pixel coords) for one pair, or (0, None).
+
+        The dilation is what makes "touching" mean touching rather than
+        overlapping: masks that meet along an edge share no pixel at all.
+        """
+        # Reject on the boxes before either array is built. The test is the
+        # gap itself, so it agrees with the dilation below by construction:
+        # a gap wider than the slack cannot be bridged, whatever the shapes.
+        if (a['r0'] - b['r1'] > slack or b['r0'] - a['r1'] > slack
+                or a['c0'] - b['c1'] > slack or b['c0'] - a['c1'] > slack):
+            return 0, None
+        r0, r1 = min(a['r0'], b['r0']), max(a['r1'], b['r1'])
+        c0, c1 = min(a['c0'], b['c0']), max(a['c1'], b['c1'])
+        A = np.zeros((r1 - r0, c1 - c0), dtype=bool)
+        A[a['r0'] - r0:a['r1'] - r0, a['c0'] - c0:a['c1'] - c0] = a['box']
+        B = np.zeros_like(A)
+        B[b['r0'] - r0:b['r1'] - r0, b['c0'] - c0:b['c1'] - c0] = b['box']
+        shared = int(np.logical_and(A, B).sum())
+        # Dilating by n reaches a gap of n-1, so slack+1 steps is what makes
+        # "a gap of up to SLACK pixels still counts" true. At slack 0 this is
+        # one step, which is edge-adjacency and nothing more.
+        grown = B
+        for _ in range(int(slack) + 1):
+            grown = ndimage.binary_dilation(grown)
+        contact = np.logical_and(A, grown)
+        if not contact.any():
+            return shared, None
+        rr, cc = np.nonzero(contact)
+        return shared, (rr + r0, cc + c0)
+
+    def _compute_cell_spread(self, all_results):
+        """Spread measured against the cells a mask actually touches.
+
+        Four numbers, because "spread" was four questions: how many cells
+        this one touches, how much of it is contested, how far it reaches
+        before it meets one, and how big the touching group is. A cell that
+        touches nobody gets zeros and no reach -- blank, because there is no
+        distance to a contact that does not exist, and a 0 there would read
+        as touching at the soma.
+        """
+        if not all_results:
+            return
+        if not self.masks_dir or not os.path.isdir(self.masks_dir):
+            for r in all_results:
+                r.update(self.SPREAD_BLANK)
+            return
+        by_image = {}
+        for r in all_results:
+            by_image.setdefault(r.get('image_name', ''), []).append(r)
+
+        slack = int(self.SPREAD_TOUCH_SLACK_PX)
+        done = 0
+        for base, rows in by_image.items():
+            full = next((fn for fn in self.images
+                         if os.path.splitext(fn)[0] == base), None)
+            px_x, px_y = self._get_pixel_size_xy(full)
+            px_area = float(px_x) * float(px_y)
+            try:
+                masks = self._spread_masks_for_image(rows, full)
+            except Exception as e:
+                self.log("   \u26a0\ufe0f cell spread skipped for %s: %s"
+                         % (base, e))
+                masks = {}
+            if not masks:
+                for r in rows:
+                    r.update(self.SPREAD_BLANK)
+                continue
+
+            sids = sorted(masks)
+            touch = {s: set() for s in sids}
+            shared_px = {s: 0 for s in sids}
+            contacts = {s: [] for s in sids}
+            for i in range(len(sids)):
+                for j in range(i + 1, len(sids)):
+                    a, b = masks[sids[i]], masks[sids[j]]
+                    sh, pts = self._spread_pair(a, b, slack)
+                    if pts is None and sh == 0:
+                        continue
+                    touch[sids[i]].add(sids[j])
+                    touch[sids[j]].add(sids[i])
+                    shared_px[sids[i]] += sh
+                    shared_px[sids[j]] += sh
+                    if pts is not None:
+                        contacts[sids[i]].append(pts)
+                        contacts[sids[j]].append(pts)
+
+            # Groups: cells joined through any chain of contacts.
+            group_of, groups = {}, []
+            for s in sids:
+                if s in group_of:
+                    continue
+                stack, members = [s], []
+                while stack:
+                    cur = stack.pop()
+                    if cur in group_of:
+                        continue
+                    group_of[cur] = len(groups)
+                    members.append(cur)
+                    stack.extend(touch[cur] - set(group_of))
+                groups.append(members)
+
+            # A group's extent: the diagonal of the box its masks fill.
+            span = {}
+            for gi, members in enumerate(groups):
+                r0 = min(masks[s]['r0'] for s in members)
+                r1 = max(masks[s]['r1'] for s in members)
+                c0 = min(masks[s]['c0'] for s in members)
+                c1 = max(masks[s]['c1'] for s in members)
+                dy, dx = (r1 - r0) * px_y, (c1 - c0) * px_x
+                span[gi] = round(math.sqrt(dy * dy + dx * dx), 2)
+
+            vals = {}
+            for s in sids:
+                gi = group_of[s]
+                own = masks[s]['area_px'] or 1
+                reach = ''
+                if contacts[s]:
+                    m = re.match(r'soma_(\d+)_(\d+)', s or '')
+                    if m:
+                        sr, sc = float(m.group(1)), float(m.group(2))
+                        best = None
+                        for rr, cc in contacts[s]:
+                            d = np.sqrt(((rr - sr) * px_y) ** 2
+                                        + ((cc - sc) * px_x) ** 2)
+                            lo = float(d.min())
+                            best = lo if best is None else min(best, lo)
+                        reach = round(best, 2)
+                vals[s] = {
+                    'spread_touching_cells': len(touch[s]),
+                    'spread_shared_area_um2': round(
+                        shared_px[s] * px_area, 3),
+                    'spread_shared_fraction': round(
+                        shared_px[s] / float(own), 4),
+                    'spread_reach_um': reach,
+                    'spread_group_id': gi + 1,
+                    'spread_group_cells': len(groups[gi]),
+                    'spread_group_span_um': span[gi],
+                }
+            # Every rung of a cell carries its cell's numbers: spread is a
+            # property of the cell, not of which size was approved.
+            for r in rows:
+                r.update(vals.get(r.get('soma_id'), self.SPREAD_BLANK))
+                done += 1
+
+        touching = sum(1 for r in all_results
+                       if (r.get('spread_touching_cells') or 0) not in ('', 0))
+        self.log("  cell spread: %d rows, %d on cells touching another"
+                 % (done, touching))
 
     def _compute_nearest_neighbor_distances(self, all_results):
         """Compute nearest neighbor distance (µm) for each cell.
