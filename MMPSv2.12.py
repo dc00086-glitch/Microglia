@@ -25411,8 +25411,20 @@ if __name__ == '__main__':
         self.log("Calculating nearest neighbor distances...")
         self._compute_nearest_neighbor_distances(all_results)
         # Needs every cell in an image at once, so it runs here rather than
-        # inside the per-mask measurement.
-        self._compute_cell_spread(all_results)
+        # inside the per-mask measurement. Nothing between the measurements
+        # and the save may be able to stop the save: this sits in front of
+        # it, and when it first shipped unguarded a failure here cost the
+        # whole run its results file, its audit and its RESULTS folder.
+        # One metric failing costs that metric.
+        try:
+            self._compute_cell_spread(all_results)
+        except Exception as e:
+            self.log("   \u26a0\ufe0f Cell spread failed, so those columns are "
+                     "blank. Everything else is unaffected: %s" % e)
+            import traceback
+            self.log(traceback.format_exc())
+            for r in all_results:
+                r.update(self.SPREAD_BLANK)
 
         self.log("=" * 50)
         self.log("Checking metadata... (any missing info will be requested)")
@@ -26462,8 +26474,11 @@ if __name__ == '__main__':
             rr, cc = np.nonzero(m)
             r0, r1 = int(rr.min()), int(rr.max()) + 1
             c0, c1 = int(cc.min()), int(cc.max()) + 1
+            # .copy(), not a view: a slice of a full frame keeps the whole
+            # frame alive, so every cell in the image would stay in memory
+            # at full size and the box would save nothing at all.
             out[sid] = {
-                'box': m[r0:r1, c0:c1], 'r0': r0, 'c0': c0,
+                'box': m[r0:r1, c0:c1].copy(), 'r0': r0, 'c0': c0,
                 'r1': r1, 'c1': c1, 'area_px': int(m.sum()),
             }
         return out
@@ -26519,6 +26534,9 @@ if __name__ == '__main__':
         for r in all_results:
             by_image.setdefault(r.get('image_name', ''), []).append(r)
 
+        # Say it has started, and from where. Without this a failure or a
+        # slow image looks like the calculation simply stopping.
+        self.log("Measuring cell spread across %d image(s)..." % len(by_image))
         slack = int(self.SPREAD_TOUCH_SLACK_PX)
         done = 0
         for base, rows in by_image.items():
@@ -26544,7 +26562,14 @@ if __name__ == '__main__':
             for i in range(len(sids)):
                 for j in range(i + 1, len(sids)):
                     a, b = masks[sids[i]], masks[sids[j]]
-                    sh, pts = self._spread_pair(a, b, slack)
+                    try:
+                        sh, pts = self._spread_pair(a, b, slack)
+                    except Exception as e:
+                        # One awkward pair should not cost the image its
+                        # other contacts, nor the run its results.
+                        self.log("   \u26a0\ufe0f spread pair %s/%s: %s"
+                                 % (sids[i], sids[j], e))
+                        continue
                     if pts is None and sh == 0:
                         continue
                     touch[sids[i]].add(sids[j])
