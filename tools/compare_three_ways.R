@@ -30,10 +30,30 @@ suppressPackageStartupMessages({ library(dplyr); library(tidyr) })
 # CONFIG
 # =====================================================================
 
+MMPS_ROOT <- "/Users/dc00086/Desktop/MMPS Test"
+
+# A rerun normally goes in a NEW folder beside the old one, which would make
+# this an edit every single time and a silent mistake whenever the edit was
+# forgotten. So take the most recently written results file from any folder
+# here whose name says it was a hand-picked soma run -- and print which file
+# that was, with its date, so the choice is never a guess.
+newest_results <- function(root, pattern, fallback) {
+  hits <- list.files(root, pattern = "^MicrogliaMorphologyResults\\.csv$",
+                     recursive = TRUE, full.names = TRUE)
+  hits <- hits[grepl(pattern, dirname(hits), ignore.case = TRUE)]
+  if (length(hits) == 0) return(fallback)
+  hits[order(file.mtime(hits), decreasing = TRUE)][1]
+}
+
 paths <- c(
-  Manual    = "/Users/dc00086/Desktop/MMPS Test/Output Manual/MicrogliaMorphologyResults.csv",
-  Semi      = "/Users/dc00086/Desktop/MMPS Test/Output Manual Soma Auto Rest/MicrogliaMorphologyResults.csv",
-  Automatic = "/Users/dc00086/Desktop/MMPS Test/Output Auto/MicrogliaMorphologyResults.csv")
+  Manual    = file.path(MMPS_ROOT, "Output Manual",
+                        "MicrogliaMorphologyResults.csv"),
+  Semi      = newest_results(
+    MMPS_ROOT, "manual soma",
+    file.path(MMPS_ROOT, "Output Manual Soma Auto Rest",
+              "MicrogliaMorphologyResults.csv")),
+  Automatic = file.path(MMPS_ROOT, "Output Auto",
+                        "MicrogliaMorphologyResults.csv"))
 
 METHODS    <- names(paths)
 pixel_size <- 0.104
@@ -125,6 +145,46 @@ raw <- lapply(METHODS, function(m) load_one(paths[[m]], m))
 names(raw) <- METHODS
 for (m in METHODS) say("%-10s %d rows, %d columns", m, nrow(raw[[m]]),
                        ncol(raw[[m]]))
+say("")
+for (m in METHODS) say("%-10s %s  (written %s)", m,
+                       sub(paste0("^", MMPS_ROOT, "/"), "", paths[[m]]),
+                       format(file.mtime(paths[[m]]), "%Y-%m-%d %H:%M"))
+
+# --- how many cells were THERE, not how many survived ----------------
+# A count off the results file counts the cells that got through sizing.
+# MMPS writes soma_counts.csv beside it with the cells that were marked,
+# so where that file exists the two can be shown together and the loss is
+# not left to be inferred from a row count.
+survival <- dplyr::bind_rows(lapply(METHODS, function(m) {
+  f <- file.path(dirname(paths[[m]]), "soma_counts.csv")
+  if (!file.exists(f)) return(NULL)
+  d <- utils::read.csv(f, stringsAsFactors = FALSE)
+  if (!all(c("somas_marked", "cells_measured") %in% names(d))) return(NULL)
+  dplyr::bind_rows(lapply(c("Vehicle", "NL-1", "ALL"), function(g) {
+    s <- if (g == "ALL") d else d[d$treatment == g, , drop = FALSE]
+    if (nrow(s) == 0) return(NULL)
+    mk <- sum(s$somas_marked); me <- sum(s$cells_measured)
+    data.frame(method = m, group = g, marked = mk, measured = me,
+               lost = mk - me,
+               pct_lost = round(100 * (mk - me) / max(mk, 1), 1),
+               stringsAsFactors = FALSE)
+  }))
+}))
+if (!is.null(survival) && nrow(survival) > 0) {
+  keep_result("00_cells_marked_vs_measured", survival,
+              paste("From soma_counts.csv, where the run wrote one. A count",
+                    "taken from the results file is the `measured` column;",
+                    "`marked` is how many cells were there. A loss that falls",
+                    "unevenly between the groups moves the group means on its",
+                    "own, whatever the measurements then say."))
+  say("")
+  for (i in seq_len(nrow(survival))) {
+    if (survival$group[i] != "ALL") next
+    say("%-10s %d of %d marked cells measured (%.0f%% lost)",
+        survival$method[i], survival$measured[i], survival$marked[i],
+        survival$pct_lost[i])
+  }
+}
 
 # All three come from the same app, so the columns are the same names.
 # Compare only the ones every file actually has and that are numeric
