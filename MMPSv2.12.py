@@ -2689,10 +2689,9 @@ def _mq_stop_text(step):
     within = step.get('within')
     if exact is None:
         return "top %d%%" % frac
-    out = "top %d%% \u2014 %d%% sized exactly right" % (frac,
-                                                        round(100 * exact))
+    out = "top %d%% \u2014 about %d%% accurate" % (frac, round(100 * exact))
     if within is not None and within > exact:
-        out += ", %d%% within one size" % round(100 * within)
+        out += ", %d%% within one mask" % round(100 * within)
     return out
 
 
