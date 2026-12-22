@@ -357,7 +357,22 @@ classify_contrast <- function(con) {
     TRUE ~ NA_character_)
 }
 
-stat_df <- df_hm %>% group_by(metric, anatomy, day) %>% group_modify(~{
+# Why a comparison cannot be tested, so an empty result says so rather
+# than disappearing. A group needs at least two animals with a finite
+# value: with one animal there is no within-group variance to test
+# against, and Tukey has nothing to work with.
+testable <- df_hm %>%
+  group_by(metric, anatomy, day, group) %>%
+  summarise(n_animals = sum(!is.na(value)), .groups = "drop") %>%
+  group_by(anatomy, day, group) %>%
+  summarise(min_animals = min(n_animals),
+            median_animals = median(n_animals), .groups = "drop")
+
+cat("\nAnimals per group available to the heatmap tests\n")
+cat("(a group needs at least 2 to be testable):\n")
+print(as.data.frame(testable))
+
+stat_raw <- df_hm %>% group_by(metric, anatomy, day) %>% group_modify(~{
   .x <- droplevels(.x)
   if (dplyr::n_distinct(.x$group) < 2) return(tibble())
   ok <- .x %>% group_by(group) %>% summarise(n = sum(!is.na(value)), .groups = "drop")
@@ -366,12 +381,34 @@ stat_df <- df_hm %>% group_by(metric, anatomy, day) %>% group_modify(~{
   if (is.null(fit)) return(tibble())
   as_tibble(pairs(emmeans(fit, ~group), adjust = "tukey")) %>%
     dplyr::select(contrast, p.value)
-}) %>% ungroup() %>%
-  mutate(comparison = classify_contrast(contrast),
-         stars = dplyr::case_when(p.value < .001 ~ "***", p.value < .01 ~ "**",
-                                  p.value < .05 ~ "*", TRUE ~ "")) %>%
-  dplyr::filter(!is.na(comparison)) %>%
-  dplyr::select(metric, anatomy, day, comparison, stars)
+}) %>% ungroup()
+
+# An all-empty result is a 0-column frame, and `contrast` then resolves
+# to emmeans' function of that name rather than to a missing column --
+# which is what the error about a function being passed to str_detect
+# was. Build the empty frame explicitly instead.
+if (nrow(stat_raw) == 0 || !"contrast" %in% names(stat_raw)) {
+  cat("\n------------------------------------------------------------\n")
+  cat("NO heatmap comparison could be tested.\n")
+  cat("Every metric/region/day had at least one group with fewer than\n")
+  cat("two animals carrying a finite value, so there was nothing to run\n")
+  cat("an ANOVA on. The heatmap still draws: the colours are Hedges' g,\n")
+  cat("which only needs two values per group, but it will carry no\n")
+  cat("asterisks. The table just above says which group is short.\n")
+  cat("------------------------------------------------------------\n")
+  # Zero rows taken from fill_df, so metric/anatomy/day keep their types.
+  # A hand-built character frame would fail the join against factors.
+  stat_df <- fill_df[0, c("metric", "anatomy", "day", "comparison")]
+  stat_df$stars <- character(0)
+} else {
+  stat_df <- stat_raw %>%
+    mutate(comparison = classify_contrast(.data$contrast),
+           stars = dplyr::case_when(p.value < .001 ~ "***", p.value < .01 ~ "**",
+                                    p.value < .05 ~ "*", TRUE ~ "")) %>%
+    dplyr::filter(!is.na(comparison)) %>%
+    dplyr::select(metric, anatomy, day, comparison, stars)
+  cat(sprintf("\nheatmap comparisons tested: %d\n", nrow(stat_df)))
+}
 
 all_na_metrics <- fill_df %>% group_by(metric) %>%
   summarise(all_na = all(is.na(fill)), .groups = "drop") %>%
