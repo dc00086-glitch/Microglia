@@ -2677,19 +2677,21 @@ AUTO_OUTLINE_MIN_AREA_UM2 = 20.0
 def _mq_stop_text(step):
     """One calibrated sizing stop, in words.
 
-    "top 40%" on its own says how MANY cells the model will size without
-    asking, and nothing at all about whether those sizes are right -- which
-    is the only thing the choice turns on. The share it gets exactly right,
-    and the share it gets within one rung, were measured on held-out images
-    when the model was fitted and travel inside it, so say them here. Not
-    how they were measured; just what they are.
+    "top 40%" is top 40% of nothing until it says of WHAT -- it is the 40%
+    of cells the model is surest about, ranked by its own confidence. And
+    the share on its own says how many cells get sized without being shown,
+    not whether those sizes are right, which is the only thing the choice
+    turns on. Both numbers were measured on held-out images when the model
+    was fitted and travel inside it, so say them. Not how they were
+    measured; just what they are.
     """
     frac = round(100 * float(step.get('frac', 0) or 0))
     exact = step.get('exact')
     within = step.get('within')
     if exact is None:
-        return "top %d%%" % frac
-    out = "top %d%% \u2014 about %d%% accurate" % (frac, round(100 * exact))
+        return "the %d%% of cells it is most sure about" % frac
+    out = ("the %d%% of cells it is most sure about \u2014 about %d%% "
+           "accurate" % (frac, round(100 * exact)))
     if within is not None and within > exact:
         out += ", %d%% within one mask" % round(100 * within)
     return out
