@@ -400,6 +400,76 @@ if (!is.null(paired_tbl) && nrow(paired_tbl) > 0) {
               NULL)
 }
 
+# --- does the automatic mask fall short MORE on big cells? ------------
+# A group can come out low for two unrelated reasons: cells missing from
+# it, or the cells it has measured small. The missing cells are easy to
+# over-blame -- losing a seventh of a group whose lost cells are 7% bigger
+# than its kept ones moves the mean by about 1%, not by the 7% seen here.
+# So ask the other question directly: on the cells both runs found, does
+# the ratio depend on how big the cell is? If it does, a group holding
+# bigger cells comes out low without a single cell going missing, and no
+# amount of fixing the drop-out will touch it.
+size_bias <- NULL
+if (!is.null(PAIRS[["Manual vs Semi"]]) && "mask_area_um2" %in% metrics) {
+  pr <- PAIRS[["Manual vs Semi"]]
+  A <- D$Manual[pr$a_row, , drop = FALSE]
+  B <- D$Semi[pr$b_row, , drop = FALSE]
+  x <- suppressWarnings(as.numeric(A[["mask_area_um2"]]))
+  y <- suppressWarnings(as.numeric(B[["mask_area_um2"]]))
+  g <- as.character(A$group)
+  ok <- is.finite(x) & is.finite(y) & x > 0 & y > 0
+  x <- x[ok]; y <- y[ok]; g <- g[ok]
+  if (length(x) >= 20) {
+    br <- unique(stats::quantile(x, c(0, .25, .5, .75, 1), na.rm = TRUE))
+    if (length(br) >= 3) {
+      bin <- cut(x, br, include.lowest = TRUE)
+      rows <- lapply(levels(bin), function(b) {
+        k <- which(bin == b)
+        if (length(k) < 3) return(NULL)
+        data.frame(manual_mask_area = b, n = length(k),
+                   mean_manual = round(mean(x[k]), 1),
+                   mean_semi = round(mean(y[k]), 1),
+                   semi_over_manual = round(mean(y[k]) / mean(x[k]), 3),
+                   pct_vehicle = round(100 * mean(g[k] == "Vehicle")),
+                   stringsAsFactors = FALSE)
+      })
+      size_bias <- dplyr::bind_rows(Filter(Negate(is.null), rows))
+    }
+    r_fit <- suppressWarnings(stats::cor(x, y / x, method = "spearman"))
+    by_g <- dplyr::bind_rows(lapply(unique(g), function(gg) {
+      k <- g == gg
+      if (sum(k) < 5) return(NULL)
+      data.frame(manual_mask_area = paste("ALL -", gg), n = sum(k),
+                 mean_manual = round(mean(x[k]), 1),
+                 mean_semi = round(mean(y[k]), 1),
+                 semi_over_manual = round(mean(y[k]) / mean(x[k]), 3),
+                 pct_vehicle = ifelse(gg == "Vehicle", 100, 0),
+                 stringsAsFactors = FALSE)
+    }))
+    size_bias <- dplyr::bind_rows(size_bias, by_g)
+    if (!is.null(size_bias) && nrow(size_bias) > 0) {
+      keep_result("05c_mask_shortfall_by_cell_size", size_bias,
+                  sprintf(paste("Cells both the manual and semi-automatic",
+                                "runs found, in quartiles of the size the",
+                                "MANUAL run measured. semi_over_manual",
+                                "falling as the cells get bigger means the",
+                                "automatic mask under-reaches on big cells,",
+                                "and any group holding more big cells then",
+                                "comes out low with no cell missing.",
+                                "Spearman of size against ratio: %.3f."),
+                          r_fit))
+      say("")
+      say("mask shortfall against cell size (Spearman %.3f):", r_fit)
+      for (i in seq_len(nrow(size_bias))) {
+        say("  %-22s n=%3d  manual %6.1f  semi %6.1f  = %.3f",
+            size_bias$manual_mask_area[i], size_bias$n[i],
+            size_bias$mean_manual[i], size_bias$mean_semi[i],
+            size_bias$semi_over_manual[i])
+      }
+    }
+  }
+}
+
 # =====================================================================
 # C  THE TREATMENT EFFECT UNDER EACH METHOD
 # =====================================================================
