@@ -935,11 +935,27 @@ say("")
 
 if (!is.null(PAIRS[["Manual vs Semi"]])) {
   n <- nrow(PAIRS[["Manual vs Semi"]])
-  say("Manual and Semi were given the SAME hand-picked somas.")
-  say("  %d of %d hand-picked cells survived the automatic stages (%.0f%%)",
+  say("cells the manual and semi-automatic runs agree are the same cell:")
+  say("  %d of the manual run's %d (%.0f%%)",
       n, nrow(D$Manual), 100 * n / max(nrow(D$Manual), 1))
-  say("  Whatever did not survive was dropped after picking, by the")
-  say("  outlining, growth or sizing gates -- not by the picker.")
+  # This used to be reported as the share of hand-picked cells that
+  # survived the automatic stages, which assumed the two runs were handed
+  # the SAME picks. They are only the same when the second run reuses the
+  # first one's session; a fresh pick differs by a cell here and there, and
+  # that difference lands in this number as though a gate had eaten it.
+  # soma_counts.csv counts the run's own picks, so where it exists it is the
+  # honest figure and this one is only an overlap.
+  if (!is.null(survival) && nrow(survival) > 0) {
+    s <- survival[survival$method == "Semi" & survival$group == "ALL", ]
+    if (nrow(s) == 1) {
+      say("  but what the automatic stages themselves lost is %d of %d",
+          s$lost[1], s$marked[1])
+      say("  (%.0f%% -- from its own soma_counts.csv). The gap between the",
+          s$pct_lost[1])
+      say("  two is cells the two runs did not both pick, not cells a gate")
+      say("  discarded.")
+    }
+  }
   say("")
 }
 
