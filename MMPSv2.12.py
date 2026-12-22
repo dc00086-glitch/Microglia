@@ -25411,20 +25411,18 @@ if __name__ == '__main__':
         self.log("Calculating nearest neighbor distances...")
         self._compute_nearest_neighbor_distances(all_results)
         # Needs every cell in an image at once, so it runs here rather than
-        # inside the per-mask measurement. Nothing between the measurements
-        # and the save may be able to stop the save: this sits in front of
-        # it, and when it first shipped unguarded a failure here cost the
-        # whole run its results file, its audit and its RESULTS folder.
-        # One metric failing costs that metric.
+        # inside the per-mask measurement. It writes its own sheets after
+        # the results, and cannot stop them being written: shipped
+        # unguarded, a failure here cost the whole run its results file,
+        # its audit and its RESULTS folder.
         try:
-            self._compute_cell_spread(all_results)
+            spread_rows = self._compute_cell_spread(all_results)
         except Exception as e:
-            self.log("   \u26a0\ufe0f Cell spread failed, so those columns are "
-                     "blank. Everything else is unaffected: %s" % e)
-            import traceback
-            self.log(traceback.format_exc())
-            for r in all_results:
-                r.update(self.SPREAD_BLANK)
+            import traceback as _tb
+            self.log("   \u26a0\ufe0f Cell spread failed. Everything else is "
+                     "unaffected: %s" % e)
+            self.log(_tb.format_exc())
+            spread_rows = []
 
         self.log("=" * 50)
         self.log("Checking metadata... (any missing info will be requested)")
@@ -25454,6 +25452,10 @@ if __name__ == '__main__':
         # After the results, so the counts describe the file that was just
         # written rather than one that may yet fail to be.
         self._write_cell_audit(all_results)
+        try:
+            self._write_cell_spread(spread_rows)
+        except Exception as e:
+            self.log("   \u26a0\ufe0f Could not write the spread sheets: %s" % e)
 
         # Show the stacked bar graph (re-uses the same classification).
         self._classify_and_log_morphotypes(all_results)
@@ -26424,14 +26426,9 @@ if __name__ == '__main__':
     #: would miss exactly the contacts this measures.
     SPREAD_TOUCH_SLACK_PX = 1
 
-    #: What every spread column is when the masks could not be read, so a
-    #: failure reads as "not measured" rather than as "touches nobody".
-    SPREAD_BLANK = {
-        'spread_touching_cells': '', 'spread_shared_area_um2': '',
-        'spread_shared_fraction': '', 'spread_reach_um': '',
-        'spread_group_id': '', 'spread_group_cells': '',
-        'spread_group_span_um': '',
-    }
+    # A cell whose mask could not be read gets no row at all, rather than a
+    # row of blanks: cell_spread.csv is a list of what was measured, and a
+    # cell missing from it is a cell that was not.
 
     def _spread_masks_for_image(self, rows, img_name=None):
         """The largest mask per cell in one image, as bounding-box slices.
@@ -26523,13 +26520,24 @@ if __name__ == '__main__':
         touches nobody gets zeros and no reach -- blank, because there is no
         distance to a contact that does not exist, and a 0 there would read
         as touching at the soma.
+
+        Returns a list of rows, one per cell. These deliberately do NOT go
+        into the morphology sheet. None of them is a measurement of a cell's
+        SHAPE: how many neighbours it has is a property of the field it was
+        imaged in, and the group columns are one group's numbers copied onto
+        each of its members. Every downstream analysis here -- the PCA, the
+        heatmap, the three-way comparison -- takes "every numeric column
+        that is not metadata" as morphology, so a column sitting in that
+        sheet is in those analyses whether it belongs there or not. A group
+        id is an arbitrary label; averaging it, or giving it a PCA loading,
+        is meaningless. So spread goes to its own files.
         """
         if not all_results:
-            return
+            return []
         if not self.masks_dir or not os.path.isdir(self.masks_dir):
-            for r in all_results:
-                r.update(self.SPREAD_BLANK)
-            return
+            self.log("   no masks folder, so cell spread was not measured")
+            return []
+        out_rows = []
         by_image = {}
         for r in all_results:
             by_image.setdefault(r.get('image_name', ''), []).append(r)
@@ -26551,8 +26559,6 @@ if __name__ == '__main__':
                          % (base, e))
                 masks = {}
             if not masks:
-                for r in rows:
-                    r.update(self.SPREAD_BLANK)
                 continue
 
             sids = sorted(masks)
@@ -26632,16 +26638,109 @@ if __name__ == '__main__':
                     'spread_group_cells': len(groups[gi]),
                     'spread_group_span_um': span[gi],
                 }
-            # Every rung of a cell carries its cell's numbers: spread is a
-            # property of the cell, not of which size was approved.
+            # One row per CELL, not per rung: spread belongs to the cell,
+            # and the morphology sheet has a row per approved size.
+            meta = {}
             for r in rows:
-                r.update(vals.get(r.get('soma_id'), self.SPREAD_BLANK))
+                meta.setdefault(r.get('soma_id'), r)
+            for s in sids:
+                base_row = meta.get(s) or {}
+                out_rows.append(dict(
+                    image_name=base,
+                    animal_id=base_row.get('animal_id', ''),
+                    treatment=base_row.get('treatment', ''),
+                    region=base_row.get('region', ''),
+                    timepoint=base_row.get('timepoint', ''),
+                    soma_id=s,
+                    mask_area_um2=round(
+                        masks[s]['area_px'] * px_area, 3),
+                    **vals[s]))
                 done += 1
 
-        touching = sum(1 for r in all_results
-                       if (r.get('spread_touching_cells') or 0) not in ('', 0))
-        self.log("  cell spread: %d rows, %d on cells touching another"
+        touching = sum(1 for r in out_rows
+                       if (r.get('spread_touching_cells') or 0))
+        self.log("  cell spread: %d cells, %d touching another"
                  % (done, touching))
+        return out_rows
+
+    def _write_cell_spread(self, spread_rows):
+        """Two sheets in RESULTS: one row per cell, one row per image.
+
+        The image sheet is the one most questions are actually about --
+        how crowded a field is, how much of it is in contact -- and it is
+        the level the cell sheet cannot answer without someone deciding
+        how to average a group id.
+        """
+        if not spread_rows or not self.output_dir:
+            return
+        cell_cols = ['image_name', 'animal_id', 'treatment', 'region',
+                     'timepoint', 'soma_id', 'mask_area_um2',
+                     'spread_touching_cells', 'spread_shared_area_um2',
+                     'spread_shared_fraction', 'spread_reach_um',
+                     'spread_group_id', 'spread_group_cells',
+                     'spread_group_span_um']
+        try:
+            p = analysis_path(self.output_dir, 'cell_spread.csv')
+            with open(p, 'w', newline='') as fh:
+                w = csv.DictWriter(fh, fieldnames=cell_cols,
+                                   extrasaction='ignore')
+                w.writeheader()
+                w.writerows(spread_rows)
+            self.log("  cell spread written to %s" % os.path.basename(p))
+        except Exception as e:
+            self.log("   \u26a0\ufe0f Could not write cell_spread.csv: %s" % e)
+            return
+
+        by_img = {}
+        for r in spread_rows:
+            by_img.setdefault(r['image_name'], []).append(r)
+        summary = []
+        for img in sorted(by_img):
+            rs = by_img[img]
+            n = len(rs)
+            touch = [r for r in rs if r['spread_touching_cells']]
+            groups = {}
+            for r in rs:
+                groups.setdefault(r['spread_group_id'], []).append(r)
+            multi = [g for g in groups.values() if len(g) > 1]
+            reaches = [r['spread_reach_um'] for r in rs
+                       if r['spread_reach_um'] != '']
+            summary.append({
+                'image_name': img,
+                'animal_id': rs[0].get('animal_id', ''),
+                'treatment': rs[0].get('treatment', ''),
+                'region': rs[0].get('region', ''),
+                'timepoint': rs[0].get('timepoint', ''),
+                'cells': n,
+                'cells_touching': len(touch),
+                'pct_touching': round(100.0 * len(touch) / n, 1) if n else '',
+                'groups': len(groups),
+                'touching_groups': len(multi),
+                'largest_group_cells': max(
+                    (len(g) for g in groups.values()), default=0),
+                'mean_group_span_um': round(
+                    sum(g[0]['spread_group_span_um'] for g in multi)
+                    / len(multi), 2) if multi else '',
+                # Averaged over the cells that touch something. Including
+                # the ones that touch nothing would only restate
+                # pct_touching, scaled.
+                'mean_shared_fraction_touching': round(
+                    sum(r['spread_shared_fraction'] for r in touch)
+                    / len(touch), 4) if touch else '',
+                'mean_reach_um': round(
+                    sum(reaches) / len(reaches), 2) if reaches else '',
+            })
+        try:
+            p = analysis_path(self.output_dir, 'cell_spread_by_image.csv')
+            with open(p, 'w', newline='') as fh:
+                w = csv.DictWriter(fh, fieldnames=list(summary[0].keys()))
+                w.writeheader()
+                w.writerows(summary)
+            self.log("  per-image spread written to %s"
+                     % os.path.basename(p))
+        except Exception as e:
+            self.log("   \u26a0\ufe0f Could not write "
+                     "cell_spread_by_image.csv: %s" % e)
 
     def _compute_nearest_neighbor_distances(self, all_results):
         """Compute nearest neighbor distance (µm) for each cell.

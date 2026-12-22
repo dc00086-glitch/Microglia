@@ -20,6 +20,7 @@ mocked array would not exercise the bounding boxes or the dilation.
     python3 tools/test_cell_spread.py
 """
 
+import csv
 import importlib.util
 import os
 import shutil
@@ -62,7 +63,7 @@ class Bench:
     """The window, cut down to what the spread pass actually touches."""
 
     SPREAD_TOUCH_SLACK_PX = app.MicrogliaAnalysisGUI.SPREAD_TOUCH_SLACK_PX
-    SPREAD_BLANK = app.MicrogliaAnalysisGUI.SPREAD_BLANK
+    _write_cell_spread = app.MicrogliaAnalysisGUI._write_cell_spread
     _spread_masks_for_image = app.MicrogliaAnalysisGUI._spread_masks_for_image
     _spread_pair = app.MicrogliaAnalysisGUI._spread_pair
     _compute_cell_spread = app.MicrogliaAnalysisGUI._compute_cell_spread
@@ -105,8 +106,8 @@ def run(cells):
             rows.append({'image_name': 'img', 'soma_id': sid,
                          'target_area_um2': 100})
         b = Bench(d)
-        b._compute_cell_spread(rows)
-        return {r['soma_id']: r for r in rows}, b
+        out = b._compute_cell_spread(rows)
+        return {r['soma_id']: r for r in out}, b
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -183,7 +184,7 @@ ids = {out[s]['spread_group_id'] for s in out}
 check("two group ids", len(ids) == 2, repr(ids))
 check("two cells in each", {out[s]['spread_group_cells'] for s in out} == {2})
 
-print("\nevery rung of a cell carries the cell's numbers")
+print("\none row per CELL, not per approved size")
 d = tempfile.mkdtemp()
 try:
     write_mask(d, 'soma_20_10', 100, (10, 30), (10, 30))
@@ -194,23 +195,34 @@ try:
              'target_area_um2': 100},
             {'image_name': 'img', 'soma_id': 'soma_20_40',
              'target_area_um2': 100}]
-    Bench(d)._compute_cell_spread(rows)
-    check("the smaller rung gets them too",
-          rows[0]['spread_touching_cells'] == 1,
-          repr(rows[0].get('spread_touching_cells')))
-    check("and they match the largest rung's",
-          rows[0]['spread_group_id'] == rows[1]['spread_group_id'])
+    got = Bench(d)._compute_cell_spread(rows)
+    check("three rungs, two cells, two rows", len(got) == 2, repr(len(got)))
+    check("the morphology rows are left alone",
+          not any('spread_touching_cells' in r for r in rows))
 finally:
     shutil.rmtree(d, ignore_errors=True)
 
-print("\nno masks folder blanks the columns, it does not invent zeros")
+print("\nspread stays OUT of the morphology sheet")
+# Every downstream analysis treats a numeric column there as morphology.
+# A group id is a label, not a measurement, and a PCA loading on it means
+# nothing at all.
+d = tempfile.mkdtemp()
+try:
+    write_mask(d, 'soma_20_10', 100, (10, 30), (10, 30))
+    rows = [{'image_name': 'img', 'soma_id': 'soma_20_10',
+             'target_area_um2': 100, 'mask_area': 400.0}]
+    Bench(d)._compute_cell_spread(rows)
+    check("no spread_ column was added to the result row",
+          not any(k.startswith('spread_') for k in rows[0]), repr(rows[0]))
+    check("and its own columns are untouched", rows[0]['mask_area'] == 400.0)
+finally:
+    shutil.rmtree(d, ignore_errors=True)
+
+print("\nno masks folder means no rows, not rows of blanks")
 b = Bench('/does/not/exist')
 rows = [{'image_name': 'img', 'soma_id': 'soma_1_1', 'target_area_um2': 100}]
-b._compute_cell_spread(rows)
-check("every spread column is blank",
-      all(rows[0][k] == '' for k in Bench.SPREAD_BLANK), repr(rows[0]))
-check("'touches nobody' is not claimed",
-      rows[0]['spread_touching_cells'] != 0)
+got = b._compute_cell_spread(rows)
+check("nothing measured, nothing claimed", got == [], repr(got))
 
 print("\na missing mask file is skipped, not fatal")
 d = tempfile.mkdtemp()
@@ -220,19 +232,60 @@ try:
              'target_area_um2': 100},
             {'image_name': 'img', 'soma_id': 'soma_99_99',
              'target_area_um2': 100}]      # no file written
-    Bench(d)._compute_cell_spread(rows)
-    check("the mask that exists is measured",
-          rows[0]['spread_touching_cells'] == 0,
-          repr(rows[0].get('spread_touching_cells')))
-    check("the one that does not is blank",
-          rows[1]['spread_touching_cells'] == '',
-          repr(rows[1].get('spread_touching_cells')))
+    got = Bench(d)._compute_cell_spread(rows)
+    check("the mask that exists is measured", len(got) == 1, repr(len(got)))
+    check("and it is the right one", got[0]['soma_id'] == 'soma_20_10')
+    check("the one with no file gets no row",
+          'soma_99_99' not in {r['soma_id'] for r in got})
 finally:
     shutil.rmtree(d, ignore_errors=True)
 
 print("\nan empty result list does not crash")
-Bench('/tmp')._compute_cell_spread([])
-check("returns quietly", True)
+check("returns an empty list", Bench('/tmp')._compute_cell_spread([]) == [])
+
+print("\nthe two sheets land in RESULTS")
+d = tempfile.mkdtemp()
+try:
+    masks = os.path.join(d, 'masks')
+    os.makedirs(masks)
+    for sid, rs, cs in (('soma_20_10', (10, 30), (10, 30)),
+                        ('soma_20_40', (10, 30), (30, 50)),
+                        ('soma_90_10', (80, 100), (10, 30))):
+        write_mask(masks, sid, 100, rs, cs)
+    rows = [{'image_name': 'img', 'soma_id': s, 'target_area_um2': 100,
+             'animal_id': 'YR 13-1', 'treatment': 'Vehicle'}
+            for s in ('soma_20_10', 'soma_20_40', 'soma_90_10')]
+    b = Bench(masks)
+    b.output_dir = d
+    b._write_cell_spread(b._compute_cell_spread(rows))
+
+    cell_csv = os.path.join(d, 'RESULTS', 'cell_spread.csv')
+    img_csv = os.path.join(d, 'RESULTS', 'cell_spread_by_image.csv')
+    check("cell_spread.csv exists", os.path.exists(cell_csv))
+    check("cell_spread_by_image.csv exists", os.path.exists(img_csv))
+    if os.path.exists(cell_csv):
+        with open(cell_csv) as fh:
+            cr = list(csv.DictReader(fh))
+        check("one row per cell", len(cr) == 3, repr(len(cr)))
+        check("it carries the animal, for joining",
+              cr[0]['animal_id'] == 'YR 13-1')
+    if os.path.exists(img_csv):
+        with open(img_csv) as fh:
+            ir = list(csv.DictReader(fh))
+        check("one row per image", len(ir) == 1, repr(len(ir)))
+        check("3 cells counted", ir[0]['cells'] == '3', repr(ir[0]['cells']))
+        check("2 of them touching", ir[0]['cells_touching'] == '2',
+              repr(ir[0]['cells_touching']))
+        check("67% touching", ir[0]['pct_touching'] == '66.7',
+              repr(ir[0]['pct_touching']))
+        check("2 groups: a pair and a loner", ir[0]['groups'] == '2',
+              repr(ir[0]['groups']))
+        check("1 group actually in contact",
+              ir[0]['touching_groups'] == '1', repr(ir[0]['touching_groups']))
+        check("largest group holds 2", ir[0]['largest_group_cells'] == '2',
+              repr(ir[0]['largest_group_cells']))
+finally:
+    shutil.rmtree(d, ignore_errors=True)
 
 print("\n" + "=" * 62)
 if fails:
