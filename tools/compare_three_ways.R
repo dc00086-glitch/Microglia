@@ -477,13 +477,31 @@ if (!is.null(within) && nrow(within) > 0) {
   within$star <- stars_of(within$p)
   keep_result("08_method_differences_within_treatment",
               as.data.frame(within %>% dplyr::arrange(p)), NULL)
+  # Counting significant differences is not enough on its own. With five
+  # animals a group these tests see almost nothing, so "0 of 75 differ" is
+  # as consistent with no power as with no difference -- and a shift that
+  # hits ONE group moves the treatment contrast whether or not any single
+  # test notices. So report the typical fold change beside the count: if
+  # the medians sit either side of 1 by the same amount the methods agree,
+  # and if one group is systematically lower it does not matter that no
+  # test reached 0.05.
   keep_result("08b_method_differences_summary",
               as.data.frame(within %>% dplyr::group_by(comparison, group) %>%
                 dplyr::summarise(metrics = dplyr::n(),
                                  differ_p_lt_0.05 = sum(p < 0.05,
                                                         na.rm = TRUE),
+                                 median_fold = round(median(fold,
+                                                            na.rm = TRUE), 3),
+                                 metrics_over_10pct_off = sum(
+                                   abs(log(pmax(fold, 1e-9))) > log(1.1),
+                                   na.rm = TRUE),
                                  .groups = "drop")),
-              "How many metrics the two methods disagree on inside one treatment group.")
+              paste("How far apart the two methods are inside one treatment",
+                    "group. median_fold is the second method over the first:",
+                    "1.0 means no shift. A median well under 1 in one group",
+                    "and not the other moves the treatment contrast on its",
+                    "own, and at five animals a group no single test has the",
+                    "power to flag it."))
 }
 
 # =====================================================================
